@@ -4,7 +4,7 @@ use super::{AgentCall, Machine, McpCall, ToolRequest};
 use crate::record::Record;
 use lh_core::{
     argv::InputMode,
-    conversation::{AgentAction, Call, Tool, agent_text, mcp_line},
+    conversation::{AgentAction, Call, McpAsk, McpInput, Tool, agent_text, mcp_line},
     error::Result,
     grant::unstartable,
     record::{Dispatch, McpRecord},
@@ -34,8 +34,7 @@ impl ToolRequest {
                 .collect(),
             Self::Mcp(call) => call
                 .arguments
-                .from
-                .as_deref()
+                .from()
                 .map(|name| ("arguments".to_owned(), name))
                 .into_iter()
                 .collect(),
@@ -75,7 +74,7 @@ impl ToolRequest {
             Self::Mcp(call) => {
                 let args = &call.arguments;
 
-                mcp_line(&args.server, args.tool.as_deref(), None, None)
+                mcp_line(&args.server, args.tool(), None, None)
             }
             Self::Agent(call) => agent_text(&call.arguments.action),
         }
@@ -99,9 +98,7 @@ impl ToolRequest {
             }
             Self::Mcp(call) => {
                 let args = &call.arguments;
-                let tool = args.tool.as_deref();
-                let load = args.from.as_deref();
-                let text = mcp_line(&args.server, tool, None, load);
+                let text = mcp_line(&args.server, args.tool(), None, args.from());
 
                 Some(("mcp", text))
             }
@@ -153,13 +150,20 @@ impl ToolRequest {
                     input["cwd"] = json!(cwd.display().to_string());
                 }
             }
-            Self::Mcp(call) => {
-                let args = &call.arguments;
-
-                if args.from.is_none() {
-                    input["arguments"] = json!(args.called());
-                }
-            }
+            // What it is called with, where the call says so itself: a
+            // stored value that holds it is among the loads, and a list or
+            // a describe gives the tool nothing.
+            Self::Mcp(call) => match &call.arguments.ask {
+                McpAsk::Call {
+                    arguments: McpInput::From(_),
+                    ..
+                } => {}
+                McpAsk::Call {
+                    arguments: McpInput::Given(given),
+                    ..
+                } => input["arguments"] = json!(given),
+                McpAsk::List | McpAsk::Describe { .. } => input["arguments"] = json!({}),
+            },
             Self::Agent(call) => {
                 if let AgentAction::Send { name, prompt, .. } = &call.arguments.action {
                     input["name"] = json!(name);
@@ -177,11 +181,20 @@ impl ToolRequest {
             Self::Shell(call) => (call.command.clone(), None, None),
             Self::Mcp(call) => {
                 let args = &call.arguments;
+                // A call says what it gave, `{}` for nothing: a tool with
+                // neither arguments nor a load is one described.
+                let (arguments, load) = match &args.ask {
+                    McpAsk::List | McpAsk::Describe { .. } => (None, None),
+                    McpAsk::Call { arguments, .. } => match arguments {
+                        McpInput::Given(given) => (Some(given.clone()), None),
+                        McpInput::From(from) => (None, Some(from.clone())),
+                    },
+                };
                 let record = McpRecord {
                     server: args.server.clone(),
-                    tool: args.tool.clone(),
-                    arguments: args.arguments.clone(),
-                    load: args.from.clone(),
+                    tool: args.tool().map(str::to_owned),
+                    arguments,
+                    load,
                 };
 
                 (None, Some(record), None)
@@ -282,7 +295,7 @@ impl Machine {
                     return Err(format!("unknown server {server:?}; {servers}"));
                 }
 
-                if let Some(tool) = &arguments.tool
+                if let Some(tool) = arguments.tool()
                     && !grant.shows(server, Some(tool))
                 {
                     return Err(format!("server {server:?} has no tool {tool:?}"));

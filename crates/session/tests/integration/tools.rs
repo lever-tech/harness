@@ -143,10 +143,7 @@ fn an_allowed_mcp_call_runs_and_its_result_goes_back() {
     assert_eq!(request.arguments.server, "server");
     assert_eq!(request.arguments.timeout, Some(17));
     assert_eq!(request.arguments.store.as_deref(), Some("found"));
-    assert_eq!(
-        request.arguments.arguments.as_ref().unwrap()["query"],
-        "hello"
-    );
+    assert_eq!(request.arguments.given().unwrap()["query"], "hello");
     let status = session.machine.status(session.now().at).unwrap();
     assert_eq!(status.phase, Phase::Tool);
     assert_eq!(status.call.as_deref(), Some("server lookup"));
@@ -166,6 +163,43 @@ fn an_allowed_mcp_call_runs_and_its_result_goes_back() {
         Some("m1")
     );
     assert!(State::replay(&session.log).is_ok());
+}
+
+/// The record says what was decided on, and no two things a call can ask
+/// read the same in it: a list names no tool, a describe a tool and nothing
+/// it is given, and a call what it gives the tool, `{}` for nothing.
+#[test]
+fn what_an_mcp_call_asks_is_what_its_record_says() {
+    let recorded = |arguments: Value| {
+        let mut session = Session::new(offered(json!({"mcp": {"server.*": "allow"}})));
+        session.prompt("ask");
+        batch(&mut session, vec![call("m1", "mcp", arguments)]);
+
+        let policy = session.machine.state().decision("m1").unwrap();
+        serde_json::to_value(policy.mcp.as_ref().unwrap()).unwrap()
+    };
+
+    assert_eq!(
+        recorded(json!({"server": "server"})),
+        json!({"server": "server"})
+    );
+    assert_eq!(
+        recorded(json!({"server": "server", "tool": "lookup", "schema": true})),
+        json!({"server": "server", "tool": "lookup"})
+    );
+    for nothing in [
+        json!({"server": "server", "tool": "lookup"}),
+        json!({"server": "server", "tool": "lookup", "arguments": {}}),
+    ] {
+        assert_eq!(
+            recorded(nothing),
+            json!({"server": "server", "tool": "lookup", "arguments": {}})
+        );
+    }
+    assert_eq!(
+        recorded(json!({"server": "server", "tool": "lookup", "arguments": {"q": 1}})),
+        json!({"server": "server", "tool": "lookup", "arguments": {"q": 1}})
+    );
 }
 
 #[test]

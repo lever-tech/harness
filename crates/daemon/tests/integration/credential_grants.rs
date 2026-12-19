@@ -1,6 +1,6 @@
 //! No credential effects for an unoffered configured remote server.
 use super::common::now;
-use lh_core::conversation::McpArguments;
+use lh_core::conversation::{McpArguments, McpAsk};
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
     open,
@@ -55,10 +55,7 @@ fn profile_grant_precedes_the_first_credential_or_remote_effect() {
             tool_call_id: "private-call".into(),
             arguments: Arc::new(McpArguments {
                 server: "private".into(),
-                tool: None,
-                arguments: None,
-                from: None,
-                schema: false,
+                ask: McpAsk::List,
                 timeout: None,
                 store: None,
             }),

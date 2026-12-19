@@ -342,12 +342,7 @@ fn an_mcp_call_lists_describes_or_calls() {
     let tool = |name: &str, arguments: &str| call(name, arguments).tool(false);
     let mcp = |arguments: &str| match tool("mcp", arguments) {
         Ok(Tool::Mcp(args)) => Ok((
-            mcp_line(
-                &args.server,
-                args.tool.as_deref(),
-                args.arguments.as_ref(),
-                args.from.as_deref(),
-            ),
+            mcp_line(&args.server, args.tool(), args.given(), args.from()),
             args.discovery(),
         )),
         Ok(Tool::Shell(_) | Tool::Agent(_)) => panic!("not mcp"),
@@ -392,11 +387,36 @@ fn an_mcp_call_lists_describes_or_calls() {
             "{arguments}"
         );
     }
-    let called = match tool("mcp", r#"{"server":"git","tool":"log"}"#) {
-        Ok(Tool::Mcp(args)) => args,
+    let asked = |arguments: &str| match tool("mcp", arguments) {
+        Ok(Tool::Mcp(args)) => args.ask,
         _ => panic!("not mcp"),
     };
-    assert!(called.called().is_empty(), "no arguments is {{}}");
+    let log = || "log".to_owned();
+    assert_eq!(asked(r#"{"server":"git"}"#), McpAsk::List);
+    // `schema` describes a tool, and with no tool there is the list to read.
+    assert_eq!(asked(r#"{"server":"git","schema":true}"#), McpAsk::List);
+    assert_eq!(
+        asked(r#"{"server":"git","tool":"log","schema":true}"#),
+        McpAsk::Describe { tool: log() }
+    );
+    for none in [
+        r#"{"server":"git","tool":"log"}"#,
+        r#"{"server":"git","tool":"log","arguments":{}}"#,
+        r#"{"server":"git","tool":"log","schema":false}"#,
+    ] {
+        let call = McpAsk::Call {
+            tool: log(),
+            arguments: McpInput::Given(Map::new()),
+        };
+        assert_eq!(asked(none), call, "no arguments is {{}}: {none}");
+    }
+    assert_eq!(
+        asked(r#"{"server":"git","tool":"log","from":"args"}"#),
+        McpAsk::Call {
+            tool: log(),
+            arguments: McpInput::From("args".into()),
+        }
+    );
     for (arguments, why) in cases(
         r#"
             {} => server is missing: give the name of an MCP server

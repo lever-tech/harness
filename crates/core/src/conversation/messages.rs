@@ -326,30 +326,67 @@ pub struct Arguments {
     /// Stdout is a file to look at.
     pub view: bool,
 }
-/// The `mcp` call's arguments: `server` alone lists its tools, `tool` calls
-/// one with `arguments` or `from` holding them, and `schema` describes one
-/// instead of calling it.
+/// The `mcp` call's arguments: which server, and what is asked of it.
 #[derive(Debug)]
 pub struct McpArguments {
     pub server: String,
-    pub tool: Option<String>,
-    pub arguments: Option<Map<String, Value>>,
-    /// The arguments as one stored value or mounted file.
-    pub from: Option<String>,
-    /// Return the tool's arguments schema instead of calling it.
-    pub schema: bool,
+    pub ask: McpAsk,
     pub timeout: Option<u32>,
     pub store: Option<String>,
+}
+/// What an `mcp` call asks of its server, as the model wrote it: `server`
+/// alone lists its tools, `tool` calls one, and `schema` describes one
+/// instead of calling it. Whoever acts on a call reads this and nothing
+/// else, so what is approved, what is recorded and what runs are one thing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpAsk {
+    /// Its tools, listed.
+    List,
+    /// What one tool takes.
+    Describe { tool: String },
+    /// One tool, called.
+    Call { tool: String, arguments: McpInput },
+}
+/// The arguments a tool is called with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpInput {
+    /// As the call gave them: none named is `{}`.
+    Given(Map<String, Value>),
+    /// As one stored value or mounted file holds them.
+    From(String),
 }
 impl McpArguments {
     /// Whether the call only asks what the server offers: a list or a
     /// describe runs unasked unless a rule matches, and starts nothing.
     pub fn discovery(&self) -> bool {
-        self.tool.is_none() || self.schema
+        matches!(self.ask, McpAsk::List | McpAsk::Describe { .. })
     }
-    /// The arguments the tool is called with: none named is `{}`.
-    pub fn called(&self) -> Map<String, Value> {
-        self.arguments.clone().unwrap_or_default()
+    /// The tool it names, to describe or to call.
+    pub fn tool(&self) -> Option<&str> {
+        match &self.ask {
+            McpAsk::List => None,
+            McpAsk::Describe { tool } | McpAsk::Call { tool, .. } => Some(tool),
+        }
+    }
+    /// The arguments a call gave, where it gave any.
+    pub fn given(&self) -> Option<&Map<String, Value>> {
+        match &self.ask {
+            McpAsk::Call {
+                arguments: McpInput::Given(given),
+                ..
+            } if !given.is_empty() => Some(given),
+            _ => None,
+        }
+    }
+    /// The stored value or mounted file that holds a call's arguments.
+    pub fn from(&self) -> Option<&str> {
+        match &self.ask {
+            McpAsk::Call {
+                arguments: McpInput::From(from),
+                ..
+            } => Some(from),
+            _ => None,
+        }
     }
 }
 /// `SERVER TOOL ARGUMENTS`, or `SERVER TOOL < "NAME"` when `from` holds the

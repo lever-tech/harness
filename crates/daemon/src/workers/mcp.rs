@@ -5,7 +5,7 @@ use super::{Job, Settings, output};
 use crate::actor::Handle;
 use lh_config::layer::McpTransport;
 use lh_core::{
-    conversation::{Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
+    conversation::{McpAsk, McpInput, Message, OUTPUT_LIMIT, SERVER_FAILED, Status, ToolResult},
     error::{Error, Fact, Result},
     grant::Grant,
     value::Load,
@@ -59,24 +59,30 @@ pub(super) fn start(
     )
 }
 
+/// What a server is asked, a call's arguments in hand.
+enum Ask<'a> {
+    List,
+    Describe(&'a String),
+    Call(&'a String, Map<String, Value>),
+}
+
 /// One clear model-facing refusal, without starting an unoffered server or tool.
 fn refused(why: String) -> Error {
     Error::new("UnknownTool").with(Fact::Reason(why))
 }
 
-/// Resolves loaded arguments as a bounded strict JSON object, not a second request language.
-fn arguments(
-    settings: &Settings,
-    args: &lh_core::conversation::McpArguments,
-    loads: &[Load],
-) -> Result<Option<Map<String, Value>>> {
-    let Some(name) = args.from.as_deref() else {
-        return Ok(args.arguments.clone());
+/// What a tool is called with: as the call gave it, or as the stored value
+/// it names holds it, a bounded strict JSON object and not a second request
+/// language.
+fn arguments(settings: &Settings, input: &McpInput, loads: &[Load]) -> Result<Map<String, Value>> {
+    let name = match input {
+        McpInput::Given(given) => return Ok(given.clone()),
+        McpInput::From(name) => name,
     };
     let input = output::input(settings, loads, "arguments")?.ok_or(Error::new("MissingLoad"))?;
     let bytes = lh_host::file::read_all(input, OUTPUT_LIMIT)?;
     match lh_core::json::strict(&bytes) {
-        Ok(Value::Object(arguments)) => Ok(Some(arguments)),
+        Ok(Value::Object(arguments)) => Ok(arguments),
         _ => Err(Error::new("InvalidArguments").with(Fact::Reason(format!(
             "{name:?} must hold the arguments as one JSON object"
         )))),
@@ -111,11 +117,19 @@ fn perform(
     let server = args.server.as_str();
     let unknown = || refused(format!("unknown server {server:?}"));
 
-    if !grant.shows(server, args.tool.as_deref()) {
+    if !grant.shows(server, args.tool()) {
         return Err(unknown());
     }
     let configured = config.profile.mcp_servers.get(server).ok_or_else(unknown)?;
-    let arguments = arguments(settings, args, loads)?;
+    // What the server is asked, with a call's arguments read: a list, a
+    // describe, or a call, and nothing here asks again which it is.
+    let ask = match &args.ask {
+        McpAsk::List => Ask::List,
+        McpAsk::Describe { tool } => Ask::Describe(tool),
+        McpAsk::Call { tool, arguments } => {
+            Ask::Call(tool, self::arguments(settings, arguments, loads)?)
+        }
+    };
 
     // One time limit for all of it, finding the tools included.
     let timeout = args
@@ -145,9 +159,9 @@ fn perform(
     let tools = |fresh| settings.servers.tools(server, target, fresh, until);
 
     // A tool the server is known not to have is not asked for.
-    let catalog = args.tool.as_ref().map(|_| tools(false));
+    let catalog = args.tool().map(|_| tools(false));
 
-    if let Some(tool) = &args.tool
+    if let Some(tool) = args.tool()
         && let Some(Ok(catalog)) = &catalog
         && catalog.dropped == 0
         && !catalog.tools.iter().any(|listed| listed.name == *tool)
@@ -166,14 +180,21 @@ fn perform(
         started,
     )?;
 
-    // No tool lists them, a tool alone describes it, a tool with
-    // arguments is called. A local server whose `tools/list` failed while
-    // already initialized is still called; startup, transport, timeout,
-    // cancellation, and incompatibility failures propagate immediately.
-    let given = match (catalog, &args.tool, &arguments) {
-        (Some(Err(error)), _, _)
+    // A local server whose `tools/list` failed while already initialized is
+    // still called; startup, transport, timeout, cancellation, and
+    // incompatibility failures propagate immediately, and a describe has
+    // nothing to say without the list.
+    let given = match (ask, catalog) {
+        (Ask::List, _) => tools(true).map(|catalog| {
+            let shown = visible(grant, server, &catalog);
+
+            (mcp::listing(shown, catalog.dropped), false)
+        }),
+        (Ask::Describe(tool), Some(catalog)) => {
+            catalog.map(|catalog| described(grant, server, &catalog, tool))
+        }
+        (Ask::Call(..), Some(Err(error)))
             if remote
-                || arguments.is_none()
                 || matches!(
                     error,
                     Failure::Timeout | Failure::Cancelled | Failure::Incompatible(_)
@@ -182,21 +203,15 @@ fn perform(
         {
             Err(error)
         }
-        (_, None, _) => tools(true).map(|catalog| {
-            let shown = visible(grant, server, &catalog);
-
-            (mcp::listing(shown, catalog.dropped), false)
-        }),
-        (Some(Ok(catalog)), Some(tool), None) => Ok(described(grant, server, &catalog, tool)),
-        (_, Some(tool), Some(arguments)) => {
-            let asked = (tool.as_str(), arguments);
+        (Ask::Call(tool, arguments), _) => {
+            let asked = (tool.as_str(), &arguments);
 
             match settings.servers.call_raw(server, target, asked, until) {
                 Ok(raw) => return values::finish(settings, &objects, call, number, started, &raw),
                 Err(error) => Err(error),
             }
         }
-        _ => unreachable!("a tool has a catalog result"),
+        (Ask::Describe(_), None) => unreachable!("a tool has a catalog result"),
     };
 
     let bytes = match &given {

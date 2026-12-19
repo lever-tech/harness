@@ -194,12 +194,20 @@ impl Call {
         if from.is_some() && arguments.is_some() {
             return Err("from and arguments do not go together: from holds the arguments".into());
         }
+        let ask = match (tool, schema) {
+            (None, _) => McpAsk::List,
+            (Some(tool), true) => McpAsk::Describe { tool },
+            (Some(tool), false) => McpAsk::Call {
+                tool,
+                arguments: match from {
+                    Some(from) => McpInput::From(from),
+                    None => McpInput::Given(arguments.unwrap_or_default()),
+                },
+            },
+        };
         Ok(McpArguments {
             server,
-            tool,
-            arguments,
-            from,
-            schema,
+            ask,
             timeout: timeout(take("timeout"))?,
             store: store(take("store"))?,
         })

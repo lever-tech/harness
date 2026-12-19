@@ -2,7 +2,7 @@
 use super::common::now;
 use lh_core::{
     argv::Argv,
-    conversation::{McpArguments, Message, Status},
+    conversation::{Call, McpArguments, McpAsk, McpInput, Message, Status, Tool},
 };
 use lh_daemon::{
     actor::{Actor, Mail, Workers},
@@ -99,20 +99,22 @@ impl Fixture {
     }
 
     /// Hands a frozen address directly to the worker: no log read or actor pumping is needed.
-    fn start(&mut self, value: Value, load: Option<&str>) -> String {
+    fn start(&mut self, mut value: Value, load: Option<&str>) -> String {
         let number = self.next;
         self.next += 1;
         let id = format!("call-{number}");
-        let arguments = McpArguments {
-            server: value["server"].as_str().unwrap_or("fake").into(),
-            tool: value["tool"].as_str().map(str::to_owned),
-            arguments: value["arguments"].as_object().cloned(),
-            from: value["from"].as_str().map(str::to_owned),
-            schema: false,
-            store: value["store"].as_str().map(str::to_owned),
-            timeout: value["timeout"].as_u64().map(|n| n as u32),
+        // Read as the model's own call is: what the worker is given is what
+        // the session would give it.
+        if value.get("server").is_none() {
+            value["server"] = "fake".into();
+        }
+        let mut written = Call::shell(id.clone(), value.to_string());
+        written.function.name = "mcp".into();
+        let arguments = match written.tool(false) {
+            Ok(Tool::Mcp(arguments)) => arguments,
+            _ => panic!("not an mcp call: {value}"),
         };
-        let load_name = arguments.from.clone();
+        let load_name = arguments.from().map(str::to_owned);
         let call = Job {
             grant: self.actor.machine().state().grant().unwrap().clone(),
             request: ToolRequest::Mcp(McpCall {
@@ -187,7 +189,7 @@ fn listing_description_calls_errors_and_process_reuse() {
     let text = listed.content.as_deref().unwrap();
     assert!(text.contains("echo: Gives its arguments back."));
     assert!(!text.contains("crash:"));
-    let described = fixture.run(json!({"tool":"echo"}));
+    let described = fixture.run(json!({"tool":"echo","schema":true}));
     assert!(described.content.as_deref().unwrap().contains("input:"));
     let echoed = fixture.run(json!({"tool":"echo","arguments":{"a":[1]}}));
     assert!(echoed.content.as_deref().unwrap().contains(r#"{"a":[1]}"#));
@@ -204,6 +206,30 @@ fn listing_description_calls_errors_and_process_reuse() {
             .count(),
         1
     );
+}
+
+/// What the model is told is what runs: a tool named is called, with nothing
+/// where it gave no arguments, and described only where `schema` asks.
+#[test]
+fn a_tool_named_without_arguments_is_called_and_schema_describes_it() {
+    let mut fixture = Fixture::new(json!(["servers/fake"]), &[], true);
+    let calls = |fixture: &Fixture| {
+        let received = fixture.received();
+        let call = |value: &&Value| value["method"] == "tools/call";
+
+        received.iter().filter(call).count()
+    };
+
+    let described = fixture.run(json!({"tool":"echo","schema":true}));
+    assert!(described.content.as_deref().unwrap().contains("input:"));
+    assert_eq!(calls(&fixture), 0);
+
+    let called = fixture.run(json!({"tool":"echo"}));
+    assert_eq!(calls(&fixture), 1, "{:?}", called.content);
+    assert!(called.content.as_deref().unwrap().contains("{}"));
+
+    let empty = fixture.run(json!({"tool":"echo","arguments":{}}));
+    assert_eq!(calls(&fixture), 2, "{:?}", empty.content);
 }
 
 /// Configuration lookup and catalog existence are leaves; authority is checked by the machine.
@@ -493,10 +519,10 @@ fn failing_stdio_server_is_not_spawned_twice_on_tool_call() {
             tool_call_id: "call-broken".into(),
             arguments: Arc::new(McpArguments {
                 server: "broken".into(),
-                tool: Some("echo".into()),
-                arguments: Some(serde_json::Map::new()),
-                from: None,
-                schema: false,
+                ask: McpAsk::Call {
+                    tool: "echo".into(),
+                    arguments: McpInput::Given(serde_json::Map::new()),
+                },
                 store: None,
                 timeout: None,
             }),
@@ -567,10 +593,10 @@ fn stdio_server_rejecting_initialize_with_jsonrpc_error_is_not_spawned_twice() {
             tool_call_id: "call-init-err".into(),
             arguments: Arc::new(McpArguments {
                 server: "broken".into(),
-                tool: Some("echo".into()),
-                arguments: Some(serde_json::Map::new()),
-                from: None,
-                schema: false,
+                ask: McpAsk::Call {
+                    tool: "echo".into(),
+                    arguments: McpInput::Given(serde_json::Map::new()),
+                },
                 store: None,
                 timeout: None,
             }),

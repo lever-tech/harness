@@ -3,8 +3,8 @@ use super::{STATEMENT_MOST, format, trimmed_block};
 use lh_core::{
     argv::SHELL_NAME,
     conversation::{
-        self, AgentAction, AgentArguments, Arguments, Call, McpArguments, Skip, Status, Tool,
-        ToolResult,
+        self, AgentAction, AgentArguments, Arguments, Call, McpArguments, McpAsk, Skip, Status,
+        Tool, ToolResult,
     },
     error::Result,
     policy::{self, Action},
@@ -96,7 +96,7 @@ fn shell(args: &Arguments) -> (String, String) {
 fn mcp_extra(args: &McpArguments) -> String {
     let mut asks = String::new();
 
-    if args.schema {
+    if matches!(args.ask, McpAsk::Describe { .. }) {
         asks += " · schema";
     }
     asks += &output(args.store.as_deref(), false, args.timeout);
@@ -107,12 +107,7 @@ fn mcp_extra(args: &McpArguments) -> String {
 /// An MCP call asks a server for a tool, and reads its arguments from either
 /// the reply or a stored value: the core says so in one line.
 fn mcp(args: &McpArguments) -> (String, String) {
-    let what = conversation::mcp_line(
-        &args.server,
-        args.tool.as_deref(),
-        args.arguments.as_ref(),
-        args.from.as_deref(),
-    );
+    let what = conversation::mcp_line(&args.server, args.tool(), args.given(), args.from());
 
     (what, mcp_extra(args))
 }
@@ -559,7 +554,7 @@ fn pieces(called: &Called, width: usize) -> (Vec<String>, bool) {
         Ok(tool) => {
             let (what, extra) = request(&tool);
             let arguments =
-                matches!(&tool, Tool::Mcp(args) if args.arguments.is_some() || args.from.is_some());
+                matches!(&tool, Tool::Mcp(args) if args.given().is_some() || args.from().is_some());
             let held =
                 !extra.is_empty() || what.contains('\n') || arguments || clipped(called, width);
 
@@ -635,20 +630,12 @@ pub(super) fn review_call(call: &Call) -> String {
         }
 
         Ok(Tool::Mcp(args)) => {
-            let asks = mcp_extra(&args);
-            let mut head = args.server;
+            let head = conversation::mcp_line(&args.server, args.tool(), None, args.from())
+                + &mcp_extra(&args);
 
-            if let Some(tool) = args.tool {
-                head = head + " " + &tool;
-            }
-            if let Some(from) = args.from {
-                head += &format!(" < {from:?}");
-            }
-            head += &asks;
-
-            match args.arguments {
-                Some(arguments) => {
-                    let value = serde_json::Value::Object(arguments);
+            match args.given() {
+                Some(given) => {
+                    let value = serde_json::Value::Object(given.clone());
                     let pretty =
                         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
 

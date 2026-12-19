@@ -253,7 +253,11 @@ fn a_tool_the_catalog_left_out_is_not_refused() {
             "deep",
             json!({"server":"fake","tool":"t0_599","arguments":{}})
         ),
-        mcp(1, "nodesc", json!({"server":"fake","tool":"t0_599"})),
+        mcp(
+            1,
+            "nodesc",
+            json!({"server":"fake","tool":"t0_599","schema":true})
+        ),
         mcp(2, "list", json!({"server":"fake"})),
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), finished()]);

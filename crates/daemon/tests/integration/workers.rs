@@ -1051,7 +1051,7 @@ fn shell_timeout_and_effect_slot_bound() {
 /// A direct worker call still cannot start a server the profile does not offer.
 #[test]
 fn missing_mcp_config_is_refused_without_starting() {
-    use lh_core::conversation::McpArguments;
+    use lh_core::conversation::{McpArguments, McpAsk};
     use lh_session::machine::{McpCall, ToolRequest};
     use std::sync::Arc;
 
@@ -1060,10 +1060,7 @@ fn missing_mcp_config_is_refused_without_starting() {
         tool_call_id: "m".into(),
         arguments: Arc::new(McpArguments {
             server: "server".into(),
-            tool: None,
-            arguments: None,
-            from: None,
-            schema: false,
+            ask: McpAsk::List,
             timeout: None,
             store: None,
         }),
