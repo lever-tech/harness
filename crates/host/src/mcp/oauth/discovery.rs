@@ -37,23 +37,20 @@ fn get_json(client: &mut net::Network, url: &str, until: Until<'_>) -> Result<Op
     }
     response.json().map(Some)
 }
-fn origin(url: &Url) -> String {
-    format!("{}://{}", url.scheme, url.authority())
-}
 fn resource_urls(resource: &str) -> Result<Vec<String>> {
     let url = Url::endpoint(resource)?;
-    let root = format!("{}/.well-known/oauth-protected-resource", origin(&url));
+    let root = format!("{}/.well-known/oauth-protected-resource", url.origin());
     let mut urls = Vec::new();
-    if url.path != "/" {
-        urls.push(format!("{root}{}", url.path));
+    if url.path() != "/" {
+        urls.push(format!("{root}{}", url.path()));
     }
     urls.push(root);
     Ok(urls)
 }
 fn issuer_urls(issuer: &str) -> Result<Vec<String>> {
     let url = Url::endpoint(issuer)?;
-    let path = if url.path == "/" { "" } else { &url.path };
-    let root = origin(&url);
+    let path = if url.path() == "/" { "" } else { url.path() };
+    let root = url.origin();
     let mut urls = vec![
         format!("{root}/.well-known/oauth-authorization-server{path}"),
         format!("{root}/.well-known/openid-configuration{path}"),
@@ -151,10 +148,7 @@ fn challenge(headers: &[String]) -> Result<BTreeMap<String, String>> {
 /// downgrade HTTPS, or reach a newly discovered loopback/private endpoint.
 fn resource_metadata_url(resource: &Url, text: &str) -> Result<Url> {
     let metadata = Url::endpoint(text)?;
-    if metadata.scheme != resource.scheme
-        || metadata.host != resource.host
-        || metadata.port != resource.port
-    {
+    if !metadata.same_origin(resource) {
         return Err(Error::new("OAuthResourceMetadataOriginMismatch"));
     }
     Ok(metadata)
@@ -170,8 +164,8 @@ fn advertised_server(advertised: &str, issuer: &str) -> bool {
     let (Ok(url), Ok(other)) = (as_url(issuer), as_url(advertised)) else {
         return false;
     };
-    url.path == "/"
-        && other.path == "/"
+    url.path() == "/"
+        && other.path() == "/"
         && (advertised.strip_suffix('/') == Some(issuer)
             || issuer.strip_suffix('/') == Some(advertised))
 }

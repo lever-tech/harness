@@ -4,6 +4,7 @@ use lh_core::{
     conversation::{server_named, tool_named},
     error::{Error, Result},
     json::Int,
+    url::{Scheme, Url},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -336,13 +337,13 @@ fn static_headers(
 }
 /// HTTPS, or literal loopback HTTP, unless explicitly allowed. No query,
 /// userinfo or fragment can hide a configured credential.
-pub fn mcp_url(text: &str, allow_http: bool) -> Result<lh_core::url::Url> {
-    let url = lh_core::url::Url::endpoint(text)?;
+pub fn mcp_url(text: &str, allow_http: bool) -> Result<Url> {
+    let url = Url::endpoint(text)?;
     let loopback = url
         .name()
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback());
-    if url.scheme != "https" && !loopback && !allow_http {
+    if url.scheme() != Scheme::Https && !loopback && !allow_http {
         return Err(Error::new("InsecureMcpEndpoint"));
     }
     Ok(url)
@@ -355,9 +356,9 @@ pub fn mcp_scope(scope: &str) -> bool {
             .all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
 }
 /// Authorization metadata and token endpoints never inherit plaintext opt-in.
-pub fn mcp_oauth_url(text: &str) -> Result<lh_core::url::Url> {
-    let url = lh_core::url::Url::endpoint(text)?;
-    if url.scheme != "https" {
+pub fn mcp_oauth_url(text: &str) -> Result<Url> {
+    let url = Url::endpoint(text)?;
+    if url.scheme() != Scheme::Https {
         return Err(Error::new("InsecureOAuthEndpoint"));
     }
     Ok(url)

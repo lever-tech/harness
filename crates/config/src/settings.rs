@@ -16,7 +16,7 @@ use lh_core::{
     model::{CacheTtl, Dialect, Effort, Wire},
     policy::Policy,
     text,
-    url::Url,
+    url::{Scheme, Url},
     usage::{Billing, Cost},
 };
 use serde_json::{Map, Value};
@@ -243,7 +243,7 @@ impl Profile {
     /// allowed.
     fn validate_auth(&self) -> Result<()> {
         let url = Url::endpoint(&self.endpoint).map_err(|e| e.field("endpoint"))?;
-        if url.scheme == "http" && !self.allow_http && !loopback(&url) {
+        if url.scheme() == Scheme::Http && !self.allow_http && !loopback(&url) {
             return Err(Error::new("InvalidTransport").field("endpoint"));
         }
         let command = self.api_key_command.as_deref();
@@ -406,7 +406,7 @@ impl Config {
     }
 }
 fn loopback(url: &Url) -> bool {
-    matches!(url.host.as_str(), "127.0.0.1" | "[::1]" | "localhost")
+    matches!(url.host(), "127.0.0.1" | "[::1]" | "localhost")
 }
 /// The portable provider frame. Previously used MCP and agent tools stay
 /// declared even when a profile no longer offers new calls to them.

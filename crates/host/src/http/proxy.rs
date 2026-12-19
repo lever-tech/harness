@@ -2,7 +2,7 @@
 //! proxies only, without credentials. HTTPS goes through a `CONNECT` tunnel,
 //! so the proxy sees the host but not the request.
 use lh_core::error::{Error, Result};
-use lh_core::url::Url;
+use lh_core::url::{Scheme, Url};
 use std::ffi::OsString;
 
 #[derive(Debug, Default)]
@@ -54,10 +54,10 @@ impl Proxies {
                     .strip_suffix(entry)
                     .is_some_and(|rest| rest.ends_with('.'))
         });
-        match url.scheme.as_str() {
+        match url.scheme() {
             _ if direct => None,
-            "https" => self.https.as_ref(),
-            _ => self.http.as_ref(),
+            Scheme::Https => self.https.as_ref(),
+            Scheme::Http => self.http.as_ref(),
         }
     }
 }
@@ -82,7 +82,9 @@ fn parse(value: &str) -> Result<Url> {
         false => Url::parse(&format!("http://{value}")),
     };
     match url {
-        Ok(url) if url.scheme == "http" && url.path == "/" && url.query.is_none() => Ok(url),
+        Ok(url) if url.scheme() == Scheme::Http && url.path() == "/" && url.query().is_none() => {
+            Ok(url)
+        }
         _ => Err(Error::new("InvalidProxy")),
     }
 }

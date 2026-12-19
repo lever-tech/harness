@@ -4,17 +4,38 @@
 use crate::error::{Error, Result};
 use core::net::Ipv6Addr;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    Https,
+}
+impl Scheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+    /// The port of a URL that writes none.
+    pub const fn port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Made only by `parse`, so every part is one that passed its checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Url {
-    /// `http` or `https`.
-    pub scheme: String,
+    scheme: Scheme,
     /// Lowercase; an IPv6 address keeps its brackets.
-    pub host: String,
-    /// As written, else the scheme's own.
-    pub port: u16,
+    host: String,
+    /// As written, else the scheme's own; never 0.
+    port: u16,
     /// Starts with `/`.
-    pub path: String,
-    pub query: Option<String>,
+    path: String,
+    query: Option<String>,
 }
 
 impl Url {
@@ -26,10 +47,9 @@ impl Url {
             return Err(invalid());
         }
         let (scheme, rest) = text.split_once("://").ok_or_else(invalid)?;
-        let scheme = scheme.to_ascii_lowercase();
-        let default = match scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
+        let scheme = match scheme.to_ascii_lowercase().as_str() {
+            "http" => Scheme::Http,
+            "https" => Scheme::Https,
             _ => return Err(invalid()),
         };
         let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -53,7 +73,7 @@ impl Url {
             return Err(invalid());
         }
         let port = match port {
-            "" => default,
+            "" => scheme.port(),
             port => {
                 let digits = port.strip_prefix(':').ok_or_else(invalid)?;
                 if digits.is_empty()
@@ -92,6 +112,21 @@ impl Url {
             false => Ok(url),
         }
     }
+    pub fn scheme(&self) -> Scheme {
+        self.scheme
+    }
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
     /// The host as a name to look up or verify: an IPv6 address without
     /// its brackets.
     pub fn name(&self) -> &str {
@@ -108,10 +143,17 @@ impl Url {
     }
     /// The host and, when it is not the scheme's own, the port.
     pub fn authority(&self) -> String {
-        match (self.scheme.as_str(), self.port) {
-            ("http", 80) | ("https", 443) => self.host.clone(),
-            (_, port) => format!("{}:{port}", self.host),
+        match self.port == self.scheme.port() {
+            true => self.host.clone(),
+            false => format!("{}:{}", self.host, self.port),
         }
+    }
+    /// The scheme and the authority: what a path is added to.
+    pub fn origin(&self) -> String {
+        format!("{}://{}", self.scheme.as_str(), self.authority())
+    }
+    pub fn same_origin(&self, other: &Self) -> bool {
+        (self.scheme, &self.host, self.port) == (other.scheme, &other.host, other.port)
     }
 }
 
@@ -134,7 +176,7 @@ pub const GEMINI_HOST: &str = "generativelanguage.googleapis.com";
 pub fn backend_host(endpoint: &str) -> Option<String> {
     Url::parse(endpoint)
         .ok()
-        .filter(|url| url.scheme == "https")
+        .filter(|url| url.scheme == Scheme::Https)
         .map(|url| url.host)
 }
 
@@ -168,7 +210,8 @@ mod tests {
     #[test]
     fn parts_are_split_and_checked_as_written() {
         let url = Url::parse("HTTPS://API.Example.com:8443/v1/x?a=b%20c").unwrap();
-        assert_eq!(url.scheme, "https");
+        assert_eq!(url.scheme, Scheme::Https);
+        assert_eq!(url.origin(), "https://api.example.com:8443");
         assert_eq!(url.host, "api.example.com");
         assert_eq!(url.port, 8443);
         assert_eq!(url.target(), "/v1/x?a=b%20c");
@@ -180,6 +223,11 @@ mod tests {
         );
         assert_eq!(url.target(), "/");
         assert_eq!(Url::parse("https://h:443/").unwrap().authority(), "h");
+        let same = |a: &str, b: &str| Url::parse(a).unwrap().same_origin(&Url::parse(b).unwrap());
+        assert!(same("https://h/a?x", "HTTPS://H:443/b"));
+        for other in ["http://h/", "https://h:444/", "https://i/"] {
+            assert!(!same("https://h/", other), "{other}");
+        }
         for bad in [
             "https://user@h/",
             "https://u:p@h/",

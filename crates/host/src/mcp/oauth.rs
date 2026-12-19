@@ -186,7 +186,7 @@ impl OAuth {
         writeln!(
             out,
             "On SSH, forward browser localhost port {} to the same port on this host.",
-            lh_core::url::Url::parse(redirect)?.port
+            lh_core::url::Url::parse(redirect)?.port()
         )?;
         out.flush()?;
         let code = receive(&url, &state, &meta)?;

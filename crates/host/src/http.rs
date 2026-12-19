@@ -17,7 +17,7 @@ use crate::{
 pub(crate) use body::LINE_LIMIT;
 use body::{Body, Head, token};
 use lh_core::error::{Error, Fact, Result};
-use lh_core::url::Url;
+use lh_core::url::{Scheme, Url};
 use proxy::Proxies;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer, pki_types::pem::PemObject};
 use std::{
@@ -302,7 +302,7 @@ impl Client {
         };
         // Through a proxy, plain HTTP names the whole URL.
         let target = match proxy {
-            Some(_) if url.scheme == "http" => {
+            Some(_) if url.scheme() == Scheme::Http => {
                 format!("http://{}{}", url.authority(), url.target())
             }
             _ => url.target(),
@@ -332,10 +332,10 @@ impl Client {
     ) -> Result<Stream<'a>> {
         let peer = proxy.unwrap_or(url);
         // Host and port only: a URL's path or query can hold a key.
-        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host, url.port));
+        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host(), url.port()));
         // The roots load before connecting: loading system roots can take
         // seconds, long enough for a server to drop an idle connection.
-        let tls = match url.scheme == "https" {
+        let tls = match url.scheme() == Scheme::Https {
             true => Some(self.tls()?),
             false => None,
         };
@@ -343,7 +343,7 @@ impl Client {
         let open_end = deadline.map_or(bound, |end| end.min(bound));
         let addresses = stream::resolve(
             peer.name(),
-            peer.port,
+            peer.port(),
             flags,
             &self.clock,
             open_end,
@@ -378,7 +378,7 @@ impl Client {
         deadline: Option<Instant>,
     ) -> Result<Stream<'a>> {
         let peer = proxy.unwrap_or(url);
-        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host, url.port));
+        let host = |url: &Url| Fact::Detail("host", format!("{}:{}", url.host(), url.port()));
         let caller_ok = || {
             cancel::check(flags.0)?;
             if let Some(flag) = flags.1 {
@@ -470,10 +470,10 @@ impl Client {
 impl Key {
     fn of(url: &Url, proxy: Option<&Url>) -> Self {
         Self {
-            tls: url.scheme == "https",
-            host: url.host.clone(),
-            port: url.port,
-            proxy: proxy.map(|proxy| (proxy.host.clone(), proxy.port)),
+            tls: url.scheme() == Scheme::Https,
+            host: url.host().to_owned(),
+            port: url.port(),
+            proxy: proxy.map(|proxy| (proxy.host().to_owned(), proxy.port())),
         }
     }
 }
@@ -538,7 +538,7 @@ fn request(url: &Url, options: &Request<'_>) -> Result<Vec<u8>> {
     Ok(head.into_bytes())
 }
 fn tunnel<'a>(mut stream: Stream<'a>, url: &Url) -> Result<Stream<'a>> {
-    let authority = format!("{}:{}", url.host, url.port);
+    let authority = format!("{}:{}", url.host(), url.port());
     stream.write_all(
         format!("CONNECT {authority} HTTP/1.1\r\nhost: {authority}\r\n\r\n").as_bytes(),
     )?;

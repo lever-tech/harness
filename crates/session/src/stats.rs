@@ -1039,9 +1039,7 @@ impl Aggregator {
 }
 
 fn provider_name(endpoint: &str) -> String {
-    Url::parse(endpoint)
-        .map(|url| url.host)
-        .unwrap_or_else(|_| endpoint.to_owned())
+    Url::parse(endpoint).map_or_else(|_| endpoint.to_owned(), |url| url.host().to_owned())
 }
 
 fn bucket_key(group_by: GroupBy, ts_ms: u64, model: &str, provider: &str, profile: &str) -> String {
