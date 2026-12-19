@@ -2,7 +2,10 @@
 //! side reads a file's bytes, hashes them, and recognises their structure.
 use crate::{text, value::Id};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, num::NonZeroU32};
+use std::{
+    collections::{BTreeSet, HashMap},
+    num::NonZeroU32,
+};
 
 /// Bytes of one file: the most a 512 MiB request, the largest any provider
 /// takes, can carry in base64.
@@ -345,22 +348,22 @@ pub fn sanitize_name(raw: &str, fallback_stem: &str, fallback_ext: Option<&str>)
     }
 }
 
-/// Returns `base` if `taken(base)` is false, otherwise appends `-2`, `-3`, …
-/// before any extension while staying within `NAME_LIMIT` and `store_named`.
-pub fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
+/// `base` when no file has that name, else `base` with `-2`, `-3`, … before
+/// any extension: the first no file has, within `NAME_LIMIT` and
+/// `store_named`.
+pub fn unique_name(base: &str, taken: &BTreeSet<String>) -> String {
     let base = if crate::conversation::store_named(base) {
         base.to_owned()
     } else {
         sanitize_name(base, "file", None)
     };
-    if !taken(&base) {
+    if !taken.contains(&base) {
         return base;
     }
 
     let (stem, ext) = split_extension(&base);
     let suffix_ext = ext.map(|e| format!(".{e}")).unwrap_or_default();
-
-    for n in 2..=10_000_usize {
+    let numbered = |n: usize| {
         let tag = format!("-{n}");
         let limit = crate::conversation::NAME_LIMIT
             .saturating_sub(suffix_ext.len())
@@ -371,13 +374,18 @@ pub fn unique_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
         }
         let head = stem[..cut].trim_end_matches(['-', '_', '.']);
         let head = if head.is_empty() { "file" } else { head };
-        let candidate = format!("{head}{tag}{suffix_ext}");
-        if crate::conversation::store_named(&candidate) && !taken(&candidate) {
-            return candidate;
-        }
-    }
+        let name = format!("{head}{tag}{suffix_ext}");
+        debug_assert!(crate::conversation::store_named(&name), "{name}");
 
-    base
+        name
+    };
+
+    // Two numbers never make one name, so of one name more than are taken,
+    // one is free.
+    (2..taken.len() + 3)
+        .map(numbered)
+        .find(|name| !taken.contains(name))
+        .expect("more names than are taken")
 }
 
 #[cfg(test)]
@@ -593,24 +601,38 @@ mod tests {
 
     #[test]
     fn unique_name_deduplicates_and_stays_within_limit() {
-        use std::collections::BTreeSet;
+        use crate::conversation::{NAME_LIMIT, store_named};
 
         let mut used = BTreeSet::new();
-        let first = unique_name("clip.png", |n| used.contains(n));
-        used.insert(first.clone());
-        let second = unique_name("clip.png", |n| used.contains(n));
-        used.insert(second.clone());
-        let third = unique_name("clip.png", |n| used.contains(n));
-        assert_eq!(
-            [first, second, third],
-            ["clip.png", "clip-2.png", "clip-3.png"]
-        );
+        let names: Vec<String> = (0..120)
+            .map(|_| {
+                let name = unique_name("clip.png", &used);
+                assert!(used.insert(name.clone()), "{name} was taken");
+                name
+            })
+            .collect();
+        assert_eq!(names[..3], ["clip.png", "clip-2.png", "clip-3.png"]);
+        assert_eq!(names[119], "clip-120.png");
 
-        let max_name = format!("{}.png", "x".repeat(60));
-        assert_eq!(max_name.len(), crate::conversation::NAME_LIMIT);
-        let dedup = unique_name(&max_name, |n| n == max_name);
-        assert!(dedup.len() <= crate::conversation::NAME_LIMIT);
-        assert!(dedup.ends_with("-2.png"));
-        assert!(crate::conversation::store_named(&dedup));
+        // A name as long as one may be gives up its end to the number, and
+        // the name that makes is passed over when it is taken too.
+        let longest = format!("{}.png", "x".repeat(60));
+        assert_eq!(longest.len(), NAME_LIMIT);
+        let mut used = BTreeSet::from([longest.clone()]);
+        let second = unique_name(&longest, &used);
+        assert_eq!(second, format!("{}-2.png", "x".repeat(58)));
+        used.insert(second.clone());
+        assert_eq!(
+            unique_name(&second, &used),
+            format!("{}-3.png", "x".repeat(58))
+        );
+        for n in 0..40 {
+            let name = unique_name(&longest, &used);
+            assert!(name.len() <= NAME_LIMIT && store_named(&name), "{name}");
+            assert!(used.insert(name), "the name of round {n} was taken");
+        }
+
+        // A name no store takes is cleaned first.
+        assert_eq!(unique_name("a b.png", &BTreeSet::new()), "a-b.png");
     }
 }

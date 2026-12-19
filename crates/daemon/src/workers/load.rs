@@ -104,7 +104,7 @@ pub(super) fn along(
         let media = takes(&bytes, allowed, &upload.name).map_err(invalid)?;
         let clean =
             lh_core::media::sanitize_name(&upload.name, "file", Some(media.kind().extension()));
-        let unique = lh_core::media::unique_name(&clean, |n| used.contains(n));
+        let unique = lh_core::media::unique_name(&clean, &used);
         used.insert(unique.clone());
         kept.push(media.named(unique).map_err(|why| invalid(why.into()))?);
     }
@@ -165,7 +165,7 @@ pub(super) fn along(
             .and_then(|n| n.to_str())
             .unwrap_or("file");
         let clean = lh_core::media::sanitize_name(raw_name, "file", Some(media.kind().extension()));
-        let unique = lh_core::media::unique_name(&clean, |n| used.contains(n));
+        let unique = lh_core::media::unique_name(&clean, &used);
         used.insert(unique.clone());
         let media = media.named(unique).map_err(|why| invalid(why.into()))?;
 
