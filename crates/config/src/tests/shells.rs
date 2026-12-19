@@ -63,8 +63,8 @@ fn a_profile_that_names_no_shells_has_the_one_of_every_default() {
     assert_eq!(shell.input, InputMode::Arg);
     assert!(shell.env.is_empty());
     assert_eq!(shell.description, None);
-    assert_eq!(shell.timeout_s.0, 60);
-    assert_eq!(shell.output_bytes.0, 32768);
+    assert_eq!(shell.timeout_s.get(), 60);
+    assert_eq!(shell.output_bytes.get(), 32768);
 }
 
 #[test]
@@ -82,8 +82,8 @@ fn a_shell_record_carries_its_command_and_every_limit() {
     assert_eq!(shell.input, InputMode::Stdin);
     assert_eq!(shell.env["PGDATABASE"], "main");
     assert_eq!(shell.description.as_deref(), Some(Path::new("/tmp/db.md")));
-    assert_eq!(shell.timeout_s.0, 300);
-    assert_eq!(shell.output_bytes.0, 4096);
+    assert_eq!(shell.timeout_s.get(), 300);
+    assert_eq!(shell.output_bytes.get(), 4096);
 }
 
 #[test]
@@ -470,10 +470,10 @@ fn shell_timeouts_support_configurable_max_and_zero_for_indefinite() {
         ),
     )
     .unwrap();
-    assert_eq!(loaded.profile.shells[0].timeout_s.0, 0);
-    assert_eq!(loaded.profile.shells[0].max_timeout_s.0, 0);
-    assert_eq!(loaded.profile.shells[1].timeout_s.0, 30);
-    assert_eq!(loaded.profile.shells[1].max_timeout_s.0, 300);
+    assert_eq!(loaded.profile.shells[0].timeout_s.get(), 0);
+    assert_eq!(loaded.profile.shells[0].max_timeout_s.get(), 0);
+    assert_eq!(loaded.profile.shells[1].timeout_s.get(), 30);
+    assert_eq!(loaded.profile.shells[1].max_timeout_s.get(), 300);
 
     let frame = crate::settings::frame(&loaded, &[]);
     let long_timeout = &frame.tools[0]["parameters"]["properties"]["timeout"];
@@ -515,8 +515,8 @@ fn meter_is_off_by_default_and_supports_template_and_command() {
         meter.command.as_ref().unwrap().words(),
         ["/bin/sh", "-c", "cat"]
     );
-    assert_eq!(meter.timeout_s.0, 5);
-    assert_eq!(meter.max_bytes.0, 256);
+    assert_eq!(meter.timeout_s.get(), 5);
+    assert_eq!(meter.max_bytes.get(), 256);
 
     let empty = load(
         None,

@@ -729,7 +729,7 @@ pub struct Above {
 impl Cost {
     pub(crate) fn rates(&self, prompt_tokens: u64) -> Self {
         match self.above {
-            Some(above) if prompt_tokens > u64::from(above.tokens.0) => Self {
+            Some(above) if prompt_tokens > u64::from(above.tokens.get()) => Self {
                 input_usd_per_million: above.input_usd_per_million,
                 output_usd_per_million: above.output_usd_per_million,
                 cache_read_usd_per_million: above.cache_read_usd_per_million,
@@ -751,9 +751,7 @@ impl Cost {
             self.cache_write_usd_per_million,
         ];
         // The largest prompt is priced at `above`'s rates.
-        let above = self
-            .above
-            .is_none_or(|above| above.tokens.valid() && self.rates(u64::MAX).valid());
+        let above = self.above.is_none_or(|_| self.rates(u64::MAX).valid());
         rates.into_iter().flatten().all(valid) && above
     }
 }
@@ -859,22 +857,26 @@ mod tests {
 
     #[test]
     fn a_prompt_past_the_tier_prices_the_whole_request_at_its_rates() {
-        let mut cost: Cost = log(
+        let tiered = |tokens: u64| {
             json!({"input_usd_per_million":1.0,"output_usd_per_million":5.0,
             "cache_read_usd_per_million":0.1,"cache_write_usd_per_million":2.0,
-            "above":{"tokens":100,"input_usd_per_million":5.0,"output_usd_per_million":25.0,
-                "cache_read_usd_per_million":0.5}}),
-        );
+            "above":{"tokens":tokens,"input_usd_per_million":5.0,"output_usd_per_million":25.0,
+                "cache_read_usd_per_million":0.5}})
+        };
         for (tokens, valid) in [
             (0, false),
             (1, true),
             (1_000_000_000, true),
             (1_000_000_001, false),
         ] {
-            let mut constructed = cost;
-            constructed.above.as_mut().unwrap().tokens = Int(tokens);
-            assert_eq!(constructed.valid(), valid, "threshold {tokens}");
+            let read = serde_json::from_value::<Cost>(tiered(tokens));
+            assert_eq!(
+                read.is_ok_and(|cost| cost.valid()),
+                valid,
+                "threshold {tokens}"
+            );
         }
+        let mut cost: Cost = log(tiered(100));
         let usage = |prompt, cached: Option<u64>, write: Option<u64>| -> Usage {
             log(json!({"prompt_tokens":prompt,"completion_tokens":10,
                 "cached_tokens":cached,"cache_write_tokens":write}))

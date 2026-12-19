@@ -311,8 +311,8 @@ fn inline_and_named_records_resolve_to_the_same_settings() {
         b.profile.tool_descriptions.mcp
     );
     assert_eq!(a.profile.shells, b.profile.shells);
-    assert_eq!(a.profile.max_running_agents.0, 32);
-    assert_eq!(a.profile.retry_budget_s.0, 300);
+    assert_eq!(a.profile.max_running_agents.get(), 32);
+    assert_eq!(a.profile.retry_budget_s.get(), 300);
     assert!(!a.profile.hidden);
 }
 
@@ -415,7 +415,7 @@ fn unsigned_typed_fields_deliver_the_unsigned_visitor_and_enforce_the_bound() {
     )])
     .unwrap();
     let at = |name| tree.find(name).unwrap().unwrap().at;
-    assert_eq!(tree.typed::<Int<1, 64>>(at("n")).unwrap(), Int(42));
+    assert_eq!(tree.typed::<Int<1, 64>>(at("n")).unwrap().get(), 42);
     assert!(tree.typed::<Int<1, 64>>(at("bad")).is_err());
     assert_eq!(tree.typed::<u64>(at("big")).unwrap(), u64::MAX);
 }
@@ -519,7 +519,7 @@ fn replacing_an_entry_has_no_field_fallback_and_uses_the_receivers_names() {
     let tree = files(&[("/home/config.yaml", &root), ("/home/crew.yaml", crew)]).unwrap();
     let cfg = parse(&tree, None).unwrap();
     assert_eq!(cfg.name, "crew/lead");
-    assert_eq!(cfg.profile.max_running_agents.0, 32);
+    assert_eq!(cfg.profile.max_running_agents.get(), 32);
     assert!(cfg.profile.rules.is_none());
 }
 

@@ -53,9 +53,9 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
     let frame = lh_config::settings::frame(config, &[]);
     let limits = |shell: &lh_config::layer::ShellSpec| machine::ShellLimits {
         name: shell.name.clone(),
-        timeout_s: shell.timeout_s.0,
-        max_timeout_s: shell.max_timeout_s.0,
-        output_bytes: shell.output_bytes.0 as usize,
+        timeout_s: shell.timeout_s.get(),
+        max_timeout_s: shell.max_timeout_s.get(),
+        output_bytes: shell.output_bytes.get() as usize,
         moves: lh_host::config::moves(shell),
     };
     let machine = machine::Config {
@@ -63,25 +63,25 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
         shells: (config.profile.shells.iter()).map(limits).collect(),
         view: !config.profile.media.is_empty(),
         retry: Budget {
-            elapsed_ms: u64::from(config.profile.retry_budget_s.0) * 1000,
+            elapsed_ms: u64::from(config.profile.retry_budget_s.get()) * 1000,
             seed: seed(id),
             ..Budget::default()
         },
         compact_threshold: config
             .profile
             .compact_threshold
-            .map(|value| u64::from(value.0)),
+            .map(|value| u64::from(value.get())),
         context_tokens: config
             .profile
             .context_tokens
-            .map(|value| u64::from(value.0)),
+            .map(|value| u64::from(value.get())),
         compaction: config.profile.compaction.clone(),
         compact_prompt: Some(config.prompts.compact.clone()),
         billing: config.profile.billing,
         efforts: config.profile.efforts.clone(),
         default_effort: config.profile.effort,
         model_name: config.model_name.clone(),
-        max_running_agents: Some(config.profile.max_running_agents.0),
+        max_running_agents: Some(config.profile.max_running_agents.get()),
     };
 
     (frame, machine)
@@ -133,7 +133,7 @@ fn root(config: &Config) -> Grant {
     Grant::root(
         Tree {
             auto: config.auto,
-            running: config.profile.max_running_agents.0,
+            running: config.profile.max_running_agents.get(),
             attended: false,
         },
         layer(config),

@@ -11,14 +11,36 @@ use std::{
     io::{self, Write},
 };
 
-/// A whole number in `MIN..=MAX`. Out of range fails the parse, so the error
-/// quotes the line.
+/// A whole number in `MIN..=MAX`: one outside it is never made. Out of range
+/// fails the parse, so the error quotes the line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Int<const MIN: u32, const MAX: u32>(pub u32);
+pub struct Int<const MIN: u32, const MAX: u32>(u32);
 impl<const MIN: u32, const MAX: u32> Int<MIN, MAX> {
-    /// Also check values constructed in Rust before writing them to a log.
-    pub(crate) fn valid(self) -> bool {
-        (MIN..=MAX).contains(&self.0)
+    pub const fn new(n: u32) -> Option<Self> {
+        if MIN <= n && n <= MAX {
+            Some(Self(n))
+        } else {
+            None
+        }
+    }
+    /// A constant, checked when the program is compiled.
+    pub const fn of<const N: u32>() -> Self {
+        const { assert!(MIN <= N && N <= MAX, "the constant is outside the range") };
+        Self(N)
+    }
+    /// The number in the range nearest to `n`.
+    pub const fn nearest(n: u32) -> Self {
+        const { assert!(MIN <= MAX, "the range is empty") };
+        Self(if n < MIN {
+            MIN
+        } else if n > MAX {
+            MAX
+        } else {
+            n
+        })
+    }
+    pub const fn get(self) -> u32 {
+        self.0
     }
 }
 impl<'de, const MIN: u32, const MAX: u32> Deserialize<'de> for Int<MIN, MAX> {
@@ -33,9 +55,8 @@ impl<const MIN: u32, const MAX: u32> Visitor<'_> for Int<MIN, MAX> {
         write!(f, "a whole number in {MIN}..={MAX}")
     }
     fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self, E> {
-        let fits = u32::try_from(n).ok().filter(|n| (MIN..=MAX).contains(n));
-        fits.map(Self)
-            .ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
+        let fits = u32::try_from(n).ok().and_then(Self::new);
+        fits.ok_or_else(|| E::invalid_value(Unexpected::Unsigned(n), &self))
     }
 }
 
@@ -165,17 +186,22 @@ pub fn optional<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
 mod tests {
     use super::*;
     #[test]
-    fn whole_numbers_reject_bad_parses_and_constructed_values() {
-        for good in ["1", "2", "3"] {
+    fn a_whole_number_outside_its_range_is_never_made() {
+        for (good, n) in [("1", 1), ("2", 2), ("3", 3)] {
             let number: Int<1, 3> = parse(good.as_bytes()).unwrap();
-            assert!(number.valid());
+            assert_eq!(Some(number), Int::new(n));
+            assert_eq!(number.get(), n);
             assert_eq!(serde_json::to_string(&number).unwrap(), good);
         }
         for bad in ["0", "4", "-1", "1.5", "4294967296", "\"2\"", "null"] {
             assert!(parse::<Int<1, 3>>(bad.as_bytes()).is_err(), "{bad}");
         }
-        assert!(!Int::<1, 3>(0).valid());
-        assert!(!Int::<1, 3>(4).valid());
+        assert_eq!(Int::<1, 3>::new(0), None);
+        assert_eq!(Int::<1, 3>::new(4), None);
+        assert_eq!(Int::<1, 3>::of::<2>().get(), 2);
+        for (n, nearest) in [(0, 1), (1, 1), (3, 3), (4, 3), (u32::MAX, 3)] {
+            assert_eq!(Int::<1, 3>::nearest(n).get(), nearest);
+        }
     }
 
     #[test]

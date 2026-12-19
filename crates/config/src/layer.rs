@@ -53,9 +53,9 @@ impl ShellSpec {
             input: InputMode::Arg,
             env: BTreeMap::new(),
             description: None,
-            timeout_s: Int(lh_core::argv::SHELL_TIMEOUT_S),
-            max_timeout_s: Int(lh_core::conversation::TIMEOUT_LIMIT),
-            output_bytes: Int(lh_core::argv::SHELL_OUTPUT_BYTES),
+            timeout_s: Int::of::<{ lh_core::argv::SHELL_TIMEOUT_S }>(),
+            max_timeout_s: Int::of::<{ lh_core::conversation::TIMEOUT_LIMIT }>(),
+            output_bytes: Int::of::<{ lh_core::argv::SHELL_OUTPUT_BYTES }>(),
         }
     }
 }

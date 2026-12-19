@@ -107,7 +107,9 @@ impl Host {
             name,
             efforts: Some(efforts),
             effort: profile.effort,
-            context_tokens: profile.compact_threshold.map(|value| u64::from(value.0)),
+            context_tokens: profile
+                .compact_threshold
+                .map(|value| u64::from(value.get())),
         }
     }
 }

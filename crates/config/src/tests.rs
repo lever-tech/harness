@@ -104,7 +104,7 @@ fn a_file_that_sets_no_policy_gets_the_default_which_allows_agent_calls() {
 
 #[test]
 fn compaction_starts_32k_tokens_before_the_window_ends() {
-    let threshold = |fields: Value| ok(fields).profile.compact_threshold.map(|n| n.0);
+    let threshold = |fields: Value| ok(fields).profile.compact_threshold.map(Int::get);
     // The reply cap is not part of the reserve, and it is never below one token.
     let cases = json!([
         [{}, null],
@@ -248,7 +248,7 @@ fn invalid_profile_fields_name_their_error() {
 #[test]
 fn an_output_cap_is_any_positive_whole_number() {
     let cfg = ok(json!({"max_tokens": 384_000}));
-    assert_eq!(cfg.profile.max_tokens, Some(Int(384_000)));
+    assert_eq!(cfg.profile.max_tokens, Int::new(384_000));
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn cost_rates_are_optional() {
             "output_usd_per_million": 2.5, "cache_read_usd_per_million": 0.05},
     }));
     let above = tiered.above.unwrap();
-    assert_eq!(above.tokens.0, 100_000);
+    assert_eq!(above.tokens.get(), 100_000);
     assert_eq!(above.cache_read_usd_per_million, Some(0.05));
     assert_eq!(above.cache_write_usd_per_million, None);
 }
@@ -374,14 +374,14 @@ fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
 
 #[test]
 fn retry_budget_defaults_to_five_minutes_and_has_explicit_bounds() {
-    assert_eq!(ok(json!({})).profile.retry_budget_s.0, 300);
+    assert_eq!(ok(json!({})).profile.retry_budget_s.get(), 300);
     for seconds in [0, 1, 300, 1800] {
         assert_eq!(
             top(json!({"retry_budget_s": seconds}))
                 .unwrap()
                 .profile
                 .retry_budget_s
-                .0,
+                .get(),
             seconds
         );
     }
@@ -609,9 +609,9 @@ fn a_role_prefers_efforts_and_the_model_carries_the_one_it_takes() {
         "compact_reserve": 8000,
         "context_tokens": 100000,
     }));
-    assert_eq!(cfg.profile.compact_threshold, Some(Int(32000)));
+    assert_eq!(cfg.profile.compact_threshold, Int::new(32000));
     let cfg = ok(json!({"context_tokens": 100000, "compact_reserve": 8000}));
-    assert_eq!(cfg.profile.compact_threshold, Some(Int(92000)));
+    assert_eq!(cfg.profile.compact_threshold, Int::new(92000));
     // A profile that still writes the threshold is told where it moved.
     let stale = json!({"profiles": {"a": {
         "model": {"id": "m", "provider": {"endpoint": "https://provider.invalid/x"}},
@@ -726,15 +726,15 @@ fn a_model_named_for_one_run_replaces_the_profiles() {
     let plain = parse(None).unwrap();
     assert_eq!(plain.profile.id, "small-id");
     assert_eq!(plain.profile.endpoint, "https://provider.invalid/small");
-    assert_eq!(plain.profile.compact_threshold, Some(Int(68000)));
+    assert_eq!(plain.profile.compact_threshold, Int::new(68000));
 
     // Named for one run, the other model's whole record is the one it runs
     // on: provider, window, threshold, efforts and rates.
     let paired = parse(Some("big")).unwrap();
     assert_eq!(paired.profile.id, "big-id");
     assert_eq!(paired.profile.endpoint, "https://provider.invalid/big");
-    assert_eq!(paired.profile.context_tokens, Some(Int(200000)));
-    assert_eq!(paired.profile.compact_threshold, Some(Int(1234)));
+    assert_eq!(paired.profile.context_tokens, Int::new(200000));
+    assert_eq!(paired.profile.compact_threshold, Int::new(1234));
     assert_eq!(
         paired.profile.efforts,
         Some(vec![Effort::Low, Effort::High])
@@ -958,14 +958,14 @@ fn schema_docs_and_limits_agree_with_shared_constants() {
     }
 
     assert_eq!(
-        ok(json!({})).profile.compact_reserve.0,
+        ok(json!({})).profile.compact_reserve.get(),
         COMPACT_RESERVE_DEFAULT
     );
     assert_eq!(
         ok(json!({"compact_reserve": 16000}))
             .profile
             .compact_reserve
-            .0,
+            .get(),
         16000
     );
 

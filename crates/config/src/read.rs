@@ -736,8 +736,9 @@ fn resolved(
     let context_tokens: Option<Int<1, 1_000_000_000>> = m.typed("context_tokens")?;
     let compact_reserve: Int<1, 1_000_000_000> = p
         .typed("compact_reserve")?
-        .unwrap_or(Int(COMPACT_RESERVE_DEFAULT));
-    let room = context_tokens.map(|window| Int(window.0.saturating_sub(compact_reserve.0).max(1)));
+        .unwrap_or(Int::of::<COMPACT_RESERVE_DEFAULT>());
+    let room = context_tokens
+        .map(|window| Int::nearest(window.get().saturating_sub(compact_reserve.get())));
     if let Some(at) = p.get("compact_threshold") {
         let reason = "how full the window may be before compaction is the model's: \
                       write `compact_threshold` under `model`";
@@ -830,7 +831,7 @@ fn resolved(
         compaction: p.typed("compaction")?.unwrap_or_default(),
         max_running_agents: p
             .typed("max_running_agents")?
-            .unwrap_or(Int(MAX_RUNNING_AGENTS_DEFAULT)),
+            .unwrap_or(Int::of::<MAX_RUNNING_AGENTS_DEFAULT>()),
         tool_descriptions: tools(p, &mut paths)?,
         shells,
         meter: meter(p, &mut paths)?,
@@ -852,7 +853,7 @@ fn resolved(
         proxy_env: provider.typed("proxy_env")?.unwrap_or(false),
         retry_budget_s: p
             .typed("retry_budget_s")?
-            .unwrap_or(Int(RETRY_BUDGET_S_DEFAULT)),
+            .unwrap_or(Int::of::<RETRY_BUDGET_S_DEFAULT>()),
         mcp_servers: selected.definitions,
         absent_servers: selected.absent,
         confined: paths.confined,
@@ -981,14 +982,17 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
         let description = paths.optional(&record, "description")?;
         let timeout_s = record
             .typed::<Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>>("timeout_s")?
-            .unwrap_or(Int(argv::SHELL_TIMEOUT_S));
+            .unwrap_or(Int::of::<{ argv::SHELL_TIMEOUT_S }>());
         let max_timeout_s = record
             .typed::<Int<0, { lh_core::conversation::TIMEOUT_LIMIT }>>("max_timeout_s")?
-            .unwrap_or(Int(lh_core::conversation::TIMEOUT_LIMIT));
-        if max_timeout_s.0 > 0 && (timeout_s.0 == 0 || timeout_s.0 > max_timeout_s.0) {
+            .unwrap_or(Int::of::<{ lh_core::conversation::TIMEOUT_LIMIT }>());
+        if max_timeout_s.get() > 0
+            && (timeout_s.get() == 0 || timeout_s.get() > max_timeout_s.get())
+        {
             let reason = format!(
                 "timeout_s must be 1 to {} when max_timeout_s is {}",
-                max_timeout_s.0, max_timeout_s.0
+                max_timeout_s.get(),
+                max_timeout_s.get()
             );
             let where_at = record
                 .need("timeout_s")
@@ -1001,7 +1005,7 @@ fn shells(p: &Record<'_>, paths: &mut Paths) -> Result<Vec<ShellSpec>> {
         }
         let output_bytes = record
             .typed::<Int<1024, 1_048_576>>("output_bytes")?
-            .unwrap_or(Int(argv::SHELL_OUTPUT_BYTES));
+            .unwrap_or(Int::of::<{ argv::SHELL_OUTPUT_BYTES }>());
         let input = record.typed("input")?.unwrap_or(InputMode::Arg);
         stdin_command(p.tree, &record, &command, input)?;
 
@@ -1080,10 +1084,12 @@ fn meter(p: &Record<'_>, paths: &mut Paths) -> Result<Option<MeterSpec>> {
             )
             .field("meter"));
     }
-    let timeout_s = record.typed::<Int<1, 30>>("timeout_s")?.unwrap_or(Int(2));
+    let timeout_s = record
+        .typed::<Int<1, 30>>("timeout_s")?
+        .unwrap_or(Int::of::<2>());
     let max_bytes = record
         .typed::<Int<64, 4096>>("max_bytes")?
-        .unwrap_or(Int(512));
+        .unwrap_or(Int::of::<512>());
     Ok(Some(MeterSpec {
         template,
         command,
@@ -1112,16 +1118,16 @@ fn limits(provider: &Record<'_>, paths: &mut Paths) -> Result<Option<limits::Spe
             resolve_program(tree, command_at, &mut argv, paths)?;
             let timeout_s = record
                 .typed::<Int<1, 30>>("timeout_s")?
-                .unwrap_or(Int(limits::TIMEOUT_S));
+                .unwrap_or(Int::of::<{ limits::TIMEOUT_S }>());
             let max_bytes = record
                 .typed::<Int<512, 65_536>>("max_bytes")?
-                .unwrap_or(Int(limits::OUTPUT_LIMIT as u32));
+                .unwrap_or(Int::of::<{ limits::OUTPUT_LIMIT as u32 }>());
             let interval_s = record
                 .typed::<Int<10, 3600>>("interval_s")?
-                .unwrap_or(Int(limits::INTERVAL_S));
+                .unwrap_or(Int::of::<{ limits::INTERVAL_S }>());
             // Two runs never overlap: a deadline longer than the interval
             // between run beginnings would have them carry on into each other.
-            if interval_s.0 < timeout_s.0 {
+            if interval_s.get() < timeout_s.get() {
                 let reason = "an interval is at least the deadline, or two runs would overlap";
                 let at = record.get("interval_s").unwrap_or(command_at);
 
@@ -1130,9 +1136,9 @@ fn limits(provider: &Record<'_>, paths: &mut Paths) -> Result<Option<limits::Spe
 
             Some(limits::Command {
                 argv,
-                timeout_s: timeout_s.0,
-                max_bytes: max_bytes.0 as usize,
-                interval_s: interval_s.0,
+                timeout_s: timeout_s.get(),
+                max_bytes: max_bytes.get() as usize,
+                interval_s: interval_s.get(),
             })
         }
     };

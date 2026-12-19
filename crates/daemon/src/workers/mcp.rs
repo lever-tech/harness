@@ -134,7 +134,7 @@ fn perform(
     // One time limit for all of it, finding the tools included.
     let timeout = args
         .timeout
-        .or(configured.timeout_s.map(|seconds| seconds.0))
+        .or(configured.timeout_s.map(|seconds| seconds.get()))
         .unwrap_or(lh_config::settings::MCP_TIMEOUT_S);
     let started = settings.clock.moment();
     let deadline = settings.clock.now() + Duration::from_secs(u64::from(timeout));

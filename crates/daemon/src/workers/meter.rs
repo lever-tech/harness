@@ -148,7 +148,7 @@ fn render(
     cwd: Option<&Path>,
     flag: &Flag,
 ) -> String {
-    let max_bytes = spec.max_bytes.0 as usize;
+    let max_bytes = spec.max_bytes.get() as usize;
     let mut parts = Vec::new();
     if let Some(template) = &spec.template {
         let rendered = expand_template(template, data);
@@ -448,8 +448,8 @@ fn run_command(
         .env_clear()
         .envs(variables.iter().cloned());
 
-    let max_bytes = spec.max_bytes.0 as usize;
-    let timeout = Duration::from_secs(u64::from(spec.timeout_s.0));
+    let max_bytes = spec.max_bytes.get() as usize;
+    let timeout = Duration::from_secs(u64::from(spec.timeout_s.get()));
     let mut out = Vec::new();
     match executor::supervise(
         (command, Some(stdin)),
@@ -649,8 +649,8 @@ mod tests {
             command: Some(
                 Argv::try_from(vec!["/bin/sh".into(), "-c".into(), copy.into()]).unwrap(),
             ),
-            timeout_s: Int(2),
-            max_bytes: Int(512),
+            timeout_s: Int::of::<2>(),
+            max_bytes: Int::of::<512>(),
         };
         let rendered = render(&ok_spec, &[], &clock, &data, Some(Path::new("/tmp")), &flag);
         assert!(rendered.starts_with("[t] shell\n{"), "{rendered}");
@@ -662,8 +662,8 @@ mod tests {
             command: Some(
                 Argv::try_from(vec!["/bin/sh".into(), "-c".into(), "exit 7".into()]).unwrap(),
             ),
-            timeout_s: Int(2),
-            max_bytes: Int(512),
+            timeout_s: Int::of::<2>(),
+            max_bytes: Int::of::<512>(),
         };
         let failed = render(
             &fail_spec,
@@ -687,8 +687,8 @@ mod tests {
             command: Some(
                 Argv::try_from(vec!["/bin/sh".into(), "-c".into(), "cat".into()]).unwrap(),
             ),
-            timeout_s: Int(2),
-            max_bytes: Int(512),
+            timeout_s: Int::of::<2>(),
+            max_bytes: Int::of::<512>(),
         };
 
         let rendered = render(&spec, &[], &clock, &data, None, &Flag::new(false));

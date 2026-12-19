@@ -208,7 +208,7 @@ impl Profile {
         }
         // A reply as long as the window leaves no room for the prompt.
         if let (Some(max), Some(window)) = (self.max_tokens, self.context_tokens)
-            && max.0 >= window.0
+            && max.get() >= window.get()
         {
             return invalid("max_tokens");
         }
@@ -452,8 +452,8 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         let tool = schema(
             &shell.name,
             text,
-            shell.timeout_s.0,
-            shell.max_timeout_s.0,
+            shell.timeout_s.get(),
+            shell.max_timeout_s.get(),
             &profile.media,
             &shell_mounted,
             shell.input,
@@ -472,14 +472,14 @@ pub(crate) fn frame_with_tools(cfg: &Config, used_mcp: bool, used_agent: bool) -
         let load_shell = profile.shells.first().map(|shell| shell.name.as_str());
 
         let text = with_mounts(&cfg.prompts.agent, &std::mem::take(&mut mounted));
-        tools.push(agent(&text, profile.max_running_agents.0, load_shell));
+        tools.push(agent(&text, profile.max_running_agents.get(), load_shell));
     }
     Frame {
         endpoint: profile.endpoint.clone(),
         wire: profile.wire,
         dialect: profile.dialect,
         model: profile.id.clone(),
-        max_tokens: profile.max_tokens.map(|n| n.0),
+        max_tokens: profile.max_tokens.map(Int::get),
         instructions: cfg.prompts.instructions.clone(),
 
         tools,
