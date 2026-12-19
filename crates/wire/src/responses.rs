@@ -543,7 +543,7 @@ fn parts(text: Option<&str>, files: &[Media], urls: &mut Urls, labeled: bool) ->
         text.filter(|text| !text.is_empty()),
         files.iter().map(|file| (labeled.then(String::new), file)),
         urls,
-        |file, url| match file.kind.pixels() {
+        |file, url| match file.kind().pixels() {
             true => json!({"type":"input_image","image_url":url}),
             false => json!({"type":"input_file","filename":file.filename(),"file_data":url}),
         },

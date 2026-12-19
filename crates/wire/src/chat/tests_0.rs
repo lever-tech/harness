@@ -167,26 +167,16 @@ fn a_leading_thought_block_is_reasoning_on_gemini_however_it_is_split() {
 }
 #[test]
 fn files_follow_their_batch_of_calls_in_a_user_message() {
-    let file = |sha: char| Media {
-        kind: crate::media::Kind::Png,
-        bytes: 10,
-        width: 1,
-        height: 1,
-        sha256: sha.to_string().repeat(64),
-        name: None,
-    };
+    let file = |sha: char| Media::new(crate::media::Kind::Png, 10, Some((1, 1)), lh_core::value::Id::try_from(sha.to_string().repeat(64)).unwrap()).unwrap();
     let body = |messages: &[Message]| {
         let mut urls = Urls::default();
-        urls.insert(file('a').sha256, "data:a".into());
-        urls.insert(file('b').sha256, "data:b".into());
+        urls.insert(file('a').id().clone(), "data:a".into());
+        urls.insert(file('b').id().clone(), "data:b".into());
         let request = super::request(&model(), tool(), messages, &mut urls, lh_testkit::sha256);
         request.unwrap().body
     };
     let mut user = Message::text(Role::User, "see".into());
-    user.files = vec![Media {
-        name: Some("x.png".into()),
-        ..file('a')
-    }];
+    user.files = vec![file('a').named("x.png".into()).unwrap()];
     let mut calls = Message::text(Role::Assistant, String::new());
     let call = |id: &str| Call::shell(id.into(), "{}".into());
     calls.tool_calls = vec![call("c1"), call("c2")];
@@ -216,12 +206,7 @@ fn files_follow_their_batch_of_calls_in_a_user_message() {
     assert_eq!(body(&more)["messages"].as_array().unwrap()[..5], wired[..]);
     // A document goes as a file, named after its stored file.
     let mut documents = messages.to_vec();
-    let pdf = Media {
-        kind: crate::media::Kind::Pdf,
-        width: 0,
-        height: 0,
-        ..file('b')
-    };
+    let pdf = Media::new(crate::media::Kind::Pdf, 10, None, file('b').id().clone()).unwrap();
     documents[2].files = vec![pdf];
     let filename = format!("{}.pdf", "b".repeat(64));
     let content = json!([

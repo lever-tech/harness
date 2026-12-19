@@ -562,8 +562,8 @@ fn blocks<'a>(
         urls,
         |file, url| {
             let data = url.split_once(";base64,").map_or(url, |(_, data)| data);
-            let source = json!({"type":"base64","media_type":file.kind.mime(),"data":data});
-            match file.kind.pixels() {
+            let source = json!({"type":"base64","media_type":file.kind().mime(),"data":data});
+            match file.kind().pixels() {
                 true => json!({"type":"image","source":source}),
                 false => json!({"type":"document","source":source,"title":file.filename()}),
             }

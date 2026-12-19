@@ -116,21 +116,18 @@ fn the_system_message_is_the_instructions_and_nothing_else_is_added() {
 #[test]
 fn files_go_in_the_call_output_and_the_user_content() {
     let file = |sha: char, kind, name: Option<&str>| {
-        let (sha256, name) = (sha.to_string().repeat(64), name.map(Into::into));
-        let side = u32::from(kind == crate::media::Kind::Png);
-        Media {
-            kind,
-            bytes: 10,
-            width: side,
-            height: side,
-            sha256,
-            name,
+        let id = lh_core::value::Id::try_from(sha.to_string().repeat(64)).unwrap();
+        let pixels = (kind == crate::media::Kind::Png).then_some((1, 1));
+        let media = Media::new(kind, 10, pixels, id).unwrap();
+        match name {
+            Some(name) => media.named(name.into()).unwrap(),
+            None => media,
         }
     };
     let png = crate::media::Kind::Png;
     let mut urls = Urls::default();
     for sha in ['a', 'b', 'c'] {
-        urls.insert(sha.to_string().repeat(64), format!("data:{sha}"));
+        urls.insert(lh_core::value::Id::try_from(sha.to_string().repeat(64)).unwrap(), format!("data:{sha}"));
     }
     let mut user = Message::text(Role::User, String::new());
     user.files = vec![file('a', png, Some("x.png"))];

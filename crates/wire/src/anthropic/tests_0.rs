@@ -24,14 +24,7 @@ fn stream(values: &[Value]) -> String {
 }
 fn png() -> Media {
     let sha256 = "b".repeat(64);
-    Media {
-        kind: crate::media::Kind::Png,
-        bytes: 10,
-        width: 1,
-        height: 1,
-        sha256,
-        name: None,
-    }
+    Media::new(crate::media::Kind::Png, 10, Some((1, 1)), lh_core::value::Id::try_from(sha256).unwrap()).unwrap()
 }
 fn result(id: &str, text: &str) -> Message {
     let result = conversation::ToolResult::new(conversation::Status::Exited);
@@ -39,7 +32,7 @@ fn result(id: &str, text: &str) -> Message {
 }
 fn send_png(messages: &[Message]) -> Result<Request> {
     let mut urls = Urls::default();
-    urls.insert(png().sha256, "data:image/png;base64,AAAA".into());
+    urls.insert(png().id().clone(), "data:image/png;base64,AAAA".into());
     let to = Target {
         model: "m",
         max_tokens: Some(8),

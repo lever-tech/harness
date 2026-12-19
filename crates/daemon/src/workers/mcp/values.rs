@@ -281,7 +281,7 @@ fn block_value(
                 && let Ok(detected) = media::detect(&bytes, allowed, kind.unwrap_or("block"))
             {
                 if value.media.is_none() {
-                    value.media = Some(detected.kind.mime().into());
+                    value.media = Some(detected.kind().mime().into());
                 }
                 Some(detected)
             } else {

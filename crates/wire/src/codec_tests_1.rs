@@ -76,18 +76,11 @@ fn tool_history_with_viewed_media_projects_across_all_wires() {
         let reasoning = reply.reasoning.concat();
         for origin in Wire::ALL {
             let (mut history, _) = answered(origin, rng, &reply);
-            history[3].files.push(crate::media::Media {
-                kind: crate::media::Kind::Png,
-                bytes: 3,
-                width: 1,
-                height: 1,
-                sha256: "b".repeat(64),
-                name: None,
-            });
+            history[3].files.push(crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), lh_core::value::Id::try_from("b".repeat(64)).unwrap()).unwrap());
             history.push(Message::text(Role::User, "more".into()));
             for target in Wire::ALL {
                 let mut urls = Urls::default();
-                urls.insert("b".repeat(64), "data:image/png;base64,AAAA".into());
+                urls.insert(lh_core::value::Id::try_from("b".repeat(64)).unwrap(), "data:image/png;base64,AAAA".into());
                 let to = self::target("https://a", "m");
                 let sent = send_with(target, &to, &history, &mut urls);
                 let body = &sent.body;
@@ -237,16 +230,9 @@ fn random_gemini_replies_decode_whole_from_any_pieces() {
 
 #[test]
 fn media_only_user_message_encodes_on_all_wires() {
-    let sha = "a".repeat(64);
+    let sha = lh_core::value::Id::try_from("a".repeat(64)).unwrap();
     let mut user = Message::text(Role::User, String::new());
-    user.files.push(crate::media::Media {
-        kind: crate::media::Kind::Png,
-        bytes: 3,
-        width: 1,
-        height: 1,
-        sha256: sha.clone(),
-        name: Some("clip-1.png".into()),
-    });
+    user.files.push(crate::media::Media::new(crate::media::Kind::Png, 3, Some((1, 1)), sha.clone()).unwrap().named("clip-1.png".into()).unwrap());
     let history = vec![Message::text(Role::System, "rules".into()), user];
 
     for target in Wire::ALL {

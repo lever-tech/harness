@@ -563,7 +563,6 @@ impl Transcript {
             || !framed
             || (message.result.is_some() != (message.role == Role::Tool))
             || message.files.len() > files
-            || !message.files.iter().all(Media::valid)
         {
             return Err(Error::new("InvalidTranscript"));
         }

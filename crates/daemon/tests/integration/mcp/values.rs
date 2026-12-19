@@ -262,17 +262,11 @@ fn mcp_image_and_resource_blocks_attach_directly_when_store_is_unset() {
     );
     let message = fixture.run(json!({"tool": "echo", "arguments": {}}));
     assert_eq!(message.files.len(), 2);
-    assert_eq!(message.files[0].kind, lh_core::media::Kind::Png);
-    assert_eq!(message.files[1].kind, lh_core::media::Kind::Pdf);
+    assert_eq!(message.files[0].kind(), lh_core::media::Kind::Png);
+    assert_eq!(message.files[1].kind(), lh_core::media::Kind::Pdf);
     let objects = Objects::open(fixture.root.path()).unwrap();
-    assert_eq!(
-        fs::read(objects.path(&message.files[0].id().unwrap())).unwrap(),
-        png
-    );
-    assert_eq!(
-        fs::read(objects.path(&message.files[1].id().unwrap())).unwrap(),
-        pdf
-    );
+    assert_eq!(fs::read(objects.path(message.files[0].id())).unwrap(), png);
+    assert_eq!(fs::read(objects.path(message.files[1].id())).unwrap(), pdf);
     let content = message.content.as_deref().unwrap();
     assert!(
         content.contains("[\"0/0\": image, image/png,") && content.contains("; attached]"),

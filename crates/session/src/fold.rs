@@ -313,7 +313,7 @@ impl State {
     /// refused may be blamed on.
     pub fn unproven(&self, carried: &[Media]) -> Vec<Media> {
         let proven = self.proven_for();
-        let known = |file: &Media| proven.is_some_and(|taken| taken.contains_key(&file.sha256));
+        let known = |file: &Media| proven.is_some_and(|taken| taken.contains_key(file.sha256()));
 
         carried
             .iter()
@@ -336,9 +336,9 @@ impl State {
         let withheld = self.withheld_for();
         let files = self.context().iter().flat_map(|slot| &slot.message.files);
         let sent =
-            files.filter(|file| !withheld.is_some_and(|held| held.contains_key(&file.sha256)));
+            files.filter(|file| !withheld.is_some_and(|held| held.contains_key(file.sha256())));
 
-        sent.map(|file| file.sha256.clone()).collect()
+        sent.map(|file| file.sha256().to_owned()).collect()
     }
 
     /// What a name a call gives means now.
@@ -383,10 +383,7 @@ impl State {
             (!input.text.is_empty() || !input.files.is_empty()) && input.text.len() <= PROMPT_LIMIT,
         )?;
         require(input.own.is_none_or(|own| input.text.is_char_boundary(own)))?;
-        require(
-            input.files.len() <= lh_core::media::FILES_LIMIT
-                && input.files.iter().all(lh_core::media::Media::valid),
-        )?;
+        require(input.files.len() <= lh_core::media::FILES_LIMIT)?;
         require(input.origin.valid() && self.queue().len() < PENDING_LIMIT)
     }
 
@@ -701,13 +698,13 @@ impl State {
 
                 let provider = self.provider().ok_or_else(invalid)?;
                 let held = self.withheld.entry(provider.clone()).or_default();
-                let fresh = |file: &Media| !held.contains_key(&file.sha256);
+                let fresh = |file: &Media| !held.contains_key(file.sha256());
                 require(withheld.files.iter().all(fresh))?;
 
                 let detail: Arc<str> = Arc::from(withheld.detail.as_str());
                 let digests: Vec<String> = (withheld.files.iter())
                     .map(|file| {
-                        let digest = file.sha256.clone();
+                        let digest = file.sha256().to_owned();
 
                         held.insert(
                             digest.clone(),

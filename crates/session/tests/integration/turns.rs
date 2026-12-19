@@ -621,13 +621,16 @@ fn what_its_sender_wrote_of_a_prompt_is_kept_with_it() {
 fn input_files_are_delivered_and_bounded_by_files_limit() {
     use lh_core::media::{FILES_LIMIT, Kind, Media};
 
-    let file = |index: usize| Media {
-        kind: Kind::Png,
-        bytes: 64,
-        width: 1,
-        height: 1,
-        sha256: format!("{index:064x}"),
-        name: Some(format!("img-{index}.png")),
+    let file = |index: usize| {
+        Media::new(
+            Kind::Png,
+            64,
+            Some((1, 1)),
+            lh_core::value::Id::try_from(format!("{index:064x}")).unwrap(),
+        )
+        .unwrap()
+        .named(format!("img-{index}.png"))
+        .unwrap()
     };
 
     // At the limit: accepted and delivered onto the user message.

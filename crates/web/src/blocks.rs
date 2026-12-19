@@ -82,14 +82,19 @@ pub fn project(
 /// A file a block holds, as a page names and shows it.
 fn file(held: Held<'_>) -> HeldOut {
     match held {
-        Held::File(media) => HeldOut {
-            sha256: media.sha256.clone(),
-            bytes: media.bytes as u64,
-            kind: media.kind.mime().into(),
-            name: media.filename(),
-            width: media.width,
-            height: media.height,
-        },
+        Held::File(media) => {
+            // A page reads a document's size as zero by zero.
+            let (width, height) = media.pixels().unwrap_or((0, 0));
+
+            HeldOut {
+                sha256: media.sha256().into(),
+                bytes: media.bytes() as u64,
+                kind: media.kind().mime().into(),
+                name: media.filename(),
+                width,
+                height,
+            }
+        }
         Held::Output(value) => HeldOut {
             sha256: value.id.as_str().into(),
             bytes: value.bytes,

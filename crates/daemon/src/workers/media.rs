@@ -44,7 +44,7 @@ pub(super) fn attach(
         Ok(media) => {
             let stored = objects.put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)?;
             let value = (stored.bytes <= VALUE_LIMIT).then(|| Ref {
-                media: Some(media.kind.mime().into()),
+                media: Some(media.kind().mime().into()),
                 ..stored
             });
             let note = format!("attached: {}", media.label());
@@ -92,9 +92,9 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
     let mut encoded_size = 0u64;
     let objects = Objects::open(&settings.directory)?;
     for media in messages.iter().flat_map(|message| &message.files) {
-        let id = media.id().ok_or_else(|| Error::new("MediaChanged"))?;
-        let path = objects.path(&id);
-        if !settings.config.profile.media.contains(&media.kind) {
+        let id = media.id();
+        let path = objects.path(id);
+        if !settings.config.profile.media.contains(&media.kind()) {
             return Err(Error::new("UnsupportedMedia")
                 .with(Fact::Path(path.display().to_string()))
                 .with(Fact::Detail(
@@ -103,7 +103,7 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
                         .into(),
                 )));
         }
-        let file = objects.open_id(&id)?.ok_or_else(|| {
+        let file = objects.open_id(id)?.ok_or_else(|| {
             Error::new("MissingMedia").with(Fact::Path(path.display().to_string()))
         })?;
         let size = file.metadata()?.len();
@@ -113,25 +113,25 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
         // Each place that sends the file adds its bytes to the body; the
         // file is read once.
         encoded_size =
-            encoded_size.saturating_add(size.max(media.bytes as u64).div_ceil(3) * 4 + 64);
+            encoded_size.saturating_add(size.max(media.bytes() as u64).div_ceil(3) * 4 + 64);
         if encoded_size > lh_wire::BODY_LIMIT as u64 {
             return Err(Error::new("RequestLimit"));
         }
-        if seen.insert(&media.sha256) {
+        if seen.insert(media.id()) {
             opened.push((media, file, path));
         }
     }
     for (media, file, path) in opened {
         let bytes = file::read_all(file, FILE_LIMIT)?;
-        if bytes.len() != media.bytes || lh_core::digest::hex(&file::sha256(&bytes)) != media.sha256
-        {
+        let read = lh_core::value::Id::of(&file::sha256(&bytes));
+        if bytes.len() != media.bytes() || read != *media.id() {
             return Err(Error::new("MediaChanged").with(Fact::Path(path.display().to_string())));
         }
         urls.insert(
-            media.sha256.clone(),
+            media.id().clone(),
             format!(
                 "data:{};base64,{}",
-                media.kind.mime(),
+                media.kind().mime(),
                 lh_core::base64::standard(&bytes)
             ),
         );
@@ -143,7 +143,7 @@ pub(super) fn urls(settings: &Settings, messages: &[Message]) -> Result<Urls> {
 pub(super) fn summary<'a>(messages: impl Iterator<Item = &'a Message>) -> Option<String> {
     let mut files = std::collections::HashMap::new();
     for media in messages.flat_map(|message| &message.files) {
-        files.entry(&media.sha256).or_insert(media.bytes);
+        files.entry(media.id()).or_insert(media.bytes());
     }
     (!files.is_empty()).then(|| {
         format!(
@@ -268,14 +268,14 @@ mod tests {
         objects
             .put(bytes, FILE_LIMIT as u64, ValueKind::Bytes)
             .unwrap();
-        let id = media.id().unwrap();
+        let id = media.id().clone();
         let messages = [message(media.clone())];
         let expected = format!(
             "data:application/pdf;base64,{}",
             lh_core::base64::standard(bytes)
         );
         assert_eq!(
-            urls(&settings, &messages).unwrap().url(&media.sha256),
+            urls(&settings, &messages).unwrap().url(media.id()),
             expected
         );
         // Same length, different hash: no metadata-only or request-global cache.
@@ -291,14 +291,14 @@ mod tests {
     fn preflight_bounds_individual_and_combined_files_before_reading() {
         let tmp = lh_testkit::tempdir();
         let settings = settings(tmp.path());
-        let mut media = media::detect(
+        let media = media::detect(
             b"%PDF-1.7\nbody\n%%EOF",
             &[lh_core::media::Kind::Pdf],
             "stdout",
         )
         .unwrap();
         let objects = Objects::open(tmp.path()).unwrap();
-        let path = objects.path(&media.id().unwrap());
+        let path = objects.path(media.id());
         fs::File::create(&path)
             .unwrap()
             .set_len(FILE_LIMIT as u64 + 1)
@@ -309,8 +309,9 @@ mod tests {
             .set_len(300 * 1024 * 1024)
             .unwrap();
         let first = message(media.clone());
-        media.sha256 = "a".repeat(64);
-        fs::File::create(objects.path(&media.id().unwrap()))
+        let other = lh_core::value::Id::try_from("a".repeat(64)).unwrap();
+        let media = Media::new(media.kind(), media.bytes(), None, other).unwrap();
+        fs::File::create(objects.path(media.id()))
             .unwrap()
             .set_len(300 * 1024 * 1024)
             .unwrap();
@@ -329,9 +330,9 @@ mod tests {
             .unwrap();
 
         let urls = urls(&settings, &[message(media.clone()), message(media.clone())]).unwrap();
-        assert_eq!(urls.url(&media.sha256), urls.url(&media.sha256));
+        assert_eq!(urls.url(media.id()), urls.url(media.id()));
         assert!(
-            urls.url(&media.sha256)
+            urls.url(media.id())
                 .starts_with("data:application/pdf;base64,")
         );
     }
@@ -425,11 +426,9 @@ mod tests {
             result.value.is_none(),
             "must not set result.value > VALUE_LIMIT"
         );
-        assert_eq!(media.bytes, bytes.len());
+        assert_eq!(media.bytes(), bytes.len());
         assert_eq!(
-            fs::metadata(objects.path(&media.id().unwrap()))
-                .unwrap()
-                .len(),
+            fs::metadata(objects.path(media.id())).unwrap().len(),
             bytes.len() as u64
         );
     }

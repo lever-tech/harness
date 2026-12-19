@@ -196,10 +196,10 @@ impl Tray {
         let uploaded: Vec<Uploaded> = files
             .iter()
             .map(|media| Uploaded {
-                id: media.sha256.clone(),
+                id: media.sha256().to_owned(),
                 name: media.filename(),
                 kind: UploadedKind::Media,
-                bytes: media.bytes,
+                bytes: media.bytes(),
             })
             .collect();
         self.restore_files(session, uploaded)
@@ -339,14 +339,15 @@ mod tests {
         assert!(!tray.uploading("s1"));
         assert_eq!(tray.staged("s1").len(), 1);
 
-        let media = Media {
-            kind: Kind::Png,
-            bytes: 4096,
-            width: 100,
-            height: 100,
-            sha256: "b".repeat(64),
-            name: Some("back.png".into()),
-        };
+        let media = Media::new(
+            Kind::Png,
+            4096,
+            Some((100, 100)),
+            lh_core::value::Id::try_from("b".repeat(64)).unwrap(),
+        )
+        .unwrap()
+        .named("back.png".into())
+        .unwrap();
         assert_eq!(tray.restore_media("s1", &[media]), 1);
         assert_eq!(tray.staged("s1").len(), 2);
         assert_eq!(tray.staged("s1")[0].file.name, "back.png");

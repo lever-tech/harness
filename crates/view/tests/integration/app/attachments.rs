@@ -364,14 +364,17 @@ fn refused_and_withdrawn_prompts_restore_attachments_and_session_switch_preserve
         key: 99,
         text: "queued with img".into(),
         own: None,
-        files: vec![Media {
-            sha256: "d".repeat(64),
-            kind: MediaKind::Png,
-            name: Some("restored.png".into()),
-            bytes: 4096,
-            width: 64,
-            height: 64,
-        }],
+        files: vec![
+            Media::new(
+                MediaKind::Png,
+                4096,
+                Some((64, 64)),
+                lh_core::value::Id::try_from("d".repeat(64)).unwrap(),
+            )
+            .unwrap()
+            .named("restored.png".into())
+            .unwrap(),
+        ],
         at_ms: 0,
         origin: InputOrigin::View,
     });

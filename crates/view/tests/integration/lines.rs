@@ -1902,7 +1902,7 @@ fn a_block_holds_its_files_and_a_calls_output_where_it_is_not_text() {
 
     let shas = |key| -> Vec<String> {
         let held = lines.files(&key).into_iter().map(|held| match held {
-            Held::File(media) => format!("file {}", &media.sha256[..1]),
+            Held::File(media) => format!("file {}", &media.sha256()[..1]),
             Held::Output(value) => format!("output {}", &value.id.as_str()[..1]),
         });
         held.collect()

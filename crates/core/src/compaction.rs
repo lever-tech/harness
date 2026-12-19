@@ -167,11 +167,12 @@ pub fn estimate(messages: &[Message]) -> u64 {
 /// budgets do not treat multi-image messages as tiny JSON metadata.
 fn media_tokens(files: &[crate::media::Media]) -> u64 {
     files.iter().fold(0_u64, |total, file| {
-        let cost = if file.kind.pixels() {
-            let pixels = u64::from(file.width).saturating_mul(u64::from(file.height));
-            pixels.div_ceil(750).clamp(256, 2_048)
-        } else {
-            (file.bytes as u64).div_ceil(128).clamp(512, 32_768)
+        let cost = match file.pixels() {
+            Some((width, height)) => {
+                let pixels = u64::from(width) * u64::from(height);
+                pixels.div_ceil(750).clamp(256, 2_048)
+            }
+            None => (file.bytes() as u64).div_ceil(128).clamp(512, 32_768),
         };
         total.saturating_add(cost)
     })
@@ -462,14 +463,15 @@ mod tests {
                 value: stored_ref(1024),
             })
             .collect();
-        messages[5].files.push(crate::media::Media {
-            kind: crate::media::Kind::Png,
-            bytes: 4096,
-            width: 100,
-            height: 100,
-            sha256: "cd".repeat(32),
-            name: None,
-        });
+        messages[5].files.push(
+            crate::media::Media::new(
+                crate::media::Kind::Png,
+                4096,
+                Some((100, 100)),
+                crate::value::Id::try_from("cd".repeat(32)).unwrap(),
+            )
+            .unwrap(),
+        );
         messages.push(text(Role::User, "next"));
 
         let policy = Policy {
@@ -497,14 +499,13 @@ mod tests {
 
     #[test]
     fn masking_strips_media_without_value_handles_defaults_and_bounds_summary() {
-        let png = crate::media::Media {
-            kind: crate::media::Kind::Png,
-            bytes: 4096,
-            width: 100,
-            height: 100,
-            sha256: "cd".repeat(32),
-            name: None,
-        };
+        let png = crate::media::Media::new(
+            crate::media::Kind::Png,
+            4096,
+            Some((100, 100)),
+            crate::value::Id::try_from("cd".repeat(32)).unwrap(),
+        )
+        .unwrap();
         let policy = Policy {
             tail_tokens: 0,
             mask_outputs: true,
@@ -572,22 +573,24 @@ mod tests {
 
     #[test]
     fn estimate_counts_attached_media_and_summary_strips_user_files() {
-        let shot = crate::media::Media {
-            kind: crate::media::Kind::Png,
-            bytes: 412 * 1024,
-            width: 1600,
-            height: 900,
-            sha256: "ab".repeat(32),
-            name: Some("clip-1.png".into()),
-        };
-        let pdf = crate::media::Media {
-            kind: crate::media::Kind::Pdf,
-            bytes: 256 * 1024,
-            width: 0,
-            height: 0,
-            sha256: "cd".repeat(32),
-            name: Some("spec.pdf".into()),
-        };
+        let shot = crate::media::Media::new(
+            crate::media::Kind::Png,
+            412 * 1024,
+            Some((1600, 900)),
+            crate::value::Id::try_from("ab".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("clip-1.png".into())
+        .unwrap();
+        let pdf = crate::media::Media::new(
+            crate::media::Kind::Pdf,
+            256 * 1024,
+            None,
+            crate::value::Id::try_from("cd".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("spec.pdf".into())
+        .unwrap();
 
         let plain = text(Role::User, "check this");
         let mut with_image = plain.clone();

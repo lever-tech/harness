@@ -319,19 +319,26 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
     let mut state = one_turn();
 
     let mut message = Message::text(Role::User, "look".into());
-    message.files.push(Media {
-        kind: MediaKind::Png,
-        bytes: 9,
-        width: 1,
-        height: 1,
-        sha256: "ab".repeat(32),
-        name: Some("x".into()),
-    });
-    message.files.push(Media {
-        name: Some("shot.png".into()),
-        sha256: "cd".repeat(32),
-        ..message.files[0].clone()
-    });
+    message.files.push(
+        Media::new(
+            MediaKind::Png,
+            9,
+            Some((1, 1)),
+            lh_core::value::Id::try_from("ab".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("x".into())
+        .unwrap(),
+    );
+    let shot = Media::new(
+        MediaKind::Png,
+        9,
+        Some((1, 1)),
+        lh_core::value::Id::try_from("cd".repeat(32)).unwrap(),
+    );
+    message
+        .files
+        .push(shot.unwrap().named("shot.png".into()).unwrap());
 
     let expected = message.files[1].value_ref().unwrap();
     state.apply(&record(started(2))).unwrap();
@@ -351,22 +358,28 @@ fn an_attachment_is_named_by_the_context_and_a_stored_name_comes_first() {
 fn oversized_attachments_are_omitted_from_listing() {
     let mut state = one_turn();
     let mut message = Message::text(Role::User, "look".into());
-    message.files.push(Media {
-        kind: lh_core::media::Kind::Png,
-        bytes: 4096,
-        width: 10,
-        height: 10,
-        sha256: "ab".repeat(32),
-        name: Some("small.png".into()),
-    });
-    message.files.push(Media {
-        kind: lh_core::media::Kind::Png,
-        bytes: lh_core::value::VALUE_LIMIT as usize + 1,
-        width: 1000,
-        height: 1000,
-        sha256: "cd".repeat(32),
-        name: Some("huge.png".into()),
-    });
+    message.files.push(
+        Media::new(
+            lh_core::media::Kind::Png,
+            4096,
+            Some((10, 10)),
+            lh_core::value::Id::try_from("ab".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("small.png".into())
+        .unwrap(),
+    );
+    message.files.push(
+        Media::new(
+            lh_core::media::Kind::Png,
+            lh_core::value::VALUE_LIMIT as usize + 1,
+            Some((1000, 1000)),
+            lh_core::value::Id::try_from("cd".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("huge.png".into())
+        .unwrap(),
+    );
 
     state.apply(&record(started(2))).unwrap();
     state
@@ -392,23 +405,29 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
     let before = state.next() - 1;
 
     let mut message = Message::text(Role::User, "look".into());
-    message.files.push(Media {
-        kind: MediaKind::Png,
-        bytes: 4096,
-        width: 100,
-        height: 100,
-        sha256: "ab".repeat(32),
-        name: Some("clip-1.png".into()),
-    });
+    message.files.push(
+        Media::new(
+            MediaKind::Png,
+            4096,
+            Some((100, 100)),
+            lh_core::value::Id::try_from("ab".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("clip-1.png".into())
+        .unwrap(),
+    );
     // An unloadable name (spaces) must never be advertised in `/`.
-    message.files.push(Media {
-        kind: MediaKind::Png,
-        bytes: 4096,
-        width: 100,
-        height: 100,
-        sha256: "cd".repeat(32),
-        name: Some("Screenshot 2026.png".into()),
-    });
+    message.files.push(
+        Media::new(
+            MediaKind::Png,
+            4096,
+            Some((100, 100)),
+            lh_core::value::Id::try_from("cd".repeat(32)).unwrap(),
+        )
+        .unwrap()
+        .named("Screenshot 2026.png".into())
+        .unwrap(),
+    );
     let expected = message.files[0].value_ref().unwrap();
 
     state.apply(&record(started(2))).unwrap();
@@ -487,14 +506,15 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
     assert!(state.apply(&empty).is_err());
 
     // Empty text with a valid attached file is accepted and sets `opening`.
-    let media = Media {
-        kind: MediaKind::Png,
-        bytes: 4096,
-        width: 100,
-        height: 100,
-        sha256: "ab".repeat(32),
-        name: Some("diagram.png".into()),
-    };
+    let media = Media::new(
+        MediaKind::Png,
+        4096,
+        Some((100, 100)),
+        lh_core::value::Id::try_from("ab".repeat(32)).unwrap(),
+    )
+    .unwrap()
+    .named("diagram.png".into())
+    .unwrap();
     let with_file = Record::Input(lh_session::record::Accepted {
         id: 1,
         client: "0123456789abcdef".into(),

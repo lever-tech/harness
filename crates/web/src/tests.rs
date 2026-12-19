@@ -2298,14 +2298,15 @@ fn answer_passes_trimmed_deny_note_ignores_allow_note_and_bounds_length() {
 #[test]
 fn web_blocks_include_attached_media_labels() {
     let mut page = page([]);
-    let media = lh_core::media::Media {
-        kind: lh_core::media::Kind::Png,
-        bytes: 4096,
-        width: 1600,
-        height: 900,
-        sha256: "a".repeat(64),
-        name: Some("chart.png".into()),
-    };
+    let media = lh_core::media::Media::new(
+        lh_core::media::Kind::Png,
+        4096,
+        Some((1600, 900)),
+        lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
+    )
+    .unwrap()
+    .named("chart.png".into())
+    .unwrap();
     let mut user =
         lh_core::conversation::Message::text(lh_core::conversation::Role::User, "look".into());
     user.files.push(media);
@@ -5378,14 +5379,17 @@ fn a_withdrawn_prompt_restores_both_text_and_attached_files() {
 
     let mut page = Page::new();
     let mut item = accepted(CLIENT, 9, "check this");
-    item.files.push(Media {
-        sha256: "c".repeat(64),
-        kind: Kind::Png,
-        name: Some("screen.png".into()),
-        bytes: 2048,
-        width: 100,
-        height: 100,
-    });
+    item.files.push(
+        Media::new(
+            Kind::Png,
+            2048,
+            Some((100, 100)),
+            lh_core::value::Id::try_from("c".repeat(64)).unwrap(),
+        )
+        .unwrap()
+        .named("screen.png".into())
+        .unwrap(),
+    );
     let mut glance = Glance::default();
     glance.queue.push(item);
     reach_head(&mut page, glance, Some(status_of(Phase::Thinking)));

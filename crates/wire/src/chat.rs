@@ -757,7 +757,7 @@ fn parts<'a>(
         (!text.is_empty()).then_some(text),
         files.map(|(prefix, file)| (Some(prefix), file)),
         urls,
-        |file, url| match file.kind.pixels() {
+        |file, url| match file.kind().pixels() {
             true => json!({"type":"image_url","image_url":{"url":url}}),
             false => json!({"type":"file","file":{"filename":file.filename(),"file_data":url}}),
         },

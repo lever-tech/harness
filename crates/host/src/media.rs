@@ -4,29 +4,12 @@
 //! host's.
 mod inflate;
 
-use lh_core::media::{Kind, Media};
+use lh_core::{
+    media::{Kind, Media, names},
+    value::Id,
+};
 
 use crate::file;
-
-fn name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Png => "PNG",
-        Kind::Jpeg => "JPEG",
-        Kind::Webp => "WebP",
-        Kind::Gif => "GIF",
-        Kind::Pdf => "PDF",
-    }
-}
-
-fn names(kinds: &[Kind]) -> String {
-    let names: Vec<_> = kinds.iter().map(|kind| name(*kind)).collect();
-    match names.as_slice() {
-        [] => String::new(),
-        [one] => (*one).into(),
-        [two, last] => format!("{two} or {last}"),
-        [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
-    }
-}
 
 /// The file type `bytes` starts with, by its leading signature alone.
 pub fn magic(bytes: &[u8]) -> Option<Kind> {
@@ -53,30 +36,24 @@ pub fn detect(bytes: &[u8], allowed: &[Kind], what: &str) -> Result<Media, Strin
         return Err(format!("{what} is not {takes}: convert it"));
     };
     if !allowed.contains(&kind) {
-        let name = name(kind);
+        let name = kind.name();
         return Err(format!(
             "{what} is {name}; this model takes {takes}: convert it"
         ));
     }
-    let (width, height) = match kind {
-        Kind::Png => png(bytes),
-        Kind::Jpeg => jpeg(bytes).map_err(String::from),
-        Kind::Webp => webp(bytes).map_err(String::from),
-        Kind::Gif => gif(bytes).map_err(String::from),
-        Kind::Pdf => pdf(bytes).map_err(String::from),
+    let pixels = match kind {
+        Kind::Png => png(bytes).map(Some),
+        Kind::Jpeg => jpeg(bytes).map(Some).map_err(String::from),
+        Kind::Webp => webp(bytes).map(Some).map_err(String::from),
+        Kind::Gif => gif(bytes).map(Some).map_err(String::from),
+        Kind::Pdf => pdf(bytes).map(|()| None).map_err(String::from),
     }
-    .map_err(|why| format!("{what} is not a whole {}: {why}", name(kind)))?;
-    if kind.pixels() && (width == 0 || height == 0) {
-        return Err(format!("{what} is a {} with no pixels", name(kind)));
+    .map_err(|why| format!("{what} is not a whole {}: {why}", kind.name()))?;
+    if pixels.is_some_and(|(width, height)| width == 0 || height == 0) {
+        return Err(format!("{what} is a {} with no pixels", kind.name()));
     }
-    Ok(Media {
-        kind,
-        bytes: bytes.len(),
-        width,
-        height,
-        sha256: lh_core::digest::hex(&file::sha256(bytes)),
-        name: None,
-    })
+    let id = Id::of(&file::sha256(bytes));
+    Media::new(kind, bytes.len(), pixels, id).map_err(|why| format!("{what}: {why}"))
 }
 fn be16(bytes: &[u8], at: usize) -> Option<u32> {
     let b = bytes.get(at..at + 2)?;
@@ -495,10 +472,10 @@ fn gif(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
 
 /// A header at the start and an end marker near the end; nothing between is
 /// read.
-fn pdf(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
+fn pdf(bytes: &[u8]) -> Result<(), &'static str> {
     let tail = &bytes[bytes.len().saturating_sub(1024)..];
     match tail.windows(5).any(|w| w == b"%%EOF") {
-        true => Ok((0, 0)),
+        true => Ok(()),
         false => Err("it has no end marker in its last 1 KiB"),
     }
 }
@@ -961,7 +938,7 @@ mod tests {
         [&b"%PDF-1.7\n"[..], &vec![b'x'; body], b"\n%%EOF"].concat()
     }
     /// A valid file of each type, and its size.
-    fn valid(rng: &mut Rng) -> (Vec<u8>, Kind, (u32, u32)) {
+    fn valid(rng: &mut Rng) -> (Vec<u8>, Kind, Option<(u32, u32)>) {
         let width = rng.range(1..=16383) as u32;
         let height = rng.range(1..=16383) as u32;
         let bytes = match rng.below(5) {
@@ -969,13 +946,13 @@ mod tests {
                 gif(width as u16, height as u16, 1, rng.chance(50)),
                 Kind::Gif,
             ),
-            4 => return (pdf(rng.below(2000)), Kind::Pdf, (0, 0)),
+            4 => return (pdf(rng.below(2000)), Kind::Pdf, None),
             0 => {
                 // A PNG carries its pixels deflated: a small image keeps a
                 // fuzz of them cheap, and its own size what it says it is.
                 let (across, down) = (rng.range(1..=48) as u32, rng.range(1..=48) as u32);
 
-                return (png(across, down), Kind::Png, (across, down));
+                return (png(across, down), Kind::Png, Some((across, down)));
             }
             1 => (
                 jpeg(width as u16, height as u16, rng.chance(50)),
@@ -983,7 +960,7 @@ mod tests {
             ),
             _ => (webp(width, height, rng.below(3)), Kind::Webp),
         };
-        (bytes.0, bytes.1, (width, height))
+        (bytes.0, bytes.1, Some((width, height)))
     }
 
     #[test]
@@ -1113,7 +1090,7 @@ mod tests {
         // A whole file of it is one any decoder reads, so this one does too.
         let png = shaped_stream(1, 1, [8, 0, 0, 0, 0], &image);
         let media = detect(&png, &KINDS, "stdout").unwrap();
-        assert_eq!((media.kind, media.width, media.height), (Kind::Png, 1, 1));
+        assert_eq!((media.kind(), media.pixels()), (Kind::Png, Some((1, 1))));
 
         // A distance read from a tree of none is refused, as zlib refuses it:
         // the block copies three bytes and names no distance to copy from.
@@ -1135,38 +1112,48 @@ mod tests {
     #[test]
     fn whole_files_give_their_type_and_size() {
         fuzz!(300, |rng| {
-            let (bytes, kind, (width, height)) = valid(rng);
+            let (bytes, kind, pixels) = valid(rng);
             let media = detect(&bytes, &KINDS, "stdout").unwrap();
-            assert_eq!(
-                (media.kind, media.width, media.height),
-                (kind, width, height)
-            );
-            assert_eq!((media.bytes, media.sha256.len()), (bytes.len(), 64));
-            assert_eq!(media.sha256, lh_core::digest::hex(&file::sha256(&bytes)));
+            assert_eq!((media.kind(), media.pixels()), (kind, pixels));
+            assert_eq!((media.bytes(), media.sha256().len()), (bytes.len(), 64));
+            assert_eq!(media.sha256(), lh_core::digest::hex(&file::sha256(&bytes)));
         });
         // A camera's data after the end, in a JPEG or a PNG.
         let tailed = [jpeg(4, 3, false), b"\xff\xd8MPF trailer".to_vec()].concat();
-        assert_eq!(detect(&tailed, &KINDS, "stdout").unwrap().width, 4);
+        assert_eq!(
+            detect(&tailed, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            4
+        );
         let tailed = [png(4, 3), b"trailer".to_vec()].concat();
-        assert_eq!(detect(&tailed, &KINDS, "stdout").unwrap().width, 4);
+        assert_eq!(
+            detect(&tailed, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            4
+        );
         // A segment between the last scan and the end marker.
         let mut late = jpeg(4, 3, false);
         late.splice(
             late.len() - 2..,
             [segment(0xfe, b"note"), vec![0xff, 0xd9]].concat(),
         );
-        assert_eq!(detect(&late, &KINDS, "stdout").unwrap().width, 4);
-        let mut media = detect(&png(1600, 900), &KINDS, "stdout").unwrap();
-        assert_eq!(media.filename(), format!("{}.png", media.sha256));
-        media.bytes = 812 * 1024;
-        assert_eq!(media.label(), "image/png 1600x900, 812 KiB");
-        media.name = Some("chart.png".into());
-        media.bytes = 12 * 1024 * 1024;
-        assert_eq!(media.label(), "chart.png, image/png 1600x900, 12.0 MiB");
+        assert_eq!(
+            detect(&late, &KINDS, "stdout").unwrap().pixels().unwrap().0,
+            4
+        );
+        let media = detect(&png(1600, 900), &KINDS, "stdout").unwrap();
+        assert_eq!(media.filename(), format!("{}.png", media.sha256()));
+        assert_eq!(media.pixels(), Some((1600, 900)));
         // A document has no pixels, and its record leaves them out.
         let media = detect(&pdf(3000), &KINDS, "stdout").unwrap();
         assert_eq!(media.label(), "application/pdf, 3 KiB");
-        assert_eq!(media.filename(), format!("{}.pdf", media.sha256));
+        assert_eq!(media.filename(), format!("{}.pdf", media.sha256()));
         let record = serde_json::to_value(&media).unwrap();
         assert!(record.get("width").is_none() && record["type"] == "application/pdf");
         assert_eq!(serde_json::from_value::<Media>(record).unwrap(), media);
@@ -1178,7 +1165,7 @@ mod tests {
     #[test]
     fn a_png_is_whole_when_its_chunks_are() {
         let image = detect(&png(9, 4), &KINDS, "stdout").unwrap();
-        assert_eq!((image.width, image.height), (9, 4));
+        assert_eq!(image.pixels(), Some((9, 4)));
         // A second and third IDAT go on with the first, as an encoder cuts
         // its one stream across them.
         let stream = deflate(&rows(6, 5));
@@ -1199,17 +1186,38 @@ mod tests {
             &chunk(b"IEND", b""),
         ]
         .concat();
-        assert_eq!(detect(&split, &KINDS, "stdout").unwrap().width, 6);
+        assert_eq!(
+            detect(&split, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            6
+        );
         // Its passes, for an interlaced image: nine by nine and three by
         // three, whose later passes hold no pixels.
         let nine = passes(9, 9);
         assert_eq!(nine.len(), 262);
         let whole = shaped(9, 9, [8, 2, 0, 0, 1], &nine);
-        assert_eq!(detect(&whole, &KINDS, "stdout").unwrap().width, 9);
+        assert_eq!(
+            detect(&whole, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            9
+        );
         let three = passes(3, 3);
         assert_eq!(three.len(), 33);
         let whole = shaped(3, 3, [8, 2, 0, 0, 1], &three);
-        assert_eq!(detect(&whole, &KINDS, "stdout").unwrap().width, 3);
+        assert_eq!(
+            detect(&whole, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            3
+        );
         let short = shaped(9, 9, [8, 2, 0, 0, 1], &nine[..nine.len() - 1]);
         assert_eq!(
             detect(&short, &KINDS, "stdout").unwrap_err(),
@@ -1223,7 +1231,14 @@ mod tests {
         // eight-bit RGB, its chunks whole but for a checksum.
         let incident = png(480, 300);
         assert!(incident.len() > 2000);
-        assert_eq!(detect(&incident, &KINDS, "stdout").unwrap().width, 480);
+        assert_eq!(
+            detect(&incident, &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            480
+        );
 
         let mut at = 8;
         while at + 12 <= incident.len() {
@@ -1361,7 +1376,14 @@ mod tests {
             detect(&codes, &KINDS, "stdout").unwrap_err(),
             "stdout is not a whole GIF: an image's code size is not one to eight"
         );
-        assert_eq!(detect(&least(b"", 2), &KINDS, "stdout").unwrap().width, 2);
+        assert_eq!(
+            detect(&least(b"", 2), &KINDS, "stdout")
+                .unwrap()
+                .pixels()
+                .unwrap()
+                .0,
+            2
+        );
         // A frame whose first partition runs past its own chunk.
         let past = riff(&[(b"VP8 ", lossy(2, 2, &[]))]);
         assert_eq!(
@@ -1410,7 +1432,10 @@ mod tests {
             let (bytes, _, _) = valid(rng);
             let damaged = rng.mutate(&bytes);
             if let Ok(media) = detect(&damaged, &KINDS, "stdout") {
-                assert_eq!(media.sha256, lh_core::digest::hex(&file::sha256(&damaged)));
+                assert_eq!(
+                    media.sha256(),
+                    lh_core::digest::hex(&file::sha256(&damaged))
+                );
             }
             let _ = detect(&rng.bytes(64), &KINDS, "stdout");
         });

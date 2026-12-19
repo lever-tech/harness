@@ -201,7 +201,7 @@ impl Names {
         let file = self.attachments.get(name)?;
         match file.value_ref() {
             Some(value) => Some(Meaning::Value(value)),
-            None => Some(Meaning::Oversized(file.bytes as u64)),
+            None => Some(Meaning::Oversized(file.bytes() as u64)),
         }
     }
 
@@ -330,12 +330,12 @@ impl Names {
     /// name `load` cannot read.
     fn files(&mut self, seq: Seq, message: &Message) {
         for file in message.files.iter().rev() {
-            if let Some(name) = &file.name
+            if let Some(name) = file.name()
                 && store_named(name)
             {
-                self.attachments.insert(name.clone(), file.clone());
+                self.attachments.insert(name.to_owned(), file.clone());
                 self.changes
-                    .push((seq, Change::Attach(name.clone(), file.clone())));
+                    .push((seq, Change::Attach(name.to_owned(), file.clone())));
             }
         }
     }

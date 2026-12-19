@@ -1,8 +1,8 @@
 //! Files a model looks at: their type and size. The values only: the native
 //! side reads a file's bytes, hashes them, and recognises their structure.
-use crate::text;
+use crate::{text, value::Id};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{collections::HashMap, num::NonZeroU32};
 
 /// Bytes of one file: the most a 512 MiB request, the largest any provider
 /// takes, can carry in base64.
@@ -43,7 +43,7 @@ impl Kind {
     pub fn mime(self) -> &'static str {
         self.info().0
     }
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         self.info().1
     }
     pub fn extension(self) -> &'static str {
@@ -51,7 +51,7 @@ impl Kind {
     }
 }
 /// Names in a list for a sentence: `PNG, JPEG, or WebP`.
-pub(crate) fn names(kinds: &[Kind]) -> String {
+pub fn names(kinds: &[Kind]) -> String {
     let names: Vec<_> = kinds.iter().map(|k| k.name()).collect();
     match names.as_slice() {
         [] => String::new(),
@@ -63,44 +63,140 @@ pub(crate) fn names(kinds: &[Kind]) -> String {
 
 /// Data URLs of a conversation's files, by SHA-256.
 #[derive(Default)]
-pub struct Urls(HashMap<String, String>);
+pub struct Urls(HashMap<Id, String>);
 impl Urls {
-    pub fn insert(&mut self, sha256: String, url: String) {
-        self.0.insert(sha256, url);
+    pub fn insert(&mut self, id: Id, url: String) {
+        self.0.insert(id, url);
     }
-    /// The URL for a place that sends `sha256`: a file may be sent in
+    /// The URL for a place that sends the file `id`: a file may be sent in
     /// several, so each takes a copy.
-    pub fn url(&self, sha256: &str) -> String {
-        self.0.get(sha256).expect("each file has a URL").clone()
+    pub fn url(&self, id: &Id) -> String {
+        self.0.get(id).expect("each file has a URL").clone()
     }
 }
 
 /// A file in the conversation, stored once in the session object store by its
-/// hash.
+/// hash. Made only by `new` and `named`, so one that is read, held or written
+/// could describe a stored file: 1 to `FILE_LIMIT` bytes, a width and a
+/// height exactly when its type has pixels, and a name fit to show.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Written", into = "Written")]
 pub struct Media {
+    kind: Kind,
+    bytes: usize,
+    pixels: Option<(NonZeroU32, NonZeroU32)>,
+    id: Id,
+    name: Option<String>,
+}
+/// A file as a record writes it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Written {
     #[serde(rename = "type")]
-    pub kind: Kind,
-    pub bytes: usize,
+    kind: Kind,
+    bytes: usize,
     /// Zero, and left out, for a document.
     #[serde(default, skip_serializing_if = "zero")]
-    pub width: u32,
+    width: u32,
     #[serde(default, skip_serializing_if = "zero")]
-    pub height: u32,
+    height: u32,
     /// Lowercase hex.
-    pub sha256: String,
+    sha256: Id,
     /// The base name of a file the user attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    name: Option<String>,
 }
 fn zero(n: &u32) -> bool {
     *n == 0
 }
+impl TryFrom<Written> for Media {
+    type Error = &'static str;
+    fn try_from(written: Written) -> Result<Self, Self::Error> {
+        let pixels = match (written.width, written.height) {
+            (0, 0) => None,
+            pixels => Some(pixels),
+        };
+        let media = Self::new(written.kind, written.bytes, pixels, written.sha256)?;
+        match written.name {
+            Some(name) => media.named(name),
+            None => Ok(media),
+        }
+    }
+}
+impl From<Media> for Written {
+    fn from(media: Media) -> Self {
+        let (width, height) = media.pixels().unwrap_or((0, 0));
+        Self {
+            kind: media.kind,
+            bytes: media.bytes,
+            width,
+            height,
+            sha256: media.id,
+            name: media.name,
+        }
+    }
+}
 impl Media {
-    /// Its object store identifier, when `sha256` is valid hex.
-    pub fn id(&self) -> Option<crate::value::Id> {
-        crate::value::Id::parse(&self.sha256)
+    /// The file of `bytes` bytes whose SHA-256 is `id`; `pixels` are its
+    /// width and height, which an image has and a document has not.
+    pub fn new(
+        kind: Kind,
+        bytes: usize,
+        pixels: Option<(u32, u32)>,
+        id: Id,
+    ) -> Result<Self, &'static str> {
+        if !(1..=FILE_LIMIT).contains(&bytes) {
+            return Err("a file is not empty and no larger than the limit");
+        }
+        let pixels = match (kind.pixels(), pixels) {
+            (false, None) => None,
+            (true, Some((width, height))) => {
+                let side = |n| NonZeroU32::new(n).ok_or("an image has a width and a height");
+                Some((side(width)?, side(height)?))
+            }
+            (true, None) => return Err("an image has a width and a height"),
+            (false, Some(_)) => return Err("a document has no width or height"),
+        };
+        Ok(Self {
+            kind,
+            bytes,
+            pixels,
+            id,
+            name: None,
+        })
+    }
+    /// The same file under `name`, the base name of what the user attached.
+    pub fn named(mut self, name: String) -> Result<Self, &'static str> {
+        if !self::name(&name) {
+            return Err("a file's name is a base name fit to show on one line");
+        }
+        self.name = Some(name);
+        Ok(self)
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+    /// An image's width and height; none for a document.
+    pub fn pixels(&self) -> Option<(u32, u32)> {
+        (self.pixels).map(|(width, height)| (width.get(), height.get()))
+    }
+    /// Its object store identifier: the SHA-256 of its bytes.
+    pub fn id(&self) -> &Id {
+        &self.id
+    }
+    /// The SHA-256 of its bytes, in lowercase hex.
+    pub fn sha256(&self) -> &str {
+        self.id.as_str()
+    }
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    /// What a short list calls it: its name, else its type.
+    pub fn called(&self) -> &str {
+        self.name().unwrap_or(self.kind.mime())
     }
     /// As a value reference when its size fits within `VALUE_LIMIT`, so `load`
     /// can read it directly from `objects/` without re-freezing.
@@ -110,7 +206,7 @@ impl Media {
             return None;
         }
         Some(crate::value::Ref {
-            id: self.id()?,
+            id: self.id.clone(),
             kind: crate::value::Kind::Bytes,
             bytes,
             media: Some(self.kind.mime().into()),
@@ -122,9 +218,9 @@ impl Media {
     /// refused the request that carried it: what it is, the provider's own
     /// words, and, where the retry without it was accepted, what that proved.
     pub fn withheld(&self, detail: &str, accepted: bool) -> String {
-        let noun = match self.kind.pixels() {
-            true => "image",
-            false => "document",
+        let noun = match self.pixels {
+            Some(_) => "image",
+            None => "document",
         };
         let retry = match accepted {
             true => ", and the retry without it was accepted",
@@ -137,7 +233,7 @@ impl Media {
     pub fn filename(&self) -> String {
         self.name
             .clone()
-            .unwrap_or_else(|| format!("{}.{}", self.sha256, self.kind.extension()))
+            .unwrap_or_else(|| format!("{}.{}", self.sha256(), self.kind.extension()))
     }
     /// What it is, in a few words: `image/png 1600x900, 812 KiB`, or
     /// `application/pdf, 40 KiB`.
@@ -152,21 +248,11 @@ impl Media {
             .as_ref()
             .map(|n| format!("{n}, "))
             .unwrap_or_default();
-        let kind = match self.kind.pixels() {
-            true => format!("{} {}x{}", self.kind.mime(), self.width, self.height),
-            false => self.kind.mime().into(),
+        let kind = match self.pixels {
+            Some((width, height)) => format!("{} {width}x{height}", self.kind.mime()),
+            None => self.kind.mime().into(),
         };
         format!("{name}{kind}, {size}")
-    }
-    /// Whether a record's fields could describe a stored file.
-    pub fn valid(&self) -> bool {
-        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-        (1..=FILE_LIMIT).contains(&self.bytes)
-            && (self.width > 0 && self.height > 0) == self.kind.pixels()
-            && (self.width == 0) == (self.height == 0)
-            && self.sha256.len() == 64
-            && self.sha256.chars().all(hex)
-            && self.name.as_deref().is_none_or(name)
     }
 }
 /// A base name fit to show on one line.
@@ -340,41 +426,55 @@ mod tests {
 
     #[test]
     fn a_media_has_a_name_a_label_and_bounded_value_ref() {
-        let mut media = image();
-        assert_eq!(media.filename(), format!("{}.png", media.sha256));
+        let sized = |bytes: usize, pixels| {
+            Media::new(Kind::Png, bytes, Some(pixels), image().id().clone()).unwrap()
+        };
+        let media = image();
+        assert_eq!(media.filename(), format!("{}.png", media.sha256()));
         assert_eq!(media.label(), "image/png 1600x900, 4 KiB");
         let value = media.value_ref().expect("fits within VALUE_LIMIT");
-        assert_eq!(value.id.as_str(), media.sha256);
+        assert_eq!(&value.id, media.id());
         assert_eq!(value.bytes, 4096);
         assert_eq!(value.media.as_deref(), Some("image/png"));
         assert!(value.valid());
-        media.bytes = 812 * 1024;
+        let media = sized(812 * 1024, (1600, 900));
         assert_eq!(media.label(), "image/png 1600x900, 812 KiB");
-        media.name = Some("chart.png".into());
-        media.bytes = 12 * 1024 * 1024;
+        let media = sized(12 * 1024 * 1024, (1600, 900));
+        let media = media.named("chart.png".into()).unwrap();
         assert_eq!(media.label(), "chart.png, image/png 1600x900, 12.0 MiB");
         assert_eq!(media.filename(), "chart.png");
-        media.bytes = crate::value::VALUE_LIMIT as usize;
-        assert!(media.value_ref().is_some());
-        media.bytes = crate::value::VALUE_LIMIT as usize + 1;
-        assert!(media.value_ref().is_none());
+        assert_eq!(media.name(), Some("chart.png"));
+        assert_eq!(
+            (media.called(), image().called()),
+            ("chart.png", "image/png")
+        );
+        let limit = crate::value::VALUE_LIMIT as usize;
+        assert!(sized(limit, (1, 1)).value_ref().is_some());
+        assert!(sized(limit + 1, (1, 1)).value_ref().is_none());
         let document = document(3000, "b");
         assert_eq!(document.label(), "application/pdf, 3 KiB");
-        let file = format!("{}.pdf", document.sha256);
+        let file = format!("{}.pdf", document.sha256());
         assert_eq!(document.filename(), file);
-        // Below 1 KiB the count is bytes, and a missing width is no pixels.
-        let mut tiny = image();
-        (tiny.bytes, tiny.width, tiny.height) = (1, 1, 1);
+        assert_eq!((document.pixels(), document.name()), (None, None));
+        // Below 1 KiB the count is bytes.
+        let tiny = sized(1, (1, 1));
         assert_eq!(tiny.label(), "image/png 1x1, 1 bytes");
+        assert_eq!((tiny.kind(), tiny.bytes()), (Kind::Png, 1));
+        assert_eq!(tiny.pixels(), Some((1, 1)));
     }
 
     #[test]
     fn a_record_keeps_its_written_shape() {
         let media = image();
         let record = serde_json::to_value(&media).unwrap();
-        assert_eq!(record["type"], "image/png");
-        assert_eq!(record["sha256"], "a".repeat(64));
+        let whole = serde_json::json!({"type":"image/png","bytes":4096,"width":1600,
+            "height":900,"sha256":"a".repeat(64)});
+        assert_eq!(record, whole);
         assert_eq!(serde_json::from_value::<Media>(record).unwrap(), media);
+        let named = media.named("chart.png".into()).unwrap();
+        let record = serde_json::to_value(&named).unwrap();
+        assert_eq!(record["name"], "chart.png");
+        assert_eq!(serde_json::from_value::<Media>(record).unwrap(), named);
         // A document leaves out its zero dimensions and an absent name.
         let document = document(3000, "b");
         let record = serde_json::to_value(&document).unwrap();
@@ -385,30 +485,63 @@ mod tests {
     }
 
     #[test]
-    fn only_a_whole_stored_file_is_valid() {
-        assert!(image().valid());
-        let broken = |change: &dyn Fn(&mut Media)| {
-            let mut media = image();
-            change(&mut media);
-            assert!(!media.valid(), "{:?}", media);
+    fn only_a_whole_stored_file_is_read_or_made() {
+        use serde_json::{Value, json};
+        let written = serde_json::to_value(image()).unwrap();
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut record = written.clone();
+            change(&mut record);
+            let read = serde_json::from_value::<Media>(record.clone());
+            assert!(read.is_err(), "{record}");
         };
-        let changes: [fn(&mut Media); 9] = [
-            |media| media.bytes = 0,
-            |media| media.bytes = FILE_LIMIT + 1,
-            |media| media.width = 0,
-            |media| media.height = 0,
-            |media| media.kind = Kind::Pdf,
-            |media| media.sha256 = "A".repeat(64),
-            |media| media.sha256 = "a".repeat(63),
-            |media| media.name = Some("a/b.png".into()),
-            |media| media.name = Some("a\u{1b}b.png".into()),
+        let changes: [fn(&mut Value); 12] = [
+            |media| media["bytes"] = json!(0),
+            |media| media["bytes"] = json!(FILE_LIMIT + 1),
+            |media| media["width"] = json!(0),
+            |media| media["height"] = json!(0),
+            |media| _ = media.as_object_mut().unwrap().remove("width"),
+            |media| media["type"] = json!("application/pdf"),
+            |media| media["type"] = json!("image/tiff"),
+            |media| media["sha256"] = json!("A".repeat(64)),
+            |media| media["sha256"] = json!("a".repeat(63)),
+            |media| media["name"] = json!("a/b.png"),
+            |media| media["name"] = json!("a\u{1b}b.png"),
+            |media| media["more"] = json!(1),
         ];
         for change in changes {
-            broken(&change);
+            refused(&change);
         }
-        // A document with no pixels and no name is valid, and so is the
-        // largest file the limit allows.
-        assert!(document(FILE_LIMIT, "c").valid());
+        let id = || image().id().clone();
+        assert!(Media::new(Kind::Png, 1, Some((1, 1)), id()).is_ok());
+        for (kind, bytes, pixels) in [
+            (Kind::Png, 0, Some((1, 1))),
+            (Kind::Png, FILE_LIMIT + 1, Some((1, 1))),
+            (Kind::Png, 1, Some((0, 1))),
+            (Kind::Png, 1, Some((1, 0))),
+            (Kind::Png, 1, None),
+            (Kind::Pdf, 1, Some((1, 1))),
+        ] {
+            assert!(Media::new(kind, bytes, pixels, id()).is_err(), "{kind:?}");
+        }
+        for name in ["a/b.png", "a\u{1b}b.png"] {
+            assert!(image().named(name.into()).is_err(), "{name:?}");
+        }
+        // A document with no pixels and no name is one, and so is the largest
+        // file the limit allows; a document may write its zero dimensions.
+        let largest = document(FILE_LIMIT, "c");
+        assert_eq!(largest.bytes(), FILE_LIMIT);
+        let zeroes = json!({"type":"application/pdf","bytes":1,"width":0,"height":0,
+            "sha256":"c".repeat(64)});
+        assert_eq!(
+            serde_json::from_value::<Media>(zeroes).unwrap().pixels(),
+            None
+        );
+        for (width, height) in [(0, 5), (5, 0), (5, 5)] {
+            let sized = json!({"type":"application/pdf","bytes":1,"width":width,
+                "height":height,"sha256":"c".repeat(64)});
+            let read = serde_json::from_value::<Media>(sized);
+            assert!(read.is_err(), "{width}x{height}");
+        }
     }
 
     #[test]

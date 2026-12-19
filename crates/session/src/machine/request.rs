@@ -36,7 +36,7 @@ fn carried(messages: &[Arc<Message>]) -> Vec<Media> {
     let files = messages.iter().flat_map(|message| &message.files);
 
     files
-        .filter(|file| seen.insert(file.sha256.clone()))
+        .filter(|file| seen.insert(file.id()))
         .cloned()
         .collect()
 }
@@ -234,7 +234,7 @@ impl Machine {
     /// sends what happened to it instead, and the rest of its files as they
     /// were.
     fn without(&self, message: Arc<Message>) -> Arc<Message> {
-        let said = |file: &Media| self.state.withheld(&file.sha256);
+        let said = |file: &Media| self.state.withheld(file.sha256());
         let refused: Vec<(Media, Withholding)> = message
             .files
             .iter()

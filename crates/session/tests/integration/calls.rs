@@ -321,14 +321,15 @@ fn a_name_that_means_nothing_is_answered_without_a_decision_or_a_target() {
 
 /// A session whose prompt carried the attachment `note.pdf`.
 fn attached() -> (Session, Media) {
-    let file = Media {
-        kind: MediaKind::Pdf,
-        bytes: 1,
-        width: 0,
-        height: 0,
-        sha256: "a".repeat(64),
-        name: Some("note.pdf".into()),
-    };
+    let file = Media::new(
+        MediaKind::Pdf,
+        1,
+        None,
+        lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
+    )
+    .unwrap()
+    .named("note.pdf".into())
+    .unwrap();
     let mut user = Message::text(Role::User, "see the note".into());
     user.files.push(file.clone());
 
@@ -402,9 +403,9 @@ fn an_attachment_in_objects_resolves_directly_without_freeze_and_enforces_value_
     assert!(State::replay(&session.log).is_ok());
 
     // An oversized attachment (> VALUE_LIMIT) is refused cleanly without freeze or consult.
-    let mut big = file;
-    big.name = Some("huge.pdf".into());
-    big.bytes = lh_core::value::VALUE_LIMIT as usize + 1;
+    let big = lh_core::value::VALUE_LIMIT as usize + 1;
+    let big = Media::new(file.kind(), big, None, file.id().clone());
+    let big = big.unwrap().named("huge.pdf".into()).unwrap();
     let mut session = Session::new(auto());
     session.feed(Input::Prompt {
         attended: true,

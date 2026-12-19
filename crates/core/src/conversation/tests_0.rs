@@ -646,14 +646,7 @@ fn a_conversation_is_told_what_it_works_with_and_no_description_says_it() {
 fn tool_messages_accept_up_to_files_limit_and_reject_more() {
     use crate::media::{FILES_LIMIT, Kind, Media};
 
-    let make = |index: usize| Media {
-        kind: Kind::Png,
-        bytes: 64,
-        width: 1,
-        height: 1,
-        sha256: format!("{index:064x}"),
-        name: None,
-    };
+    let make = |index: usize| Media::new(Kind::Png, 64, Some((1, 1)), crate::value::Id::try_from(format!("{index:064x}")).unwrap()).unwrap();
 
     let mut transcript = Transcript::default();
     let user = Message::text(Role::User, "go".into());

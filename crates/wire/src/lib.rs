@@ -175,7 +175,7 @@ pub(crate) fn media_parts<'a>(
         if let Some(prefix) = prefix {
             parts.push(part(&(prefix + &file.label())));
         }
-        let url = urls.url(&file.sha256);
+        let url = urls.url(file.id());
         parts.push(render(file, &url));
     }
     parts

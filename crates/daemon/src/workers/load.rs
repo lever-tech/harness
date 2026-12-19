@@ -79,7 +79,10 @@ pub(super) fn along(
     let allowed = &settings.config.profile.media;
     let mut whole = prompt.clone();
     let mut kept = Vec::new();
-    let mut used: BTreeSet<String> = files.iter().filter_map(|file| file.name.clone()).collect();
+    let mut used: BTreeSet<String> = files
+        .iter()
+        .filter_map(|file| file.name().map(str::to_owned))
+        .collect();
     let mut objects = None;
 
     for upload in attached {
@@ -98,13 +101,12 @@ pub(super) fn along(
         }
 
         let bytes = whole_bytes(input, head, &upload.name)?;
-        let mut media = takes(&bytes, allowed, &upload.name).map_err(invalid)?;
+        let media = takes(&bytes, allowed, &upload.name).map_err(invalid)?;
         let clean =
-            lh_core::media::sanitize_name(&upload.name, "file", Some(media.kind.extension()));
+            lh_core::media::sanitize_name(&upload.name, "file", Some(media.kind().extension()));
         let unique = lh_core::media::unique_name(&clean, |n| used.contains(n));
         used.insert(unique.clone());
-        media.name = Some(unique);
-        kept.push(media);
+        kept.push(media.named(unique).map_err(|why| invalid(why.into()))?);
     }
 
     for name in load {
@@ -157,15 +159,15 @@ pub(super) fn along(
             return Err(invalid(over_file(name)));
         }
 
-        let mut media = takes(&bytes, allowed, name).map_err(invalid)?;
+        let media = takes(&bytes, allowed, name).map_err(invalid)?;
         let raw_name = Path::new(path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("file");
-        let clean = lh_core::media::sanitize_name(raw_name, "file", Some(media.kind.extension()));
+        let clean = lh_core::media::sanitize_name(raw_name, "file", Some(media.kind().extension()));
         let unique = lh_core::media::unique_name(&clean, |n| used.contains(n));
         used.insert(unique.clone());
-        media.name = Some(unique);
+        let media = media.named(unique).map_err(|why| invalid(why.into()))?;
 
         put(&mut objects, &settings.directory, &bytes, FILE_LIMIT as u64)?;
         kept.push(media);
@@ -265,7 +267,7 @@ pub(super) fn upload(settings: &Settings, name: &str, bytes: &[u8]) -> Result<Up
                 UPLOAD_LIMIT as u64,
             )?;
             let clean = lh_core::media::sanitize_name(name, "file", Some(detected.extension()));
-            (media.sha256, UploadedKind::Media, clean)
+            (media.sha256().to_owned(), UploadedKind::Media, clean)
         }
         None => {
             let text = std::str::from_utf8(bytes).map_err(|_| invalid(not_text(name)))?;

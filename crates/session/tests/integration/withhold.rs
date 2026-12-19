@@ -20,14 +20,15 @@ use std::sync::Arc;
 
 /// A file whose digest names it: `seed` is one hex digit.
 fn image(seed: char) -> Media {
-    Media {
-        kind: Kind::Png,
-        bytes: 1024,
-        width: 480,
-        height: 300,
-        sha256: seed.to_string().repeat(64),
-        name: Some(format!("{seed}.png")),
-    }
+    Media::new(
+        Kind::Png,
+        1024,
+        Some((480, 300)),
+        lh_core::value::Id::try_from(seed.to_string().repeat(64)).unwrap(),
+    )
+    .unwrap()
+    .named(format!("{seed}.png"))
+    .unwrap()
 }
 
 /// A prompt with files, as a person sends one.
@@ -161,7 +162,7 @@ fn a_refused_attachment_is_withheld_and_the_request_goes_once_more_without_it() 
     session.reply(answer("done"));
     assert_eq!(outcome(&session), Outcome::Completed);
     assert_eq!(
-        state(&session).withheld(&file.sha256).unwrap().standing,
+        state(&session).withheld(file.sha256()).unwrap().standing,
         Standing::Accepted
     );
 }
@@ -194,7 +195,7 @@ fn a_refusal_the_retry_meets_too_releases_the_file_and_ends_the_turn() {
     let said = failure.detail.unwrap_or_default();
     assert!(said.contains("credit balance is too low"), "{said}");
     assert!(!said.contains("still"), "{said}");
-    assert!(state(&session).withheld(&file.sha256).is_none());
+    assert!(state(&session).withheld(file.sha256()).is_none());
 
     // Nothing holds the file back: the next turn's request carries it.
     asked(&mut session, "again", Vec::new());
@@ -290,7 +291,7 @@ fn a_stop_that_meets_the_retry_says_nothing_about_the_file() {
     assert_eq!(asked_for(&mut session), 0);
     assert_eq!(outcome(&session), Outcome::Cancelled);
     let held = state(&session)
-        .withheld(&file.sha256)
+        .withheld(file.sha256())
         .expect("still withheld");
     assert_eq!(held.standing, Standing::Past);
 }
@@ -373,7 +374,7 @@ fn a_rewind_to_before_the_withholding_sends_the_file_again() {
     session.reply(refused());
     session.reply(answer("seen"));
     assert_eq!(outcome(&session), Outcome::Completed);
-    assert!(state(&session).withheld(&file.sha256).is_some());
+    assert!(state(&session).withheld(file.sha256()).is_some());
 
     // Back to the message that carried it, before the request was refused:
     // what the log said after that is not true of the context any more.
@@ -385,7 +386,7 @@ fn a_rewind_to_before_the_withholding_sends_the_file_again() {
 
     session.feed(Input::Rewind { to: at });
     assert!(matches!(session.effects.last(), Some(Effect::Sync)));
-    assert!(state(&session).withheld(&file.sha256).is_none());
+    assert!(state(&session).withheld(file.sha256()).is_none());
 
     asked(&mut session, "again", Vec::new());
     let (files, _) = carried(&session);
@@ -559,7 +560,7 @@ fn a_turn_a_crash_left_between_the_record_and_the_retry_lets_the_file_go() {
     // The turn ends as an interrupted one, and the file it never proved is
     // the provider's to refuse again.
     assert_eq!(outcome(&session), Outcome::Failed);
-    assert!(state(&session).withheld(&file.sha256).is_none());
+    assert!(state(&session).withheld(file.sha256()).is_none());
 
     asked(&mut session, "again", Vec::new());
     let (files, said) = carried(&session);

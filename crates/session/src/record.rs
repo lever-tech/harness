@@ -275,10 +275,9 @@ impl Standing {
 
 impl Withheld {
     pub fn valid(&self) -> bool {
-        let digests: BTreeSet<&str> = self.files.iter().map(|file| file.sha256.as_str()).collect();
+        let digests: BTreeSet<&str> = self.files.iter().map(Media::sha256).collect();
 
         !self.files.is_empty()
-            && self.files.iter().all(Media::valid)
             && digests.len() == self.files.len()
             && text::valid(&self.detail, DETAIL_LIMIT)
     }

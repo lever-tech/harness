@@ -657,14 +657,14 @@ fn content_parts(
         urls,
         |file, url| {
             let data = url.split_once(";base64,").map_or(url, |(_, data)| data);
-            let kind = if file.kind.pixels() {
+            let kind = if file.kind().pixels() {
                 "image"
             } else {
                 "document"
             };
             json!({
                 "type": kind,
-                "mime_type": file.kind.mime(),
+                "mime_type": file.kind().mime(),
                 "data": data,
             })
         },
@@ -839,16 +839,20 @@ mod tests {
             ToolResult::new(Status::Exited),
             "ok".into(),
         );
-        tool_msg.files.push(Media {
-            kind: crate::media::Kind::Png,
-            bytes: 3,
-            width: 1,
-            height: 1,
-            sha256: "a".repeat(64),
-            name: None,
-        });
+        tool_msg.files.push(
+            Media::new(
+                crate::media::Kind::Png,
+                3,
+                Some((1, 1)),
+                lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
+            )
+            .unwrap(),
+        );
         let mut urls = Urls::default();
-        urls.insert("a".repeat(64), "data:image/png;base64,AAAA".into());
+        urls.insert(
+            lh_core::value::Id::try_from("a".repeat(64)).unwrap(),
+            "data:image/png;base64,AAAA".into(),
+        );
 
         let turn2_msgs = vec![
             turn1_msgs[0].clone(),

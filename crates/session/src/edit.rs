@@ -118,17 +118,12 @@ fn parse_source(word: &str) -> Option<Source> {
     }
 }
 
-/// The label rendered for one attached media file in `-- files: ...`.
-fn file_label(file: &lh_core::media::Media) -> &str {
-    file.name.as_deref().unwrap_or_else(|| file.kind.mime())
-}
-
 /// The rendered file labels for a message, in order.
 fn block_files(message: &Message) -> Vec<String> {
     message
         .files
         .iter()
-        .map(|file| file_label(file).to_owned())
+        .map(|file| file.called().to_owned())
         .collect()
 }
 
@@ -153,7 +148,7 @@ fn resolve_files(
     for wanted in requested {
         let Some(slot) = available
             .iter_mut()
-            .find(|entry| entry.is_some_and(|file| file_label(file) == wanted.as_str()))
+            .find(|entry| entry.is_some_and(|file| file.called() == wanted.as_str()))
         else {
             return Err(format!(
                 "line {line}: unknown file {wanted:?}; files can be removed but not added in edit"
@@ -814,14 +809,17 @@ mod tests {
         ];
 
         let mut user_with_file = Message::text(Role::User, "check this".into());
-        user_with_file.files.push(Media {
-            name: Some("shot.png".into()),
-            kind: MediaKind::Png,
-            bytes: 123,
-            width: 10,
-            height: 10,
-            sha256: "0".repeat(64),
-        });
+        user_with_file.files.push(
+            Media::new(
+                MediaKind::Png,
+                123,
+                Some((10, 10)),
+                lh_core::value::Id::try_from("0".repeat(64)).unwrap(),
+            )
+            .unwrap()
+            .named("shot.png".into())
+            .unwrap(),
+        );
 
         vec![
             (Source::record(1), user_with_file),
@@ -882,7 +880,7 @@ mod tests {
             Entry::New(msg) => {
                 assert_eq!(msg.content.as_deref(), Some("check this carefully"));
                 assert_eq!(msg.files.len(), 1);
-                assert_eq!(msg.files[0].name.as_deref(), Some("shot.png"));
+                assert_eq!(msg.files[0].name(), Some("shot.png"));
             }
             other => panic!("expected Entry::New, got {other:?}"),
         }
@@ -932,14 +930,17 @@ mod tests {
     #[test]
     fn files_header_strips_individual_or_all_attachments_and_rejects_unknowns() {
         let mut slots = sample_slots();
-        slots[0].1.files.push(Media {
-            name: Some("second.png".into()),
-            kind: MediaKind::Png,
-            bytes: 456,
-            width: 20,
-            height: 20,
-            sha256: "1".repeat(64),
-        });
+        slots[0].1.files.push(
+            Media::new(
+                MediaKind::Png,
+                456,
+                Some((20, 20)),
+                lh_core::value::Id::try_from("1".repeat(64)).unwrap(),
+            )
+            .unwrap()
+            .named("second.png".into())
+            .unwrap(),
+        );
         let rendered = render(&slots);
         assert!(rendered.starts_with(":::: user @1 -- files: shot.png, second.png\n"));
 
@@ -950,7 +951,7 @@ mod tests {
         match &entries[0] {
             Entry::New(msg) => {
                 assert_eq!(msg.files.len(), 1);
-                assert_eq!(msg.files[0].name.as_deref(), Some("second.png"));
+                assert_eq!(msg.files[0].name(), Some("second.png"));
                 assert_eq!(msg.content.as_deref(), Some("check this"));
             }
             other => panic!("expected Entry::New, got {other:?}"),

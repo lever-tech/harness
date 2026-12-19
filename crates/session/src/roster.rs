@@ -165,7 +165,7 @@ pub fn opening(prompt: &str) -> Option<String> {
 /// Fallback opening for a media-only first prompt with no written text.
 pub fn opening_files(files: &[lh_core::media::Media]) -> Option<String> {
     let first = files.first()?;
-    let label = first.name.as_deref().unwrap_or_else(|| first.kind.mime());
+    let label = first.called();
     let summary = match files.len() {
         1 => label.to_owned(),
         n => format!("{label} (+{} more)", n - 1),

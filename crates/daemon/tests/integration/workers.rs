@@ -1486,13 +1486,13 @@ fn a_prompt_names_uploads_by_digest_and_their_bytes_are_read_again() {
     assert_eq!(prompt, "look\n\nthe notes");
     assert_eq!(files.len(), 1);
     let media = &files[0];
-    assert_eq!(media.kind, Kind::Png);
+    assert_eq!(media.kind(), Kind::Png);
     assert_eq!(
-        (media.sha256.as_str(), media.bytes),
+        (media.sha256(), media.bytes()),
         (shot.id.as_str(), png.len())
     );
-    assert_eq!((media.width, media.height), (1, 1));
-    assert_eq!(media.name.as_deref(), Some("shot.png"));
+    assert_eq!(media.pixels(), Some((1, 1)));
+    assert_eq!(media.name(), Some("shot.png"));
 
     // A digest no session stores, and one that is no digest at all.
     let prompt = "keep".to_owned();
@@ -1566,21 +1566,15 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
         "see @docs/sub/chart.png and @own/secret.png and @docs/note.pdf"
     );
     assert_eq!(files.len(), 3);
-    assert_eq!(files[0].name.as_deref(), Some("chart.png"));
-    assert_eq!(files[0].kind, Kind::Png);
-    assert_eq!(files[1].name.as_deref(), Some("secret.png"));
-    assert_eq!(files[1].kind, Kind::Png);
-    assert_eq!(files[2].name.as_deref(), Some("note.pdf"));
-    assert_eq!(files[2].kind, Kind::Pdf);
+    assert_eq!(files[0].name(), Some("chart.png"));
+    assert_eq!(files[0].kind(), Kind::Png);
+    assert_eq!(files[1].name(), Some("secret.png"));
+    assert_eq!(files[1].kind(), Kind::Png);
+    assert_eq!(files[2].name(), Some("note.pdf"));
+    assert_eq!(files[2].kind(), Kind::Pdf);
     let objects = Objects::open(session.root.path()).unwrap();
-    assert_eq!(
-        fs::read(objects.path(&files[0].id().unwrap())).unwrap(),
-        png
-    );
-    assert_eq!(
-        fs::read(objects.path(&files[2].id().unwrap())).unwrap(),
-        pdf
-    );
+    assert_eq!(fs::read(objects.path(files[0].id())).unwrap(), png);
+    assert_eq!(fs::read(objects.path(files[2].id())).unwrap(), pdf);
     let legacy: Vec<_> = fs::read_dir(session.root.path())
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -1603,7 +1597,7 @@ fn non_utf8_media_files_attach_to_objects_with_basename_and_enforce_limits() {
         .unwrap();
     assert_eq!(mixed_prompt, "check\n\nplain text");
     assert_eq!(mixed_files.len(), 1);
-    assert_eq!(mixed_files[0].name.as_deref(), Some("chart.png"));
+    assert_eq!(mixed_files[0].name(), Some("chart.png"));
 
     // Over FILES_LIMIT is refused atomically without mutating prompt or files.
     let mut prompt = "keep".to_owned();
@@ -1792,6 +1786,6 @@ fn uploads_and_prompts_sanitize_and_deduplicate_attachment_names() {
         .loaded(&mut prompt, &mut files, &[], &attached)
         .unwrap();
     assert_eq!(files.len(), 2);
-    assert_eq!(files[0].name.as_deref(), Some("clip.png"));
-    assert_eq!(files[1].name.as_deref(), Some("clip-2.png"));
+    assert_eq!(files[0].name(), Some("clip.png"));
+    assert_eq!(files[1].name(), Some("clip-2.png"));
 }
