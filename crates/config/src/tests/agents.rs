@@ -33,7 +33,6 @@ fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
         None,
         |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         },
@@ -61,7 +60,6 @@ fn checked(profiles: &str) -> (String, Vec<String>) {
 fn checked_tree(tree: &Tree) -> (String, Vec<String>) {
     let check = crate::check::check(Path::new("/home/config.yaml"), tree, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -428,7 +426,6 @@ fn a_child_inherits_through_a_child_with_no_model() {
         Some("models/m"),
         |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         },

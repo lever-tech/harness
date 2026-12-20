@@ -4,6 +4,7 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 pub mod argv;
 pub mod base64;
+pub mod chat;
 pub mod compaction;
 pub mod conversation;
 pub mod digest;

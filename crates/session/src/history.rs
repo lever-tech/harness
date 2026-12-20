@@ -743,15 +743,25 @@ impl Edited {
         self.record.kind
     }
 
-    /// The summary a compaction wrote.
-    pub fn summary(&self) -> Option<&str> {
-        self.record.entries.iter().find_map(|entry| match entry {
-            Entry::New(message) => match message.as_ref() {
-                Message::Checkpoint(summary) => Some(summary.as_str()),
-                _ => None,
-            },
-            _ => None,
-        })
+    /// What a compaction wrote into the context it began: the notes of a
+    /// refresh, in order, or the summary of a checkpoint.
+    pub fn written(&self) -> Option<String> {
+        let refresh = self.record.kind == EditKind::Compaction;
+        let mut texts = Vec::new();
+
+        for entry in &self.record.entries {
+            let Entry::New(message) = entry else {
+                continue;
+            };
+
+            match message.as_ref() {
+                Message::Checkpoint(text) => texts.push(text.as_str()),
+                Message::Note(text) if refresh => texts.push(text.as_str()),
+                _ => {}
+            }
+        }
+
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
     }
 
     /// How many messages the new context kept as they were.

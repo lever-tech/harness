@@ -1,69 +1,56 @@
+/// At the threshold the harness rewrites the context itself: no request asks
+/// a model for a summary, and the next request is the turn going on.
 #[test]
-fn a_threshold_compaction_extends_the_cached_request_and_keeps_only_the_summary() {
+fn a_threshold_refresh_asks_no_model_and_the_turn_goes_on() {
     for wire in WIRES {
         let calls = json!([call(0, "call-1", "echo tool-output")]);
         let replies = vec![
             reported(wire, &stream(wire, Some(calls)), 10000),
-            answer(wire, "the summary"),
-            answer(wire, "after the compaction"),
+            answer(wire, "after the refresh"),
             answer(wire, "second answer"),
         ];
-        // The config's own prompts replace the built-in ones.
-        let extra = json!({"model":{"provider":{"wire":wire},"compact_threshold":10000},"compact":["snips/compact"]});
+        let extra = json!({"model":{"provider":{"wire":wire},"compact_threshold":10000}});
         let (tmp, peer) = fixture(replies, extra);
         let dir = tmp.path();
-        fs::create_dir(dir.join("snips")).unwrap();
-        fs::write(dir.join("snips/compact"), "Summarize.").unwrap();
-        // Text mode: the summary is not the answer.
         let output =
             crate::command::output(lh(dir).args(&turn("config", "./session", "first")[..7]));
         lh_testkit::succeeded(&output);
-        assert_eq!(stdout(&output), "after the compaction\n", "{wire}");
+        assert_eq!(stdout(&output), "after the refresh\n", "{wire}");
         lh_testkit::succeeded(&run(dir, "second"));
         let requests = peer.finish();
-        assert_eq!(requests.len(), 4, "{wire}");
-        // Each request repeats the one before it, until the edit deletes.
-        assert_prefix_stable(wire, &requests[..2]);
-        assert_prefix_stable(wire, &requests[2..]);
-        // The compaction request is the one before, its results, and the prompt.
-        assert_eq!(last_sent(wire, &requests[1]), "Summarize.", "{wire}");
-        let last = sent(wire, &requests[1]).pop().unwrap();
-        assert_eq!(last.0, "user", "{wire}");
-        // The turn goes on after the resume prompt, and the second turn
-        // carries none of what the edit deleted.
-        let mut expected = sent(wire, &requests[0])[..1].to_vec();
-        expected.push(checkpoint(wire, "the summary"));
-        let prior = sent(wire, &requests[1]);
-        expected.extend_from_slice(&prior[1..prior.len() - 1]);
-        assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
-        expected.push(said("assistant", "after the compaction"));
+        assert_eq!(requests.len(), 3, "{wire}");
+        // The request after the refresh: the user's message as it was typed,
+        // once, and then the work done for it, the call by its command.
+        let refreshed = sent(wire, &requests[1]);
+        let typed = |(role, text): &&(String, String)| role == "user" && text == "first";
+        assert_eq!(refreshed.iter().filter(typed).count(), 1, "{wire}: {refreshed:?}");
+        let (role, note) = refreshed.last().unwrap();
+        assert_eq!(role, "user", "{wire}");
+        assert!(note.contains("echo tool-output"), "{wire}: {note}");
+        assert!(note.contains("The task continues from here."), "{wire}: {note}");
+        // The second turn extends what the refresh left.
+        assert_prefix_stable(wire, &requests[1..]);
+        let mut expected = refreshed.clone();
+        expected.push(said("assistant", "after the refresh"));
         expected.push(said("user", "second"));
-        assert_eq!(sent(wire, &requests[3]), expected, "{wire}");
+        assert_eq!(sent(wire, &requests[2]), expected, "{wire}");
         let log = log(dir);
-        let edit = of_type(&log, "edit")[0];
-        assert_eq!(edit["kind"], "compaction");
-        let kept = edit["entries"].as_array().unwrap();
-        assert!(kept.len() >= 4);
-        assert_eq!(kept[0]["content"], "the summary");
-        assert_eq!(kept[0]["prompt"], "checkpoint");
-        // What the session works with is said anew, before what is kept.
-        assert_eq!(kept[1]["prompt"], "note");
+        let edits = of_type(&log, "edit");
+        assert_eq!(edits.len(), 1, "{wire}");
+        assert_eq!(edits[0]["kind"], "compaction");
+        // What the session works with is said anew, then the conversation
+        // before the message, the message by its record, and the work.
+        let kept = edits[0]["entries"].as_array().unwrap();
+        let notes: Vec<bool> = kept.iter().map(|e| e["prompt"] == "note").collect();
+        assert_eq!(notes, [true, true, false, true], "{wire}: {kept:?}");
         assert!(kept[2].is_u64(), "a kept message is named by its record: {}", kept[2]);
-        assert!(
-            log.iter()
-                .any(|r| r["type"] == "edit" && r["kind"] == "compaction")
-        );
-        // The summary's thinking came after history the compaction removed,
-        // so it is no longer sent, and each request after says so.
-        let claude = wire == "anthropic_messages";
-        let expected = if claude { [0, 0, 1, 1] } else { [0; 4] };
-        assert_eq!(unsent(dir), expected, "{wire}");
+        assert_eq!(unsent(dir), [0, 0, 0], "{wire}");
     }
 }
 
 /// The owner, not the CLI view, must encounter the real write failure.
 #[test]
-fn a_late_summary_log_failure_stops_without_repeating_effects() {
+fn a_late_reply_log_failure_stops_without_repeating_effects() {
     use std::{
         io::Write,
         sync::{
@@ -73,11 +60,11 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     };
 
     const CAP: libc::rlim_t = 128 * 1024;
-    let chunk = "summary-that-cannot-be-logged ".repeat(1024);
-    let mut summary: Vec<Value> = (0..16)
+    let chunk = "reply-that-cannot-be-logged ".repeat(1024);
+    let mut huge: Vec<Value> = (0..16)
         .map(|_| json!({"choices":[{"index":0,"delta":{"content":chunk}}]}))
         .collect();
-    summary.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
+    huge.push(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}));
     let calls = json!([call(0, "work", "sh -c 'printf x >> counter'")]);
     let replies = [
         reported(
@@ -85,7 +72,7 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
             &stream("chat_completions", Some(calls)),
             10000,
         ),
-        reported("chat_completions", &events(&summary), 10000),
+        reported("chat_completions", &events(&huge), 10000),
         answer("chat_completions", "recovered"),
         answer("chat_completions", "unintended continuation"),
     ];
@@ -97,7 +84,7 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     });
     let (tmp, _) = fixture(
         Vec::new(),
-        json!({"model":{"provider":{"endpoint":peer.url},"compact_threshold":10000}}),
+        json!({"model":{"provider":{"endpoint":peer.url}}}),
     );
     let dir = tmp.path();
     let state = dir.join("daemon");
@@ -167,14 +154,8 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     assert!(stdout(&output).contains("IoError"), "{output:?}");
     owner.stop(libc::SIGTERM);
 
-    // Restart explicitly: a daemon's configuration and faulted actor are fixed
-    // for its lifetime. Repair the unacknowledged tail, then accept NEW work.
-    let mut config = config_of(dir);
-    config["profiles"]["fixture"]["model"]
-        .as_object_mut()
-        .unwrap()
-        .remove("compact_threshold");
-    write(&dir.join("config"), config);
+    // Restart explicitly: a daemon's faulted actor is fixed for its lifetime.
+    // Repair the unacknowledged tail, then accept NEW work.
     let mut daemon = lh(dir);
     daemon
         .args(["daemon", "--state-dir"])
@@ -197,78 +178,35 @@ fn a_late_summary_log_failure_stops_without_repeating_effects() {
     assert_eq!(fs::read(dir.join("counter")).unwrap(), b"x");
 }
 
+/// The next prompt must survive a refresh verbatim and get its own answer.
 #[test]
-fn a_summary_retry_preserves_the_request_frame_and_attempt_accounting() {
-    for wire in WIRES {
-        let replies = vec![
-            work(wire, "work"),
-            error_reply("503 Service Unavailable"),
-            answer(wire, "summary after retry"),
-            answer(wire, "continued"),
-        ];
-        let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire},"compact_threshold":10000}}));
-        lh_testkit::succeeded(&run(tmp.path(), "work"));
-        let requests = peer.finish();
-        assert_eq!(requests.len(), 4);
-        assert_eq!(requests[1].body, requests[2].body, "{wire}");
-        assert_prefix_stable(wire, &requests[..2]);
-        let log = log(tmp.path());
-        let attempts = of_type(&log, "attempt");
-        let numbers: Vec<_> = attempts
-            .iter()
-            .map(|r| r["attempt"].as_u64().unwrap())
-            .collect();
-        assert_eq!(numbers, [1, 1, 2, 1]);
-        assert_eq!(attempts[1]["error"], "HttpStatus");
-        assert!((500..1000).contains(&attempts[1]["retry_ms"].as_u64().unwrap()));
-        assert_eq!(attempts.iter().filter(|r| !r["usage"].is_null()).count(), 3);
-    }
-}
-
-/// The next prompt must survive compaction verbatim and get its own answer.
-#[test]
-fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
+fn a_chat_only_turn_refreshes_at_the_next_prompt_without_losing_it() {
     for wire in WIRES {
         // No tool call at all: each reply ends its turn, so nothing but the
-        // threshold can start a compaction.
+        // threshold can start a refresh.
         let replies = vec![
             reported(wire, &stream(wire, None), 10000),
-            answer(wire, "the summary"),
             answer(wire, "second answer"),
         ];
         let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire},"compact_threshold":10000}}));
         let first = run(tmp.path(), "first");
         lh_testkit::succeeded(&first);
-        assert_eq!(
-            crate::command::printed(&first)
-                .iter()
-                .filter(|r| r["type"] == "edit")
-                .count(),
-            0,
-            "nothing to compact yet: {wire}"
-        );
+        let edits = |output: &Output| {
+            let printed = crate::command::printed(output);
+            printed.iter().filter(|r| r["type"] == "edit").count()
+        };
+        assert_eq!(edits(&first), 0, "nothing to refresh yet: {wire}");
         // The first turn left the context at the threshold. The next prompt
-        // must remain in the projected context after the summary edit.
+        // must remain in the context the refresh leaves.
         let second = run(tmp.path(), "second");
         lh_testkit::succeeded(&second);
-        assert_eq!(
-            crate::command::printed(&second)
-                .iter()
-                .filter(|r| r["type"] == "edit")
-                .count(),
-            1,
-            "{wire}"
-        );
+        assert_eq!(edits(&second), 1, "{wire}");
         let output = stdout(&second);
         let answered = output.contains(r#""content":"second answer""#);
-        assert!(answered, "the user is answered, not summarized: {output}");
+        assert!(answered, "the user is answered: {output}");
         let requests = peer.finish();
-        assert_eq!(requests.len(), 3, "{wire}");
-        // The compaction request is the first turn's reply, results, and the
-        // summary prompt; the user's second prompt follows the edit.
-        let compaction = sent(wire, &requests[1]).pop().unwrap();
-        assert_eq!(compaction, said("user", COMPACT), "{wire}");
-        let continued = sent(wire, &requests[2]);
+        assert_eq!(requests.len(), 2, "no request asks for a summary: {wire}");
+        let continued = sent(wire, &requests[1]);
         assert_eq!(
             continued
                 .iter()
@@ -277,11 +215,13 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
             1,
             "the next prompt must survive verbatim exactly once: {wire}: {continued:?}"
         );
-        // The summary the edit kept is sent whole, under the role its wire
-        // gives a checkpoint.
-        let kept = checkpoint(wire, "the summary");
-
-        assert!(continued.contains(&kept), "{wire}: {continued:?}");
+        // The turn before it is in the note the refresh wrote, and the
+        // prompt is the last thing said: nothing was done for it yet.
+        let noted = |(role, text): &(String, String)| {
+            role == "user" && text.starts_with("Context was refreshed: ") && text.contains("[1] user: first")
+        };
+        assert!(continued.iter().any(noted), "{wire}: {continued:?}");
+        assert_eq!(continued.last(), Some(&said("user", "second")), "{wire}");
         let log = log(tmp.path());
         let has = |key: &str, value: &str| log.iter().any(|r| r["message"][key] == value);
         assert!(
@@ -289,7 +229,6 @@ fn a_chat_only_turn_compacts_at_the_next_prompt_without_losing_it() {
                 .any(|r| r["type"] == "edit" && r["kind"] == "compaction"),
             "{wire}"
         );
-        // The user's prompt survives the edit that dropped the first request.
         assert!(has("content", "second"), "{wire}");
         let resumed = has("prompt", "resume");
         assert!(

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 /// The built-in prompts, each of which a field may replace: unset, the one
 /// built in applies, so a new version's prompts reach every config that
-/// left them alone. The compaction prompts are the engine's, not these.
+/// left them alone.
 pub const INSTRUCTIONS: &str = include_str!("prompts/instructions.md");
 pub const SHELL: &str = include_str!("prompts/shell.md");
 pub const SHELL_STDIN: &str = include_str!("prompts/shell_stdin.md");
@@ -25,7 +25,6 @@ pub const AGENT: &str = include_str!("prompts/agent.md");
 pub struct Prompts {
     /// The system message.
     pub instructions: String,
-    pub compact: String,
     /// The tools' own descriptions: a shell's by its name, and the
     /// built-in one for a shell that is not here.
     pub shells: BTreeMap<String, String>,
@@ -37,12 +36,10 @@ pub struct Prompts {
     pub mounts: String,
 }
 impl Prompts {
-    /// Refuse a prompt too long or holding NUL, and a compaction that asks
-    /// for nothing or does not say how to go on.
+    /// Refuse a prompt too long or holding NUL.
     pub fn check(&self) -> Result<()> {
         let own = [
             ("rules", &self.instructions),
-            ("compact", &self.compact),
             ("tool_descriptions", &self.mcp),
             ("tool_descriptions", &self.agent),
             ("mounts", &self.mounts),
@@ -53,9 +50,6 @@ impl Prompts {
             if text.len() > PROMPT_LIMIT || text.contains('\0') {
                 return Err(Error::new("InvalidPrompt").field(field));
             }
-        }
-        if self.compact.trim().is_empty() {
-            return Err(Error::new("InvalidPrompt").field("compact"));
         }
         Ok(())
     }

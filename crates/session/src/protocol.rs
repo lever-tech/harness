@@ -34,7 +34,7 @@ use std::{
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 39;
+pub const VERSION: u32 = 40;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -515,14 +515,9 @@ pub enum Up {
         /// the wire carries is unchanged.
         switch: Option<Box<Switch>>,
     },
-    /// Summarize the context now when idle or in reply backoff, and otherwise
-    /// stage compaction for the next step boundary. `Done` or `Failed` answers
-    /// by `tag`.
-    Compact {
-        tag: u64,
-        session: String,
-        focus: Option<String>,
-    },
+    /// Refresh the context now when idle or in reply backoff, and otherwise
+    /// at the next step boundary. `Done` or `Failed` answers by `tag`.
+    Compact { tag: u64, session: String },
     /// Send the prefix the next turn would send to the provider, for the
     /// least answer it takes, so that it keeps the prefix: what it metered
     /// is one `attempt` in the log, and no message joins the conversation.

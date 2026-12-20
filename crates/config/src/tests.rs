@@ -33,7 +33,6 @@ fn from_source(path: &Path, profile: Option<&str>, source: &str) -> Result<Confi
     })?;
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
-        compact: "Summarize.".to_owned(),
         shells: Default::default(),
         mcp: MCP.to_owned(),
         agent: AGENT.to_owned(),
@@ -345,30 +344,15 @@ fn a_tool_pattern_is_a_name_or_a_start_and_a_star() {
     assert!(exact.matches("get") && !exact.matches("get_x"));
 }
 
+/// A refresh asks no model, so nothing configures one: a file that still
+/// names a summary prompt or policy is told so, not read past.
 #[test]
-fn compaction_policy_is_one_bounded_value_with_opt_in_variants() {
-    let defaults = ok(json!({})).profile.compaction;
-    assert_eq!(defaults, lh_core::compaction::Policy::default());
-    let cfg = ok(
-        json!({"compaction": {"tail_tokens": 300, "keep_user_tokens": 50,
-        "mask_outputs": true, "summary_model": "smaller"}}),
-    );
-    assert_eq!(cfg.profile.compaction.tail_tokens, 300);
-    assert_eq!(
-        cfg.profile.compaction.summary_model.as_deref(),
-        Some("smaller")
-    );
-    for value in [
-        json!({"tail_tokens": 1_000_000_001}),
-        json!({"keep_user_tokens": 1_000_000_001}),
-        json!({"summary_model": ""}),
-        json!({"summary_model": "x".repeat(257)}),
-    ] {
-        refused(
-            profile(json!({"compaction": value})),
-            "InvalidCompactionPolicy",
-            "compaction",
-        );
+fn a_summary_prompt_and_policy_are_fields_no_more() {
+    for field in ["compact", "compaction"] {
+        let error = failure(profile(json!({field: {}})));
+
+        assert!(error.report(false).contains("unknown field"), "{error}");
+        assert!(error.report(false).contains(field), "{error}");
     }
 }
 
@@ -451,7 +435,6 @@ fn notify_and_keys_are_root_fields_and_are_checked() {
 
         crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         })
@@ -494,7 +477,6 @@ fn root_keys_are_the_ones_lh_reads_or_a_namespace_a_name_reaches() {
 
         crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         })
@@ -633,7 +615,6 @@ fn a_profile_takes_the_model_the_default_names() {
         let tree = closed::files(&[("/home/config.yaml", body)]).unwrap();
         let prompts = Prompts {
             instructions: INSTRUCTIONS.to_owned(),
-            compact: "Summarize.".to_owned(),
             ..Default::default()
         };
 
@@ -710,7 +691,6 @@ fn a_model_named_for_one_run_replaces_the_profiles() {
     let tree = closed::files(&[("/home/config.yaml", source)]).unwrap();
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
-        compact: "Summarize.".to_owned(),
         ..Default::default()
     };
     let parse = |model: Option<&str>| {
@@ -756,7 +736,6 @@ fn a_model_named_for_one_run_is_refused_by_name() {
     let tree = closed::files(&[("/home/config.yaml", source)]).unwrap();
     let prompts = Prompts {
         instructions: INSTRUCTIONS.to_owned(),
-        compact: "Summarize.".to_owned(),
         ..Default::default()
     };
     let unknown = |model: &'static str| {
@@ -983,7 +962,6 @@ fn validation_errors_locate_exact_field_line_and_with_origin() {
         let tree = closed::files(files).unwrap();
         Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         })
@@ -1070,7 +1048,6 @@ fn prompt_check_errors_name_and_locate_their_config_fields() {
     for (prompts, field, line) in [
         (
             Prompts {
-                compact: "Summarize.".into(),
                 mcp: bad.clone(),
                 ..Default::default()
             },
@@ -1079,7 +1056,6 @@ fn prompt_check_errors_name_and_locate_their_config_fields() {
         ),
         (
             Prompts {
-                compact: "Summarize.".into(),
                 agent: bad.clone(),
                 ..Default::default()
             },
@@ -1088,7 +1064,6 @@ fn prompt_check_errors_name_and_locate_their_config_fields() {
         ),
         (
             Prompts {
-                compact: "Summarize.".into(),
                 shells: [("sh".into(), bad)].into_iter().collect(),
                 ..Default::default()
             },
@@ -1125,7 +1100,6 @@ fn show_prints_effective_compact_reserve_and_claude_cache_ttl() {
         .unwrap();
         let cfg = Config::parse(root, &tree, None, None, |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         })

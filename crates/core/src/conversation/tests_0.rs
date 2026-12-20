@@ -123,7 +123,7 @@ fn store_is_a_name_and_read_a_name_number_or_mounted_path() {
     let bad = |name: &str| {
         format!(
             "read must be a stored output's name or number, an attachment's name, \
-                 MOUNT/PATH, or / for a list of them, or an array of these, not {name}"
+                 MOUNT/PATH, /chat or /chat/N, or / for a list of them, or an array of these, not {name}"
         )
     };
     for (arguments, error) in cases(

@@ -48,10 +48,9 @@ fn fails<T>(result: Result<T>, name: &str, text: &str) -> Error {
     assert!(report.contains(text), "{report}");
     error
 }
-fn prompts(p: &mut Prompts) -> [&mut String; 4] {
+fn prompts(p: &mut Prompts) -> [&mut String; 3] {
     [
         &mut p.instructions,
-        &mut p.compact,
         &mut p.mcp,
         &mut p.agent,
     ]
@@ -60,14 +59,12 @@ fn prompts(p: &mut Prompts) -> [&mut String; 4] {
 #[test]
 fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     let mut file = profile(json!({"rules": ["a.md", "b.md", "a.md"]}));
-    file["profiles"]["a"]["compact"] = json!(["b.md"]);
     file["profiles"]["a"]["tool_descriptions"] = json!({"mcp": "a.md"});
     let (tmp, path) = dir(&file);
     put(&tmp.path().join("a.md"), "one\n");
     put(&tmp.path().join("b.md"), "two");
     let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "one\ntwoone\n");
-    assert_eq!(cfg.prompts.compact, "two");
     assert_eq!(cfg.prompts.mcp, "one\n");
     // A tool the field leaves out keeps its built-in description, as
     // does a prompt no field names.
@@ -76,15 +73,10 @@ fn prompt_fields_join_their_files_and_unset_ones_are_built_in() {
     fails(Config::load(&path, None, None), "FileNotFound", "field `rules`");
     // Unset, every prompt is built in; a profile sets its own.
     let mut cfg = config(profile(json!({}))).unwrap();
-    let built = [INSTRUCTIONS, COMPACT, MCP, AGENT];
+    let built = [INSTRUCTIONS, MCP, AGENT];
     assert_eq!(prompts(&mut cfg.prompts).map(|p| p.clone()), built);
     let cfg = config(profile(json!({"rules": []}))).unwrap();
     assert_eq!(cfg.prompts.instructions, "");
-    fails(
-        config(profile(json!({"compact": []}))),
-        "InvalidPrompt",
-        "compact",
-    );
     let other = profile(json!({"tool_descriptions": {"other": "a.md"}}));
     assert_eq!(error(other), "InvalidConfig");
 }

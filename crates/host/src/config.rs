@@ -28,10 +28,6 @@ use std::{
     sync::Arc,
 };
 
-/// The compaction prompt and the prompt after a mid-turn compaction, each of
-/// which a field may replace: the engine's, not the configuration's.
-pub const COMPACT: &str = include_str!("prompts/compact.md");
-
 /// What a file says of a client: how it looks, how much of a session it
 /// shows, whether it notifies, the keys it binds, and what the status bar
 /// says of a session.
@@ -631,7 +627,6 @@ fn read_prompts(file: &Profile, files: &mut LoadedFiles) -> Result<Prompts> {
     }
     let prompts = Prompts {
         instructions: read_joined(&file.rules, "rules", INSTRUCTIONS, files)?,
-        compact: read_joined(&file.compact, "compact", COMPACT, files)?,
         shells,
         mcp: read_tool(&tools.mcp, MCP, files)?,
         agent: read_tool(&tools.agent, AGENT, files)?,

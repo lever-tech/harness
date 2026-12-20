@@ -53,17 +53,14 @@ fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argum
     // The query stands under the border, empty until something is typed.
     assert_eq!(text(&mut app).split('\n').next_back(), Some(""));
 
-    kind(&mut app, "compact ");
-    assert!(border(&mut app).starts_with("─ compact · summarize the context now"));
+    kind(&mut app, "name ");
+    assert!(border(&mut app).starts_with("─ name ─"));
 
     kind(&mut app, "the tests");
-    assert_eq!(
-        enter(&mut app),
-        [Intent::Send(Up::Compact {
-            tag: 3,
-            session: "root".into(),
-            focus: Some("the tests".into()),
-        })]
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Set { name, .. })] if name.as_deref() == Some("the tests")),
+        "{sent:?}"
     );
     assert_eq!(app.focus(), Focus::Composer);
 
@@ -72,19 +69,16 @@ fn a_slash_on_an_empty_draft_is_a_command_and_its_name_and_a_space_ask_its_argum
     assert_eq!(app.focus(), Focus::Composer);
     assert_eq!(enter(&mut app).len(), 1);
 
-    // The palette is one chord away from there too, and no focus is none.
+    // The palette is one chord away from there too, and a command that
+    // takes no argument runs from it.
     kind(&mut app, "kept");
     press(&mut app, control('p'));
     kind(&mut app, "compact");
-    enter(&mut app);
-    let compact = |key: u64| {
-        vec![Intent::Send(Up::Compact {
-            tag: key + 2,
-            session: "root".into(),
-            focus: None,
-        })]
-    };
-    assert_eq!(enter(&mut app), compact(3));
+    let sent = enter(&mut app);
+    assert!(
+        matches!(&sent[..], [Intent::Send(Up::Compact { session, .. })] if session == "root"),
+        "{sent:?}"
+    );
 
     // The draft was never touched.
     assert!(text(&mut app).contains("kept"));
@@ -1641,7 +1635,7 @@ fn a_menu_clear_is_undone_as_the_draft_s_is() {
 }
 
 #[test]
-fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
+fn name_menu_is_single_line_while_explain_allows_newlines() {
     let mut app = following();
     can_act(&mut app);
 
@@ -1652,15 +1646,6 @@ fn name_menu_is_single_line_while_compact_and_explain_allow_newlines() {
     let sent = enter(&mut app);
     assert!(
         matches!(&sent[..], [Intent::Send(Up::Set { name, .. })] if name.as_deref() == Some("my session")),
-        "{sent:?}"
-    );
-
-    // Compact menu opts out of single-line and preserves pasted newlines.
-    kind(&mut app, "/compact ");
-    app.handle(Occurrence::Paste("keep\ntests".into()), 0);
-    let sent = enter(&mut app);
-    assert!(
-        matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "keep\ntests"),
         "{sent:?}"
     );
 
@@ -1918,7 +1903,8 @@ fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
         ..Key::new(Code::Enter)
     };
 
-    kind(&mut app, "/compact ");
+    ask(&mut app, "c1");
+    press(&mut app, char('e'));
     kind(&mut app, "first");
     press(&mut app, alt_enter);
     kind(&mut app, "second");
@@ -1935,7 +1921,7 @@ fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
     assert!(
         matches!(
             &sent[..],
-            [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "first!\nsecond?"
+            [Intent::Send(Up::Answer { note: Some(note), .. })] if note == "first!\nsecond?"
         ),
         "{sent:?}"
     );
@@ -1965,7 +1951,7 @@ fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connec
             }),
             0,
         );
-        kind(&mut app, "/compact ");
+        kind(&mut app, "/compact");
         let _ = enter(&mut app);
         assert_eq!(
             text(&mut app).contains("compacts on the next request"),

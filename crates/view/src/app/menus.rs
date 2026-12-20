@@ -523,10 +523,6 @@ impl App {
                     },
                 }
             }
-            (Argument::Text, Action::Compact) => {
-                stage(Menu::new(&default_title(), Vec::new()).multiline())
-            }
-
             // The models read down, the profile's own first, as the
             // configuration writes them.
             (Argument::Text, Action::Model) => Stage {
@@ -1279,22 +1275,6 @@ impl App {
         let text = Some(text).filter(|text| !text.is_empty());
 
         match action {
-            Action::Compact => {
-                if self.lost.is_none()
-                    && self.view.mirror.runtime.can_compact
-                    && self.view.mirror.runtime.defers_settings
-                {
-                    self.tell("compacts on the next request".into());
-                }
-
-                let compact = |session, tag| Up::Compact {
-                    tag,
-                    session,
-                    focus: text,
-                };
-                self.tagged(compact, intents);
-            }
-
             // No name is the name taken away.
             Action::Name => {
                 let change = Change {

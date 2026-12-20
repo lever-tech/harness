@@ -15,7 +15,6 @@ pub enum Phase {
     Approval,
     Retrying,
     Offline,
-    Compacting,
     Stopping,
 }
 impl Phase {
@@ -30,7 +29,6 @@ impl Phase {
             Self::Approval => "approval",
             Self::Retrying => "retrying",
             Self::Offline => "offline",
-            Self::Compacting => "compacting",
             Self::Stopping => "stopping",
         }
     }
@@ -157,7 +155,7 @@ impl Ledger {
     pub fn requested(&mut self, now: Moment, attempt: u32) {
         self.accrue(now);
         self.attempt = attempt;
-        if self.phase != Phase::Compacting && self.phase != Phase::Stopping {
+        if self.phase != Phase::Stopping {
             self.phase = Phase::Requested;
             self.phase_at = self.at;
         }
@@ -231,7 +229,6 @@ mod tests {
             Phase::Approval,
             Phase::Agents,
             Phase::Retrying,
-            Phase::Compacting,
         ];
         for (index, phase) in phases.into_iter().enumerate() {
             let now = Moment::from_millis((index as u64 + 1) * 10);
@@ -243,10 +240,10 @@ mod tests {
             assert_eq!(attached.turn_started_unix_ms, Wall::from_millis(1000));
             assert_eq!(ledger.snapshot(now.after(5)), attached);
         }
-        let timing = ledger.finish(Moment::from_millis(90), Wall::from_millis(1090));
+        let timing = ledger.finish(Moment::from_millis(80), Wall::from_millis(1080));
         assert!(timing.valid());
-        assert_eq!(timing.total_ms, 90);
-        assert_eq!(timing.ended_unix_ms, Wall::from_millis(1090));
+        assert_eq!(timing.total_ms, 80);
+        assert_eq!(timing.ended_unix_ms, Wall::from_millis(1080));
         assert!(timing.by_phase.values().all(|ms| *ms == 10));
     }
 

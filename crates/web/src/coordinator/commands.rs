@@ -9,7 +9,6 @@ use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
 use crate::state::Ask;
 use lh_core::tool::Builtin;
 use lh_core::{
-    conversation::PROMPT_LIMIT,
     model::Effort,
     record::{AGENT_MAX_LIMIT, Switch},
     text::prefix,
@@ -177,14 +176,11 @@ impl Coordinator {
                 self.profiles();
                 self.asking = self.profiles_tag.map(|tag| (tag, command));
             }
-            (Action::Compact | Action::Name, None) => {
-                let text = glance
-                    .name
-                    .clone()
-                    .filter(|_| command.action == Action::Name);
+            (Action::Compact, _) => self.compact(session),
+            (Action::Name, None) => {
+                let text = glance.name.clone();
                 self.ask(command, Some(text.unwrap_or_default()), Vec::new());
             }
-            (Action::Compact, Some(focus)) => self.compact(session, focus),
             (Action::Name, Some(name)) => {
                 let change = Change {
                     name: Some(name),
@@ -865,21 +861,12 @@ impl Coordinator {
         self.set(session.to_owned(), change);
     }
 
-    /// Summarizes the context of `session` now.
-    fn compact(&mut self, session: String, focus: String) {
-        let focus = Some(focus.trim().to_owned()).filter(|text| !text.is_empty());
-        if focus.as_ref().is_some_and(|text| text.len() > PROMPT_LIMIT) {
-            self.tell_problem("not compacted: the focus is longer than a prompt may be");
-            return;
-        }
+    /// Refreshes the context of `session` now.
+    fn compact(&mut self, session: String) {
         let runtime = &self.current_mirror().runtime;
         let defers = runtime.can_compact && runtime.defers_settings;
         if self
-            .tagged("compacted", |tag| Up::Compact {
-                tag,
-                session,
-                focus,
-            })
+            .tagged("compacted", |tag| Up::Compact { tag, session })
             .is_some()
             && defers
         {

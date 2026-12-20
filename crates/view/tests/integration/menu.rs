@@ -20,7 +20,7 @@ fn item(name: &str, about: &str, aside: &str) -> Item<&'static str> {
 fn commands() -> Menu<&'static str> {
     let items = vec![
         item("stop", "stop the turn", "ctrl+c"),
-        item("compact", "summarize the context now", ""),
+        item("compact", "refresh the context now", ""),
         item("name", "name the session", ""),
         item("effort", "change the effort", ""),
     ];
@@ -125,7 +125,7 @@ fn the_list_stands_over_the_border_and_the_query_with_the_cursor_in_sight() {
     assert_eq!(
         text,
         [
-            "compact  summarize the context now",
+            "compact  refresh the context now",
             "stop     stop the turn            ctrl+c",
             "─ commands ─────────────────────── 3/3 ─",
             "s",
@@ -196,7 +196,7 @@ fn a_notice_stands_over_the_border_and_the_list_gives_it_a_row() {
         text,
         [
             "name     name the session",
-            "compact  summarize the context now",
+            "compact  refresh the context now",
             "stop     stop the turn            ctrl+c",
             "the profile is now sol",
             "─ commands ─────────────────────── 4/4 ─",

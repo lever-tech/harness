@@ -56,7 +56,7 @@ pub fn error_words(error: &WireError) -> String {
         "NothingToContinue" => "nothing to go on with: the last answer was finished".into(),
         "NothingToRewind" => "that is where the session is".into(),
         "NotAPoint" => "that is no place the conversation can stand".into(),
-        "NothingToCompact" => "nothing to summarize now".into(),
+        "NothingToCompact" => "nothing to refresh now".into(),
         "NothingToWarm" => "nothing to warm: the conversation has not begun".into(),
         // The one reason a summary or a warm is refused where the
         // conversation has everything it needs: a call the reply made has no
@@ -576,7 +576,7 @@ mod tests {
         );
         assert_eq!(
             error_words(&WireError::code("NothingToCompact")),
-            "nothing to summarize now"
+            "nothing to refresh now"
         );
         assert_eq!(
             error_words(&WireError::code("NothingToWarm")),

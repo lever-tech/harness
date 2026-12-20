@@ -89,7 +89,6 @@ pub struct Profile {
     pub context_tokens: Option<Int<1, 1_000_000_000>>,
     pub compact_threshold: Option<Int<1, 1_000_000_000>>,
     pub compact_reserve: Int<1, 1_000_000_000>,
-    pub compaction: lh_core::compaction::Policy,
     pub media: Vec<Kind>,
     pub mcp: Vec<McpEntry>,
     pub description: Option<String>,
@@ -118,7 +117,6 @@ pub struct Profile {
     pub limits: Option<lh_core::limits::Spec>,
     /// Each prompt's files; unset, the built-in prompt.
     pub rules: Option<Vec<PathBuf>>,
-    pub compact: Option<Vec<PathBuf>>,
     pub tool_descriptions: ToolDescriptions,
     pub mcp_servers: BTreeMap<ServerName, McpServer>,
     pub absent_servers: Vec<String>,

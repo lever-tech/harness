@@ -441,17 +441,9 @@ impl Connection {
 
                 self.submit(tag, session, input, load, files);
             }
-            Up::Compact {
-                tag,
-                session,
-                focus,
-            } => self.submit(
-                tag,
-                session,
-                Input::Compact { focus },
-                Vec::new(),
-                Vec::new(),
-            ),
+            Up::Compact { tag, session } => {
+                self.submit(tag, session, Input::Compact, Vec::new(), Vec::new());
+            }
             Up::Warm { tag, session } => self.warm(tag, session),
             Up::Withdraw { session, inputs } => {
                 self.mail(session, Mail::Input(Input::Withdraw { inputs }));

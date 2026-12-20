@@ -43,7 +43,7 @@ fn snapshot(settings: &Settings, sources: Vec<Outside>, grant: &Grant) -> Result
         .into_iter()
         .map(|source| {
             let (name, input) = match source {
-                Outside::Listing(list) => return text(list),
+                Outside::Text(made) => return text(made),
                 Outside::Log => (
                     LOG.to_owned(),
                     file::within(&settings.directory, crate::log::NAME.as_ref()),

@@ -2,7 +2,7 @@
 //! of a transient failure inside the budget.
 use super::{
     Delta, Effect, Exchange, Interrupt, Live, Machine, Now, Request, Sent, Stage,
-    compact::{AfterCompact, CompactMode, Compacting, overflow, paused},
+    compact::{After, overflow, paused},
     warm::{self, cut},
 };
 use crate::{
@@ -42,7 +42,6 @@ fn carried(messages: &[Arc<Message>]) -> Vec<Media> {
 
 pub(super) enum RequestMode {
     Reply,
-    Summary(Box<Compacting>),
     Warm,
 }
 
@@ -50,7 +49,6 @@ impl RequestMode {
     fn purpose(&self) -> Purpose {
         match self {
             Self::Reply => Purpose::Reply,
-            Self::Summary(_) => Purpose::Summary,
             Self::Warm => Purpose::Warm,
         }
     }
@@ -126,42 +124,19 @@ impl Machine {
             self.continue_partial()?;
         }
 
-        let (frame, messages) = match &call.mode {
-            RequestMode::Summary(compacting) => {
-                let frame = compacting.frame.clone();
-                let originals = compacting.messages.iter().cloned();
-                let shared = originals.map(Arc::new);
-                let messages: Vec<_> = shared.collect();
-
-                (frame, messages)
-            }
-            // A warm sends the context as it is: the prefix the next reply
-            // would send, for the least answer the provider takes.
-            RequestMode::Warm => {
-                let current = self.state.frame().expect("a warmable session has a frame");
-                let frame = warm::frame(current);
-                let slots = self.state.context().iter();
-                let shared = slots.map(|slot| slot.message.clone());
-                let messages = shared.collect();
-
-                (frame, messages)
-            }
-            RequestMode::Reply => {
-                let current = self.state.frame().expect("a turn has a frame");
-                let frame = current.clone();
-                let slots = self.state.context().iter();
-                let shared = slots.map(|slot| slot.message.clone());
-                let messages = shared.collect();
-
-                (frame, messages)
-            }
+        // A warm sends the context as it is: the prefix the next reply
+        // would send, for the least answer the provider takes.
+        let current = self.state.frame().expect("a request has a frame");
+        let frame = match &call.mode {
+            RequestMode::Warm => warm::frame(current),
+            RequestMode::Reply => current.clone(),
         };
 
         // What the request carries of a file the provider refused: nothing,
         // and the words of what happened to it where it was.
-        let messages: Vec<Arc<Message>> = messages
-            .into_iter()
-            .map(|message| self.without(message))
+        let slots = self.state.context().iter();
+        let messages: Vec<Arc<Message>> = slots
+            .map(|slot| self.without(slot.message.clone()))
             .collect();
         let carried = carried(&messages);
 
@@ -172,11 +147,7 @@ impl Machine {
             ledger.requested(now.at, attempt);
         }
 
-        let phase = match purpose {
-            Purpose::Summary => Phase::Compacting,
-            Purpose::Reply | Purpose::Warm => Phase::Requested,
-        };
-        self.phase(now, phase, None);
+        self.phase(now, Phase::Requested, None);
 
         self.stage = Stage::Request(Requesting {
             id,
@@ -282,32 +253,23 @@ impl Machine {
         Ok(())
     }
 
-    /// Shows reply deltas, and a summary's as it is written while the phase
-    /// stays compacting; the compaction's edit clears it, and its note opens
-    /// to the whole text. What a warm reads is never shown.
+    /// Shows a reply's deltas. What a warm reads is never shown.
     pub(super) fn delta(&mut self, request: u64, delta: Delta, now: Now) -> Result<()> {
         let Stage::Request(requesting) = &mut self.stage else {
             return Ok(());
         };
 
-        if requesting.id != request {
+        if requesting.id != request || matches!(requesting.call.mode, RequestMode::Warm) {
             return Ok(());
         }
 
-        let summary = match requesting.call.mode {
-            RequestMode::Reply => false,
-            RequestMode::Summary(_) => true,
-            RequestMode::Warm => return Ok(()),
-        };
         requesting.streamed = true;
 
-        if !summary {
-            let phase = match delta {
-                Delta::Reasoning(_) => Phase::Thinking,
-                Delta::Text(_) | Delta::Call(_) => Phase::Generating,
-            };
-            self.phase(now, phase, None);
-        }
+        let phase = match delta {
+            Delta::Reasoning(_) => Phase::Thinking,
+            Delta::Text(_) | Delta::Call(_) => Phase::Generating,
+        };
+        self.phase(now, phase, None);
         self.effects.push(Effect::Live(Live::Delta(delta)));
 
         Ok(())
@@ -392,10 +354,8 @@ impl Machine {
             self.tell()?;
             self.deliver()?;
 
-            if self.has_new_work()
-                && let Some(focus) = self.pending_compact.take()
-            {
-                return self.start_compact(focus, CompactMode::Manual(AfterCompact::Step), now);
+            if self.pending_compact && self.has_new_work() {
+                return self.compact(After::Step, now);
             }
         }
 
@@ -405,7 +365,6 @@ impl Machine {
     fn backoff_failed(&mut self, mode: RequestMode, error: Error, now: Now) -> Result<()> {
         match mode {
             RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
-            RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
             RequestMode::Warm => self.warmed(Some(error), now),
         }
     }
@@ -450,7 +409,8 @@ impl Machine {
 
                 Ok(reply)
             }),
-            Purpose::Summary | Purpose::Warm => result,
+            Purpose::Warm => result,
+            Purpose::Summary => unreachable!("no request is a summary's"),
         };
         let result = match self.interrupt != Interrupt::None {
             true => Err(Error::new(Error::CANCELLED)),
@@ -535,9 +495,6 @@ impl Machine {
             Ok(reply) => {
                 return match requesting.call.mode {
                     RequestMode::Reply => self.reply(reply, sent, now),
-                    RequestMode::Summary(compacting) => {
-                        self.summarized(compacting, reply.message, now)
-                    }
                     // What a warm reads of the answer is nothing: only the
                     // prefix mattered, and it reached the provider.
                     RequestMode::Warm => self.warmed(None, now),
@@ -550,7 +507,6 @@ impl Machine {
             && !cancelled
             && wait.is_none()
             && overflow(&error)
-            && !self.summary_failed
             && self.has_new_work()
             && self.config.compact_threshold.is_some();
 
@@ -572,14 +528,7 @@ impl Machine {
                     self.effects.push(Effect::Live(Live::Dropped));
                 }
             }
-            // A summary that stopped is written again from the start, or
-            // given up: what it showed so far is not kept.
-            Purpose::Summary => {
-                if requesting.streamed {
-                    self.effects.push(Effect::Live(Live::Dropped));
-                }
-            }
-            Purpose::Warm => {}
+            Purpose::Warm | Purpose::Summary => {}
         }
 
         // The files were not what it refused: they go again from the next
@@ -649,11 +598,9 @@ impl Machine {
                         self.finish(Outcome::Cancelled, None, now)
                     }
                 }
-                RequestMode::Reply if forced_compact => {
-                    self.start_compact(None, CompactMode::Forced, now)
-                }
+                // The provider's window is smaller than the count said.
+                RequestMode::Reply if forced_compact => self.compact_on_overflow(now),
                 RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
-                RequestMode::Summary(compacting) => self.compact_failed(compacting, error, now),
             },
         }
     }
@@ -680,11 +627,11 @@ impl Machine {
         if !self.state.queue().is_empty() || !self.state.unread_completions().is_empty() {
             return self.step(now);
         }
-        if let Some(focus) = self.pending_compact.take() {
+        if std::mem::take(&mut self.pending_compact) {
             self.settle_settings()?;
 
             if self.has_new_work() {
-                return self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now);
+                return self.compact(After::Finish, now);
             }
         }
 

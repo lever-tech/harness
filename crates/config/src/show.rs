@@ -76,12 +76,6 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
             .map(|path| path_value(path))
             .collect::<Vec<_>>()
     });
-    let compact = profile.compact.as_ref().map(|paths| {
-        paths
-            .iter()
-            .map(|path| path_value(path))
-            .collect::<Vec<_>>()
-    });
     // An aliased agent is written back as the selection that shadows it. An
     // agent that names its own model or effort is written back with them; one
     // that takes its parent's is not, since the file does not name it.
@@ -116,14 +110,12 @@ pub fn show(cfg: &Config, tree: &Tree, home: impl Fn(&Path) -> String) -> Result
     let values = json!({
         "description": profile.description,
         "rules": rules,
-        "compact": compact,
         "tool_descriptions": described,
         "mcp": selections,
         "agents": agents,
         "mounts": mounts(false),
         "private_mounts": mounts(true),
         "compact_reserve": profile.compact_reserve,
-        "compaction": profile.compaction,
         "meter": profile.meter.as_ref().map(|meter| json!({
             "template": meter.template,
             "command": meter.command.as_ref().map(|argv| words(argv, &path_value)),
@@ -293,7 +285,7 @@ fn rows(
         }
         let value = &values[field.name];
         if value.is_null()
-            || empty(value) && !matches!(field.name, "rules" | "compact" | "efforts" | "extra_body")
+            || empty(value) && !matches!(field.name, "rules" | "efforts" | "extra_body")
         {
             continue;
         }

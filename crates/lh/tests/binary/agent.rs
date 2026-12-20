@@ -17,23 +17,6 @@ use std::{
 const RETRIES: usize = 1;
 const WIRES: [&str; 3] = ["chat_completions", "openai_responses", "anthropic_messages"];
 
-/// The checkpoint a compaction keeps, as the wire sends it. The log records it
-/// as the assistant's message; Claude takes no first message that is not the
-/// user's, so that one wire says it as the user's.
-fn checkpoint(wire: &str, summary: &str) -> (String, String) {
-    let role = match wire {
-        "anthropic_messages" => "user",
-        _ => "assistant",
-    };
-
-    said(
-        role,
-        &format!(
-            "Checkpoint from earlier work. Continue the user's task using this summary and the verbatim messages that follow; do not summarize again. Outputs of earlier calls remain stored: `read` of `/` lists them.\n\n{summary}"
-        ),
-    )
-}
-
 fn turn<'a>(config: &'a str, session: &'a str, prompt: &'a str) -> [&'a str; 8] {
     let flags = ["run", "--config", config, "--session", session, "--prompt"];
     [
@@ -128,7 +111,6 @@ fn configure_with(dir: &Path, mut profile: Value, servers: Option<Value>) {
     }
     write(&dir.join("config"), config);
 }
-const COMPACT: &str = include_str!("../../../host/src/prompts/compact.md");
 /// A policy that lets the fixtures' commands run: one `sh -c` script in quotes,
 /// or a plain command whose arguments do not chain, redirect, or expand.
 fn allow() -> Value {

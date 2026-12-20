@@ -31,7 +31,6 @@ fn tree_of(source: &str) -> Tree {
 fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
     Config::parse(Path::new("/tmp/config.yaml"), tree, requested, None, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -295,7 +294,6 @@ fn a_hidden_profile_is_checked_as_any_other() {
     let tree = tree_of(&source);
     let check = crate::check::check(Path::new("/tmp/config.yaml"), &tree, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -311,7 +309,6 @@ fn a_hidden_profile_is_checked_as_any_other() {
     let tree = tree_of(&clean);
     let check = crate::check::check(Path::new("/tmp/config.yaml"), &tree, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -408,7 +405,6 @@ fn the_default_file_reads_as_a_profile_with_the_one_shell() {
     let cfg =
         crate::settings::Config::parse(Path::new("/home/config.yaml"), &tree, None, None, |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         })

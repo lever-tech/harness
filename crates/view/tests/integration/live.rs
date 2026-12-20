@@ -73,7 +73,6 @@ fn compact_phases_stay_on_the_border() {
         (Phase::Approval, None),
         (Phase::Retrying, Some("retry 2 in 2s")),
         (Phase::Offline, Some("offline")),
-        (Phase::Compacting, Some("compacting")),
         (Phase::Stopping, Some("stopping")),
     ];
 

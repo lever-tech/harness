@@ -93,15 +93,14 @@ fn signed(captured: &lh_testkit::Captured) -> Vec<bool> {
         .collect()
 }
 
-/// A compaction keeps the summary but not what came before it: the summary's
-/// thinking stops, and a reply after it goes back.
+/// A refresh keeps no reply from before it, so none of that thinking is
+/// sent again; a reply after it goes back with its own.
 #[test]
-fn a_compacted_summary_does_not_send_its_thinking_back() {
+fn a_refresh_sends_no_earlier_thinking_back() {
     let text = |text: &str| json!({"delta":{"content":text},"finish_reason":"stop"});
     let replies = vec![
         reported("chat_completions", &thought("one", text("first")), 10000),
-        response(&thought("sum", text("the summary"))),
-        response(&thought("three", text("second"))),
+        response(&thought("two", text("second"))),
         response(&chat(None)),
     ];
     let (tmp, peer) = fixture(replies, json!({"model":{"compact_threshold":10000}}));
@@ -117,13 +116,11 @@ fn a_compacted_summary_does_not_send_its_thinking_back() {
     );
     lh_testkit::succeeded(&run_in(tmp.path()));
     let requests = peer.finish();
-    assert_eq!(requests.len(), 4);
-    // The compaction request sends the history as it was.
-    assert_eq!(signed(&requests[1]), [true]);
-    // After it, the summary goes without its thinking; the reply after the
-    // summary with its own.
-    assert_eq!(signed(&requests[2]), [false, false]);
-    assert_eq!(signed(&requests[3]), [false, false, true]);
+    assert_eq!(requests.len(), 3);
+    // The request after the refresh holds no reply at all; the one after
+    // that, the reply made since, with its thinking.
+    assert_eq!(signed(&requests[1]), [false; 0]);
+    assert_eq!(signed(&requests[2]), [true]);
 }
 
 /// A provider's wait after 429 or 5xx: a retry waits at least that long; a wait
@@ -211,15 +208,6 @@ fn reported(wire: &str, stream: &str, prompt: u64) -> Vec<u8> {
     }
     let done = if chat { "data: [DONE]\n\n" } else { "" };
     response(&(events(&values) + done))
-}
-/// A reply that calls `true` as call `id`, reporting 100 prompt tokens: past
-/// a threshold of 100, the turn compacts after it.
-fn work(wire: &str, id: &str) -> Vec<u8> {
-    reported(
-        wire,
-        &stream(wire, Some(json!([call(0, id, "true")]))),
-        10000,
-    )
 }
 /// The roles and texts a request sends: on Responses, the system message is
 /// the `instructions`; on Claude, the `system`.

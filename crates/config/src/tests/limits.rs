@@ -17,7 +17,6 @@ fn read(provider: &str) -> Result<lh_core::limits::Spec> {
 fn parse(tree: &crate::tree::Tree) -> Result<Config> {
     Config::parse(Path::new("/home/config.yaml"), tree, None, None, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Prompts::default()
         })
     })

@@ -365,6 +365,7 @@ impl App {
                 }
             }
 
+            Action::Compact => self.compact(intents),
             Action::Warm => self.warm(intents),
             Action::Withdraw => self.withdraw(intents),
 
@@ -394,8 +395,7 @@ impl App {
                 self.tell("this session has no profile for agents".into())
             }
             Action::Explain => {}
-            Action::Compact
-            | Action::Name
+            Action::Name
             | Action::Effort
             | Action::Profile
             | Action::Model
@@ -602,6 +602,16 @@ impl App {
     }
 
     /// Asks the owner to send the session's prefix so the provider keeps it cached.
+    fn compact(&mut self, intents: &mut Vec<Intent>) {
+        let runtime = &self.view.mirror.runtime;
+
+        if self.lost.is_none() && runtime.can_compact && runtime.defers_settings {
+            self.tell("compacts on the next request".into());
+        }
+
+        self.tagged(|session, tag| Up::Compact { tag, session }, intents);
+    }
+
     fn warm(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
             self.tell_problem("not warmed: there is no connection to lh yet".into());

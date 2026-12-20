@@ -58,7 +58,6 @@ fn check_prints_separate_ordinary_errors_then_summary() {
 }
 
 const DEFAULTS: &str = r#"compact_reserve: 32000  # default
-compaction: {"keep_user_tokens":0,"mask_outputs":false,"summary_model":null,"tail_tokens":8000}  # default
 max_running_agents: 32  # default
 retry_budget_s: 300  # default
 "#;
@@ -220,7 +219,7 @@ fn one_record_reports_every_unknown_field_with_its_position() {
         error(&shown),
         concat!(
             "lh: InvalidConfig: unknown field `first` at line 3, column 5; unknown field `second` at line 4, column 5; allowed fields: ",
-            "model, description, effort, rules, compact, hidden, tool_descriptions, mcp, agents, policy, shells, meter, mounts, private_mounts, compact_reserve, compaction, max_running_agents, retry_budget_s\n",
+            "model, description, effort, rules, hidden, tool_descriptions, mcp, agents, policy, shells, meter, mounts, private_mounts, compact_reserve, max_running_agents, retry_budget_s\n",
             "  path: ~/config.yaml\n  line: 3, column 5\n"
         )
     );

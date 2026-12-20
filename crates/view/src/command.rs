@@ -262,9 +262,9 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "compact",
-        "summarize the context now, with a focus if given",
+        "refresh the context now",
         Action::Compact,
-        Argument::Text,
+        Argument::None,
         &[(C, "alt+g c")],
     ),
     named(

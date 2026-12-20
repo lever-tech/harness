@@ -28,7 +28,6 @@ fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
         None,
         |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         },
@@ -38,7 +37,6 @@ fn check(tree: &Tree) -> crate::check::Check {
     crate::check::check(Path::new("/home/config.yaml"), tree, |_| {
         Ok(Prompts {
             instructions: INSTRUCTIONS.to_owned(),
-            compact: "Summarize.".to_owned(),
             shells: Default::default(),
             mcp: MCP.to_owned(),
             agent: AGENT.to_owned(),
@@ -442,7 +440,6 @@ fn checking_aggregates_independent_failures_and_reads_unlisted_agents() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let error = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -696,7 +693,7 @@ fn a_parent_rule_of_a_shell_only_the_child_offers_resolves_for_the_child() {
 
 #[test]
 fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
-    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: ca.pem}}\n    rules: [rules.md, /home/outside.md, /home/project-other/rule.md]\n    compact: [compact.md]\n    tool_descriptions: {mcp: /home/other.md}\n    mounts: {data: data}\n    mcp: [{name: local, server: {command: [./bin/mcp]}}]\n    shells: [{shell: {command: [./bin/sh, -c], description: shell.md}, name: shell}]\n    policy: {shell: [./bin/approve]}\n";
+    let source = "profiles:\n  a:\n    model: {id: m, provider: {endpoint: https://provider.invalid, ca_file: ca.pem}}\n    rules: [rules.md, /home/outside.md, /home/project-other/rule.md]\n    tool_descriptions: {mcp: /home/other.md}\n    mounts: {data: data}\n    mcp: [{name: local, server: {command: [./bin/mcp]}}]\n    shells: [{shell: {command: [./bin/sh, -c], description: shell.md}, name: shell}]\n    policy: {shell: [./bin/approve]}\n";
     let root = Path::new("/home/project/config.yaml");
     let tree = Tree::load(root, &mut |path| {
         Ok(Source {
@@ -708,7 +705,6 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
     .unwrap();
     let cfg = Config::parse(root, &tree, None, None, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })
@@ -719,13 +715,12 @@ fn show_path_values_share_origin_shortening_and_keep_outside_home_labels() {
     .unwrap();
     for expected in [
         "rules: [\"rules.md\",\"~/outside.md\",\"~/project-other/rule.md\"]  # config.yaml:4",
-        "compact: [\"compact.md\"]  # config.yaml:5",
         "\"mcp\":\"~/other.md\"",
-        "mounts: {\"data\":\"data\"}  # config.yaml:7",
+        "mounts: {\"data\":\"data\"}  # config.yaml:6",
         "ca_file: \"ca.pem\"  # config.yaml:3",
         "\"command\":[\"bin/mcp\"]",
-        "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:10",
-        "shells: [{\"command\":[\"bin/sh\",\"-c\"],\"description\":\"shell.md\",\"input\":\"arg\",\"max_timeout_s\":86400,\"name\":\"shell\",\"output_bytes\":32768,\"timeout_s\":60}]  # config.yaml:9",
+        "policy: {\"shell\": [\"bin/approve\"]}  # config.yaml:9",
+        "shells: [{\"command\":[\"bin/sh\",\"-c\"],\"description\":\"shell.md\",\"input\":\"arg\",\"max_timeout_s\":86400,\"name\":\"shell\",\"output_bytes\":32768,\"timeout_s\":60}]  # config.yaml:8",
     ] {
         assert!(shown.contains(expected), "{expected}:\n{shown}");
     }

@@ -10,7 +10,7 @@
 use super::Slot;
 use crate::record::{Seq, Source};
 use lh_core::{
-    conversation::{LOG, Message, ROOT, listed, mounted, number, store_named},
+    conversation::{CHAT, LOG, Message, ROOT, chat, listed, mounted, number, store_named},
     media::Media,
     text,
     value::{Load, Part, Ref},
@@ -40,6 +40,9 @@ pub enum Meaning {
     Listing,
     /// The session's own JSONL log (`/log`). The host snapshots it.
     Log,
+    /// The chat (`/chat`), or the turn of it with this number (`/chat/N`).
+    /// The session makes its text.
+    Chat(Option<u64>),
 }
 
 /// What an original call produced.
@@ -157,6 +160,11 @@ impl Names {
         self.edited(seq, slots);
     }
 
+    /// The ordinal of the call the message `source` made at `index`.
+    pub(super) fn site(&self, source: Source, index: usize) -> Option<usize> {
+        self.sites.get(&(source, index)).copied()
+    }
+
     /// The ordinal of a call of the current context.
     pub(super) fn ordinal(&self, call: &str) -> Option<usize> {
         self.active.get(call).copied()
@@ -171,6 +179,10 @@ impl Names {
 
         if name == LOG {
             return Some(Meaning::Log);
+        }
+
+        if let Some(turn) = chat(name) {
+            return Some(Meaning::Chat(turn));
         }
 
         if let Some((ordinal, part)) = name.split_once('/')
@@ -210,7 +222,7 @@ impl Names {
     pub(super) fn gives(&self, load: &Load) -> bool {
         match self.meaning(&load.name) {
             Some(Meaning::Value(value)) => value == load.value,
-            Some(Meaning::Mounted | Meaning::Listing | Meaning::Log) => true,
+            Some(Meaning::Mounted | Meaning::Listing | Meaning::Log | Meaning::Chat(_)) => true,
             Some(Meaning::Oversized(_)) | None => false,
         }
     }
@@ -256,6 +268,9 @@ impl Names {
                 .map(|(name, _)| format!("{name}  attachment")),
         );
         rows.extend(mounts.iter().map(|mount| format!("{mount}/")));
+        rows.push(format!(
+            "{CHAT}  the conversation, cut to fit; {CHAT}/N  turn N whole"
+        ));
         rows.push(format!("{LOG}  session log (JSONL)"));
 
         let older = rows.len().saturating_sub(LISTED);

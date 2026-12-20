@@ -76,14 +76,11 @@ pub struct Config {
     /// Whether shell image output was offered. Which tools were is the
     /// frame's to say.
     pub view: bool,
-    /// Compact at this many input tokens; unset disables automatic summaries.
+    /// Refresh the context at this many input tokens; unset, only when asked.
     pub compact_threshold: Option<u64>,
     /// The raw model window, from which request room and the default
     /// automatic compaction threshold are derived.
     pub context_tokens: Option<u64>,
-    pub compaction: lh_core::compaction::Policy,
-    /// Overrides the built-in summary instruction; focus always augments it.
-    pub compact_prompt: Option<String>,
     /// How the provider this profile's model runs on bills: a plan has no
     /// dollars at all, and a border shows none.
     pub billing: Billing,
@@ -142,10 +139,10 @@ pub enum Input {
     Settings {
         change: Box<settings::SettingsChange>,
     },
-    /// Summarize the context, optionally emphasizing the user’s focus.
-    /// Runs immediately when idle or waiting to retry a reply; otherwise
-    /// deferred to the next step boundary.
-    Compact { focus: Option<String> },
+    /// Refresh the context: begin it again from the record. At once when
+    /// idle or waiting to retry a reply; otherwise at the next step
+    /// boundary.
+    Compact,
     /// Send the prefix the next turn would send to the provider, for the
     /// least answer it takes, so that it keeps the prefix. It is no turn:
     /// nothing joins the conversation, and only the exchange is written
@@ -335,8 +332,9 @@ pub enum Outside {
     /// A file under a mount, as `MOUNT/PATH`, or a directory there, whose
     /// list it is.
     Mounted(String),
-    /// A text the session made of what it holds: the list `/` loads.
-    Listing(String),
+    /// A text the session made of what it holds: the list `/` reads, or
+    /// the chat.
+    Text(String),
     /// The session's own append-only JSONL log (`/log`).
     Log,
 }
@@ -427,10 +425,9 @@ pub struct Machine {
     /// How the current step is being interrupted.
     interrupt: Interrupt,
     requests: u64,
-    summary_failed: bool,
     pending_settings: settings::PendingSettings,
-    /// Deferred manual compaction focus waiting for the next step boundary.
-    pending_compact: Option<Option<String>>,
+    /// A refresh somebody asked for waits for the next step boundary.
+    pending_compact: bool,
     effects: Vec<Effect>,
     fault: Option<Error>,
 }
@@ -450,9 +447,8 @@ impl Machine {
             ledger: None,
             interrupt: Interrupt::None,
             requests: 0,
-            summary_failed: false,
             pending_settings: settings::PendingSettings::default(),
-            pending_compact: None,
+            pending_compact: false,
             effects: Vec::new(),
             fault: None,
         };
@@ -518,7 +514,7 @@ impl Machine {
         match input {
             Input::Prompt { .. } => true,
             Input::Continue { .. } => self.resumable(),
-            Input::Compact { .. } => self.state.frame().is_some() && self.has_new_work(),
+            Input::Compact => self.state.frame().is_some() && self.has_new_work(),
             Input::Warm => self.warmable(),
             _ => false,
         }
@@ -551,7 +547,7 @@ impl Machine {
             context_tokens: self.compaction_threshold(),
             defers_settings: !self.can_apply_settings_now(),
             pending_settings: self.settings_pending(),
-            pending: self.pending_settings.glance(self.pending_compact.is_some()),
+            pending: self.pending_settings.glance(self.pending_compact),
             efforts,
             moving_shells: Some(moving_shells),
             limits: None,
@@ -683,7 +679,7 @@ impl Machine {
     fn dispatch(&mut self, input: Input, now: Now) -> Result<()> {
         match input {
             Input::Settings { change } => self.settings(*change),
-            Input::Compact { focus } => self.manual_compact(focus, now),
+            Input::Compact => self.manual_compact(now),
             Input::Warm => self.manual_warm(now),
             Input::Prompt {
                 attended,
@@ -863,7 +859,7 @@ impl Machine {
         }
     }
 
-    /// Opens a durable turn and resets its timing and compaction guard.
+    /// Opens a durable turn and resets its timing.
     fn start_turn(&mut self, now: Now) -> Result<()> {
         let turn = self.state.turns() + 1;
 
@@ -874,7 +870,6 @@ impl Machine {
 
         self.ledger = Some(Ledger::new(turn, now.at, now.wall));
         self.interrupt = Interrupt::None;
-        self.summary_failed = false;
 
         Ok(())
     }
@@ -891,18 +886,12 @@ impl Machine {
         self.tell()?;
         self.deliver()?;
 
-        if self.has_new_work()
-            && let Some(focus) = self.pending_compact.take()
-        {
-            return self.start_compact(
-                focus,
-                compact::CompactMode::Manual(compact::AfterCompact::Step),
-                now,
-            );
+        if self.pending_compact && self.has_new_work() {
+            return self.compact(compact::After::Step, now);
         }
 
         if self.should_compact() {
-            return self.start_compact(None, compact::CompactMode::Auto, now);
+            self.compact_at_threshold()?;
         }
 
         self.request(request::RequestMode::Reply.into(), now)
@@ -1014,7 +1003,7 @@ impl Machine {
         }))?;
         self.stage = Stage::Idle;
         self.interrupt = Interrupt::None;
-        self.pending_compact = None;
+        self.pending_compact = false;
         // The turn ends under the settings it ran with: what waited for it is
         // written after its record, which is the fence a reader knows it by.
         self.settle_settings()?;
@@ -1037,7 +1026,7 @@ impl Machine {
         if self.is_idle() || self.interrupt == Interrupt::Stop {
             return Ok(());
         }
-        self.pending_compact = None;
+        self.pending_compact = false;
 
         // A steer already wound the stage down: the turn ends as cancelled
         // once what was out reports back.

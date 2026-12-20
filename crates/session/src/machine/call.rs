@@ -228,7 +228,15 @@ impl Machine {
                     // does not offer them with a value from before it.
                     let list = self.state.listing_without(&grant.mounts(), &reply.refused);
 
-                    outside.push(Outside::Listing(list));
+                    outside.push(Outside::Text(list));
+                    None
+                }
+                Some(Meaning::Chat(turn)) => {
+                    let Some(chat) = self.state.chat(turn) else {
+                        return Err(no_turn(name, &self.state.chat_turns()));
+                    };
+
+                    outside.push(Outside::Text(chat));
                     None
                 }
                 Some(Meaning::Log) => {
@@ -252,9 +260,9 @@ impl Machine {
                 }
                 None => {
                     return Err(format!(
-                        "nothing is named {name:?}: load takes a stored name, the number of \
-                         a call that produced a value, an attachment's name, or MOUNT/PATH; \
-                         / lists them"
+                        "nothing is named {name:?}: read takes a stored name, the number of \
+                         a call that produced a value, an attachment's name, MOUNT/PATH, \
+                         /chat or /chat/N; / lists them"
                     ));
                 }
             };
@@ -622,4 +630,14 @@ pub(super) fn skipped(id: String, reason: Skip, why: Option<String>) -> ToolMess
     }
 
     ToolMessage::new(id, result, text)
+}
+
+/// Why `name` reads no turn of the chat: which turns it has.
+fn no_turn(name: &str, turns: &[u64]) -> String {
+    match (turns.first(), turns.last()) {
+        (Some(first), Some(last)) => {
+            format!("{name:?} is no turn of the chat: it has turns {first} to {last}")
+        }
+        _ => format!("{name:?} is no turn of the chat: it has none yet"),
+    }
 }

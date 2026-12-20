@@ -4,11 +4,7 @@
 //! It is no turn. The conversation is not touched: no prompt enters it and
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
-use super::{
-    Effect, Interrupt, Machine, Now, Stage,
-    compact::{AfterCompact, CompactMode},
-    request::RequestMode,
-};
+use super::{Effect, Interrupt, Machine, Now, Stage, compact::After, request::RequestMode};
 use crate::record::Record;
 use lh_core::{
     error::{Error, Result},
@@ -64,7 +60,7 @@ impl Machine {
             .as_ref()
             .is_some_and(|error| error.name() == Error::CANCELLED);
 
-        let pending_compact = self.pending_compact.take();
+        let pending_compact = std::mem::take(&mut self.pending_compact);
 
         self.ledger = None;
         self.stage = Stage::Idle;
@@ -85,12 +81,12 @@ impl Machine {
         }
 
         if (!cancelled || steering)
-            && let Some(focus) = pending_compact
+            && pending_compact
             && self.state.frame().is_some()
             && self.has_new_work()
         {
             self.start_turn(now)?;
-            return self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now);
+            return self.compact(After::Finish, now);
         }
 
         Ok(())

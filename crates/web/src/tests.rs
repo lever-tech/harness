@@ -950,7 +950,7 @@ fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
 
     // The palette's `compact`, refused because the reply's call has no result
     // yet: the page says what the terminal says about it.
-    let answer = run(&mut page, "compact", Some("the tests"));
+    let answer = run(&mut page, "compact", None);
     let tag = sent(&answer, "compact")[0]["tag"].as_u64().unwrap();
     let answer = page.down(&Down::Failed {
         tag,
@@ -2798,11 +2798,7 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
     let point = format!("{SESSION}:0!");
     let cases = [
         ("withdraw", None, json!({"type": "withdraw", "inputs": [7]})),
-        (
-            "compact",
-            Some("  keep  "),
-            json!({"type": "compact", "focus": "keep"}),
-        ),
+        ("compact", None, json!({"type": "compact"})),
         (
             "timeline",
             Some(&*point),
@@ -2932,8 +2928,8 @@ fn a_command_that_needs_something_asks_for_it() {
 
     let name = json!({"name": "name", "text": "old", "choices": []});
     assert_eq!(ask("name", None), name);
-    // What the field already holds needs no saying: only an empty ask hints.
-    assert_eq!(ask("compact", None)["text"], "");
+    // A command that takes nothing asks nothing.
+    assert_eq!(ask("compact", None), Value::Null);
     assert_eq!(ask("effort", None)["choices"][5], json!(["high", "high"]));
     // As many choices as are kept.
     let held = ask("mcp", None)["choices"].clone();
@@ -3918,7 +3914,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
     );
     assert_eq!(notice_of(&run(&mut page, "name", Some("renamed"))), "");
     assert_eq!(
-        notice_of(&run(&mut page, "compact", Some(""))),
+        notice_of(&run(&mut page, "compact", None)),
         "compacts on the next request"
     );
 
@@ -3952,7 +3948,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
         "dev → fast · claude-opus · high · settings pending"
     );
     // Compact does not promise deferral when `can_compact` is false.
-    assert_eq!(notice_of(&run(&mut page, "compact", Some(""))), "");
+    assert_eq!(notice_of(&run(&mut page, "compact", None)), "");
 
     // Reverted mid-turn switch alongside staged profile/effort does not show "settings pending".
     let reverted_switch = page.down(&event(
@@ -4013,7 +4009,7 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
         "not updated: there is no connection"
     );
     assert_eq!(
-        notice_of(&run(&mut page, "compact", Some(""))),
+        notice_of(&run(&mut page, "compact", None)),
         "not compacted: there is no connection"
     );
 }

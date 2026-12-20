@@ -1,44 +1,24 @@
-//! A summary is a request stage; only its successful edit changes context.
+//! A refresh begins the context again from the record.
+//!
+//! The log holds everything said and done, and `State::refresh` cuts it to
+//! what whoever goes on with the work needs first. No model is asked: the
+//! edit that writes it is the whole of a refresh, so it costs no request,
+//! waits for nothing and cannot fail.
 use super::{Effect, Machine, Now, Stage, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
-    compaction::{Policy, estimate},
-    conversation::{Assistant, Message, PROMPT_LIMIT, TEXT_LIMIT},
+    compaction::estimate,
+    conversation::Message,
     error::{Error, Fact, Result},
-    record::Frame,
-    text,
 };
 
-const INSTRUCTION: &str = concat!(
-    "Summarize the conversation for continuation. Preserve the user's goal, ",
-    "instructions, decisions, important facts, work completed, failures and next steps. ",
-    "Mark which next steps the user asked for and which were only your own ideas. ",
-    "Be concise and concrete; do not continue the task.",
-);
-
+/// What a refresh somebody asked for is followed by.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AfterCompact {
+pub(super) enum After {
+    /// Nothing: the turn it began ends.
     Finish,
+    /// The turn it interrupted goes on.
     Step,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CompactMode {
-    Auto,
-    Forced,
-    Manual(AfterCompact),
-}
-
-pub(super) struct Compacting {
-    policy: Policy,
-    original: Vec<Message>,
-    kept: Vec<Entry>,
-    prompt: Message,
-    pub(super) frame: Frame,
-    pub(super) messages: Vec<Message>,
-    mode: CompactMode,
-    reduced: bool,
-    retried_invalid: bool,
 }
 
 impl Machine {
@@ -82,45 +62,39 @@ impl Machine {
 
     /// Prevents a reply request from sending a projection known to be too large.
     pub(super) fn fits(&self) -> bool {
-        let window = self.window();
-
-        window.is_none_or(|window| self.context_tokens() < window)
+        self.takes(self.context_tokens())
     }
 
     /// Whether the context would still fit with `tokens` more in it.
     pub(super) fn fits_with(&self, tokens: u64) -> bool {
-        let window = self.window();
-        let total = self.context_tokens().saturating_add(tokens);
-
-        window.is_none_or(|window| total < window)
+        self.takes(self.context_tokens().saturating_add(tokens))
     }
 
-    /// New work has a source after the latest checkpoint. A retained tail
-    /// predates that checkpoint and must not trigger summaries of itself;
-    /// nor is a note work.
+    /// Whether the context has work a refresh has not seen: a message
+    /// newer than the notes the last refresh wrote. What a refresh kept is
+    /// older than they are, and a note is no work.
     pub(super) fn has_new_work(&self) -> bool {
         let context = self.state.context();
-        let checkpoints = context
+        let begins =
+            |message: &Message| matches!(message, Message::Note(_) | Message::Checkpoint(_));
+        let written = context
             .iter()
-            .filter(|slot| matches!(*slot.message, Message::Checkpoint(_)));
-        let sources = checkpoints.map(|slot| slot.source.seq);
-        let checkpoint = sources.max();
+            .filter(|slot| slot.source.entry > 0 && begins(&slot.message));
+        let refreshed = written.map(|slot| slot.source.seq).max();
 
         context
             .iter()
             .filter(|slot| !matches!(*slot.message, Message::Note(_)))
-            .any(|slot| checkpoint.is_none_or(|seq| slot.source.seq > seq))
+            .any(|slot| refreshed.is_none_or(|seq| slot.source.seq > seq))
     }
 
-    /// Triggers at a step boundary, at most until a summary fails this turn.
+    /// Whether the context reached the threshold with work a refresh has
+    /// not seen.
     pub(super) fn should_compact(&self) -> bool {
-        if self.summary_failed || !self.has_new_work() {
-            return false;
-        }
-
         let threshold = self.config.compact_threshold;
+        let reached = threshold.is_some_and(|threshold| self.context_tokens() >= threshold);
 
-        threshold.is_some_and(|threshold| self.context_tokens() >= threshold)
+        reached && self.has_new_work()
     }
 
     /// Whether `Input::Compact` can be accepted right now (immediately or deferred).
@@ -130,19 +104,17 @@ impl Machine {
         }
 
         match &self.stage {
-            // A summary is made of a context a provider could take, and one
-            // that ends with calls whose results are still to come is not one:
-            // where nothing runs to answer them, the compaction is refused, and
-            // where it is staged it waits for the step that does.
-            Stage::Idle => self.has_new_work() && self.all_calls_answered(),
+            // A context that ends with calls whose results are still to
+            // come is not one a request could send: where nothing runs to
+            // answer them the refresh is refused, and where it is staged it
+            // waits for the step that does.
+            Stage::Idle => self.has_new_work() && self.state.pending_calls().is_empty(),
 
             Stage::Request(request) => match request.call.mode {
-                RequestMode::Summary(_) => false,
                 RequestMode::Warm => self.has_new_work(),
                 RequestMode::Reply => true,
             },
             Stage::Backoff(backoff) => match backoff.call.mode {
-                RequestMode::Summary(_) => false,
                 RequestMode::Warm => self.has_new_work(),
                 RequestMode::Reply => self.has_new_work() || !self.state.queue().is_empty(),
             },
@@ -150,51 +122,11 @@ impl Machine {
         }
     }
 
-    /// Whether every call the context ends with has a result: a summary made
-    /// of a batch of calls needs them all.
-    fn all_calls_answered(&self) -> bool {
-        self.state.pending_calls().is_empty()
-    }
-
-    /// Validates `configured` + `focus` and builds the summary instruction within `PROMPT_LIMIT`.
-    pub(super) fn check_compact_instruction(
-        configured: Option<&str>,
-        focus: Option<&str>,
-    ) -> Result<String> {
-        let mut instruction = configured.unwrap_or(INSTRUCTION).to_owned();
-        let focus = focus.filter(|focus| !focus.trim().is_empty());
-
-        if let Some(focus) = focus {
-            instruction.push_str("\n\nAdditional focus from the user:\n");
-            instruction.push_str(focus);
-        }
-
-        if instruction.len() > PROMPT_LIMIT || instruction.trim().is_empty() {
-            return Err(Error::new("SummaryPromptLimit"));
-        }
-
-        Ok(instruction)
-    }
-
-    /// Validates `focus` against the effective `compact_prompt` (including any
-    /// staged profile switch) and builds the summary instruction.
-    fn compact_instruction(&self, focus: Option<&str>) -> Result<String> {
-        let config = self.pending_settings.config().unwrap_or(&self.config);
-
-        Self::check_compact_instruction(config.compact_prompt.as_deref(), focus)
-    }
-
-    /// Starts compaction immediately when idle or waiting to retry a reply,
-    /// and otherwise stages it for the next step boundary.
-    pub(super) fn manual_compact(&mut self, focus: Option<String>, now: Now) -> Result<()> {
+    /// Refreshes at once when idle or waiting to retry a reply, and
+    /// otherwise at the next step boundary.
+    pub(super) fn manual_compact(&mut self, now: Now) -> Result<()> {
         if !self.can_compact() {
             let error = self.refusal("NothingToCompact");
-            self.effects.push(Effect::Refused(error));
-            return Ok(());
-        }
-
-        let focus = focus.filter(|focus| !focus.trim().is_empty());
-        if let Err(error) = self.compact_instruction(focus.as_deref()) {
             self.effects.push(Effect::Refused(error));
             return Ok(());
         }
@@ -203,226 +135,91 @@ impl Machine {
             Stage::Idle => {
                 self.settle_settings()?;
                 self.start_turn(now)?;
-                self.start_compact(focus, CompactMode::Manual(AfterCompact::Finish), now)
+                self.compact(After::Finish, now)
             }
 
             Stage::Backoff(backoff) if matches!(backoff.call.mode, RequestMode::Reply) => {
                 self.settle_settings()?;
                 self.tell()?;
                 self.deliver()?;
-                self.start_compact(focus, CompactMode::Manual(AfterCompact::Step), now)
+                self.compact(After::Step, now)
             }
 
             _ => {
-                self.pending_compact = Some(focus);
+                self.pending_compact = true;
                 Ok(())
             }
         }
     }
 
-    /// Freezes the policy and source selection, then asks for a summary.
-    /// A preparation failure can fall back only to a fitting automatic reply.
-    pub(super) fn start_compact(
-        &mut self,
-        focus: Option<String>,
-        mode: CompactMode,
-        now: Now,
-    ) -> Result<()> {
-        self.pending_compact = None;
+    /// The refresh somebody asked for, then what follows it.
+    pub(super) fn compact(&mut self, after: After, now: Now) -> Result<()> {
+        self.pending_compact = false;
+        self.begin_with(self.state.refresh())?;
 
-        let mut compacting = match self.prepare_compact(focus, mode) {
-            Ok(compacting) => Box::new(compacting),
-            Err(error) if matches!(mode, CompactMode::Manual(_)) => {
-                return self.finish(Outcome::Failed, Some(error), now);
-            }
-            Err(_) => {
-                self.summary_failed = true;
-
-                if mode == CompactMode::Forced || !self.fits() {
-                    return self.finish(Outcome::Failed, Some(paused()), now);
-                }
-
-                return self.step(now);
-            }
-        };
-
-        // After a reply already overflowed the same model without output masking,
-        // an unreduced summary adds the instruction and cannot fit; start reduced.
-        let start_reduced = mode == CompactMode::Forced
-            && compacting.policy.summary_model.is_none()
-            && !compacting.policy.mask_outputs;
-
-        if let Err(error) = self.summary_input(&mut compacting, start_reduced) {
-            return self.compact_failed(compacting, error, now);
+        match after {
+            After::Finish => self.finish(Outcome::Completed, None, now),
+            After::Step => self.step(now),
         }
-
-        self.request(RequestMode::Summary(compacting).into(), now)
     }
 
-    /// Adds focus to the instruction and selects stable sources to retain.
-    /// The synthetic system entry serves the policy, not the stored context.
-    fn prepare_compact(&self, focus: Option<String>, mode: CompactMode) -> Result<Compacting> {
-        let policy = self.config.compaction.clone();
-        policy.check()?;
+    /// The refresh the threshold asks for, where it helps. One that would
+    /// leave the context at the threshold still, because the message it
+    /// keeps is that large, would be made again at every step: it waits
+    /// until the context no longer fits, and is made once then.
+    pub(super) fn compact_at_threshold(&mut self) -> Result<()> {
+        let entries = self.state.refresh();
+        let tokens = self.tokens_of(&entries);
+        let threshold = self.config.compact_threshold;
+        let helps = threshold.is_none_or(|threshold| tokens < threshold);
 
-        let instruction = Self::check_compact_instruction(
-            self.config.compact_prompt.as_deref(),
-            focus.as_deref(),
-        )?;
-
-        let current = self.state.frame().expect("a turn has a frame");
-        let mut frame = current.clone();
-        let mut original = vec![frame.system()];
-        let context = self.state.context();
-        let messages = context.iter().map(|slot| (*slot.message).clone());
-        original.extend(messages);
-
-        let selected = policy.kept(&original)?;
-        let entries = selected.into_iter().filter_map(|index| {
-            index
-                .checked_sub(1)
-                .and_then(|at| context.get(at))
-                .map(|slot| Entry::Keep(slot.source))
-        });
-        let kept = entries.collect();
-
-        if let Some(model) = &policy.summary_model {
-            frame.model.clone_from(model);
+        if self.takes(tokens) && (helps || !self.fits()) {
+            self.begin_with(entries)?;
         }
-
-        let prompt = Message::user(instruction);
-
-        Ok(Compacting {
-            policy,
-            original,
-            kept,
-            prompt,
-            frame,
-            messages: Vec::new(),
-            mode,
-            reduced: false,
-            retried_invalid: false,
-        })
-    }
-
-    /// Builds summary input without changing context. An oversized input gets
-    /// one deterministic reduction, and an unchanged reduction is never sent.
-    fn summary_input(&self, compacting: &mut Compacting, reduced: bool) -> Result<()> {
-        let window = self.window();
-        // What the provider counted, not the local estimate: opaque replay
-        // weighs its sealed size here but fewer tokens there, and an estimate
-        // above the window must not refuse input the provider would take.
-        let used = self.context_tokens();
-        compacting.reduced = reduced;
-
-        let mut input = compacting.policy.input(&compacting.original, reduced)?;
-
-        if reduced {
-            let original = compacting.policy.input(&compacting.original, false)?;
-
-            if input == original {
-                return Err(paused());
-            }
-        }
-
-        // The estimate only says what share of the counted context remains.
-        let whole = estimate(&compacting.original).max(1);
-        input.push(compacting.prompt.clone());
-        let kept = estimate(&input);
-        let tokens = used.saturating_mul(kept).div_ceil(whole);
-
-        if window.is_some_and(|window| tokens >= window) {
-            if reduced {
-                return Err(paused());
-            }
-
-            return self.summary_input(compacting, true);
-        }
-
-        let messages = input.into_iter().skip(1);
-        compacting.messages = messages.collect();
 
         Ok(())
     }
 
-    /// Tries the single overflow recovery or ends the summary unchanged.
-    /// Only an unreduced automatic failure may continue with fitting context.
-    pub(super) fn compact_failed(
-        &mut self,
-        mut compacting: Box<Compacting>,
-        error: Error,
-        now: Now,
-    ) -> Result<()> {
-        if overflow(&error) && !compacting.reduced {
-            if self.summary_input(&mut compacting, true).is_ok() {
-                return self.request(RequestMode::Summary(compacting).into(), now);
-            }
+    /// The refresh a provider asks for by refusing the context as too
+    /// large, then the reply again. Where even what a refresh leaves is
+    /// more than the window takes, the context stays as it is and the turn
+    /// ends: nothing here can make room.
+    pub(super) fn compact_on_overflow(&mut self, now: Now) -> Result<()> {
+        let entries = self.state.refresh();
 
+        if !self.takes(self.tokens_of(&entries)) {
             return self.finish(Outcome::Failed, Some(paused()), now);
         }
 
-        self.summary_failed = true;
-
-        if compacting.mode != CompactMode::Auto || compacting.reduced || !self.fits() {
-            let error = if compacting.mode == CompactMode::Forced || !self.fits() {
-                paused()
-            } else {
-                error
-            };
-
-            return self.finish(Outcome::Failed, Some(error), now);
-        }
-
+        self.begin_with(entries)?;
         self.step(now)
     }
 
-    /// Writes one checkpoint edit after a valid summary, discarding its
-    /// reasoning and provider state, then completes or continues the turn.
-    /// The context it begins says what the session works with as a
-    /// conversation's first does, before its first prompt: of all that
-    /// what it keeps does not say.
-    pub(super) fn summarized(
-        &mut self,
-        mut compacting: Box<Compacting>,
-        summary: Assistant,
-        now: Now,
-    ) -> Result<()> {
-        let said =
-            |content: &String| !content.trim().is_empty() && text::valid(content, TEXT_LIMIT);
-        let content = summary.content.filter(said);
+    /// Whether a context of `tokens` leaves the window room for a reply.
+    fn takes(&self, tokens: u64) -> bool {
+        self.window().is_none_or(|window| tokens < window)
+    }
 
-        let Some(content) = content.filter(|_| summary.tool_calls.is_empty()) else {
-            if !compacting.retried_invalid {
-                compacting.retried_invalid = true;
-                return self.request(RequestMode::Summary(compacting).into(), now);
-            }
-            return self.compact_failed(compacting, Error::new("InvalidSummary"), now);
-        };
-        let checkpoint = Message::Checkpoint(content);
-
-        let kept = compacting.kept.iter().filter_map(|entry| match entry {
-            Entry::Keep(source) => Some(*source),
-            Entry::New(_) => None,
-        });
-        let note = self.state.note_in(kept).map(Message::note);
-
-        let mut entries = vec![Entry::New(Box::new(checkpoint))];
-        entries.extend(note.map(|note| Entry::New(Box::new(note))));
-        entries.extend(compacting.kept);
-
-        let edit = Edit {
+    fn begin_with(&mut self, entries: Vec<Entry>) -> Result<()> {
+        self.append(Record::Edit(Edit {
             kind: EditKind::Compaction,
             entries,
             frame: None,
-        };
-        self.append(Record::Edit(edit))?;
+        }))
+    }
 
-        match compacting.mode {
-            CompactMode::Manual(AfterCompact::Finish) => self.finish(Outcome::Completed, None, now),
-            CompactMode::Auto | CompactMode::Forced | CompactMode::Manual(AfterCompact::Step) => {
-                self.step(now)
-            }
-        }
+    /// What a context of `entries` would count, as `context_tokens` counts
+    /// one no provider has measured.
+    fn tokens_of(&self, entries: &[Entry]) -> u64 {
+        let overhead = self.state.frame_overhead().expect("a turn has a frame");
+        let tokens = |entry: &Entry| match entry {
+            Entry::Keep(source) => self.state.tokens_at(*source),
+            Entry::New(message) => estimate(std::slice::from_ref(&**message)),
+        };
+
+        entries
+            .iter()
+            .fold(overhead, |sum, entry| sum.saturating_add(tokens(entry)))
     }
 }
 

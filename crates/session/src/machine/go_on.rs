@@ -67,8 +67,14 @@ impl Machine {
             return false;
         };
 
+        // A note a refresh wrote ends a context that goes on only where
+        // the refresh kept the message the work is for.
+        let written = tail.source.entry > 0;
+        let kept = || self.state.context().iter().any(|slot| slot.message.typed());
+
         match tail.message.role() {
-            Role::User | Role::Tool => true,
+            Role::User => !written || kept(),
+            Role::Tool => true,
             Role::Assistant => {
                 self.state.broken(tail.source) || !self.state.pending_calls().is_empty()
             }

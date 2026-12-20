@@ -421,20 +421,10 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
     use lh_core::{conversation::End, policy::Action};
     use lh_session::machine::Ruling;
 
-    for stage in [
-        "request", "consult", "approval", "run", "stopping", "summary",
-    ] {
+    for stage in ["request", "consult", "approval", "run", "stopping"] {
         let cfg = match stage {
             "consult" => config(serde_json::json!({"shell": ["judge"]})),
             "approval" => config(serde_json::json!({})),
-            "summary" => lh_session::machine::Config {
-                compact_threshold: Some(1),
-                compaction: lh_core::compaction::Policy {
-                    tail_tokens: 0,
-                    ..lh_core::compaction::Policy::default()
-                },
-                ..auto()
-            },
             _ => auto(),
         };
         let mut session = Session::new(cfg);
@@ -476,7 +466,7 @@ fn name_and_effort_wait_in_every_busy_stage_and_fence_after_done() {
                 }),
             }),
             "run" => session.ran("c1", End::Cancelled { exit: None }),
-            "request" | "stopping" | "summary" => session.feed(Input::Replied {
+            "request" | "stopping" => session.feed(Input::Replied {
                 request: 1,
                 exchange: Box::new(cancelled("")),
             }),
@@ -1090,7 +1080,7 @@ fn a_shell_changed_before_a_restart_is_still_said() {
 }
 
 #[test]
-fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
+fn a_context_a_refresh_begins_says_what_the_session_works_with_now() {
     let mut session = Session::new(auto());
 
     session.prompt("first");
@@ -1099,24 +1089,30 @@ fn a_context_a_checkpoint_begins_says_what_the_messages_it_keeps_do_not() {
     session.prompt("second");
     session.reply(answer("done"));
 
-    // All of it fits the tail, but for the note the conversation began
-    // with: that one goes into the summary.
-    session.feed(Input::Compact { focus: None });
-    session.reply(answer("the summary"));
+    // The notes that said what the shell was, and that it changed, went
+    // with the context: the one a refresh begins says what holds now, as a
+    // conversation's first does, before the conversation.
+    session.feed(Input::Compact);
 
-    // The note that says the shell changed is kept, and says what the
-    // shell is: the checkpoint's own note says the rest, before the first
-    // prompt.
-    let moved = "[the tool `shell` changed: commands ran as the last argument of `sh -c` \
-                 until now, and run as the last argument of `bash -c` from now on]";
-    let rest = "[`mcp` servers: none]\n[`agent` profiles: none]";
-    assert_eq!(prompts(&session), [rest, "first", moved, "second"]);
+    let told = prompts(&session);
+    let [works, conversation] = told.as_slice() else {
+        panic!("two notes: {told:?}")
+    };
+    assert!(
+        works.starts_with("[`shell`: commands run as the last argument of `bash -c`"),
+        "{works}"
+    );
+    assert!(
+        works.ends_with("[`mcp` servers: none]\n[`agent` profiles: none]"),
+        "{works}"
+    );
+    assert!(conversation.contains("[2] user: second"), "{conversation}");
 
     // And the next turn has nothing to add, nor a reader of the log.
     assert_eq!(session.machine.state().note(), None);
     assert_eq!(State::replay(&session.log).unwrap().note(), None);
 
-    // A shell changed after the checkpoint is said against the kept note.
+    // A shell changed after the refresh is said against its note.
     launched(&mut session, "zsh");
     let note = session.machine.state().note().unwrap();
     assert!(note.contains("`bash -c` until now"), "{note}");
@@ -1684,9 +1680,7 @@ fn runtime_efforts_reflect_staged_profile_switch_mid_turn() {
 
 #[test]
 fn runtime_defers_settings_matches_machine_deferral_across_stages() {
-    let mut cfg = auto();
-    cfg.compact_prompt = Some("Summarize.".into());
-    let mut session = Session::new(cfg);
+    let mut session = Session::new(auto());
     assert!(!session.machine.runtime().defers_settings);
 
     // Active reply request defers settings and compaction.
@@ -1698,13 +1692,13 @@ fn runtime_defers_settings_matches_machine_deferral_across_stages() {
     assert!(session.machine.deadline().is_some());
     assert!(!session.machine.runtime().defers_settings);
 
-    // Triggering manual compaction during reply backoff starts a summary request,
-    // which defers settings both while active and during summary backoff.
-    session.feed(Input::Compact { focus: None });
+    // A refresh asked for during reply backoff is made at once, and the
+    // reply's request that follows it defers settings again.
+    session.feed(Input::Compact);
     assert!(session.machine.runtime().defers_settings);
     session.reply(failed("HttpStatus", 503));
     assert!(session.machine.deadline().is_some());
-    assert!(session.machine.runtime().defers_settings);
+    assert!(!session.machine.runtime().defers_settings);
 }
 
 /// The shells a target moves are the profile's the session would run now, a

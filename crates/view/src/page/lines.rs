@@ -199,7 +199,7 @@ impl<'a> Lines<'a> {
             Kind::User(said) => trimmed(said.content().unwrap_or_default()).to_owned(),
             Kind::Text(said) => trimmed_markdown(said.content().unwrap_or_default()).to_owned(),
             Kind::Thought(said) => trimmed(said.reasoning().unwrap_or_default()).to_owned(),
-            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
+            Kind::Edit(edited) => trimmed(&edited.written().unwrap_or_default()).to_owned(),
             Kind::Failure(tried) => {
                 let mut text = trimmed(tried.error.as_deref().unwrap_or_default()).to_owned();
                 let detail = trimmed(tried.detail.as_deref().unwrap_or_default());
@@ -279,7 +279,7 @@ impl<'a> Lines<'a> {
         match &entry.node.kind {
             Kind::Call(called) => calls::detail(called),
             Kind::Failure(tried) => trimmed(tried.detail.as_deref().unwrap_or_default()).to_owned(),
-            Kind::Edit(edited) => trimmed(edited.summary().unwrap_or_default()).to_owned(),
+            Kind::Edit(edited) => trimmed(&edited.written().unwrap_or_default()).to_owned(),
             Kind::Thought(said) => trimmed(said.reasoning().unwrap_or_default()).to_owned(),
             Kind::User(said) => {
                 let mut text = trimmed(said.content().unwrap_or_default()).to_owned();
@@ -972,7 +972,7 @@ impl Content<Key> for Lines<'_> {
                 &mut next,
             ),
             Kind::Edit(edited) => format::markdown(
-                trimmed(edited.summary().unwrap_or_default()),
+                trimmed(&edited.written().unwrap_or_default()),
                 width,
                 &mut next,
             ),

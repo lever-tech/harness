@@ -460,6 +460,23 @@ pub fn listed(name: &str) -> Option<(&str, &str)> {
 pub const ROOT: &str = "/";
 /// What `load` takes for the session's own append-only JSONL log (including pre-compaction history).
 pub const LOG: &str = "/log";
+/// What `load` takes for the chat: every turn's messages, cut to fit. With a
+/// turn's number after it, as `/chat/7`, that turn whole.
+pub const CHAT: &str = "/chat";
+/// The turn of the chat that `name` reads, when it is `/chat/N`, and none
+/// when it is `/chat`: the overview.
+pub fn chat(name: &str) -> Option<Option<u64>> {
+    let rest = name.strip_prefix(CHAT)?;
+
+    if rest.is_empty() {
+        return Some(None);
+    }
+
+    let turn = rest.strip_prefix('/')?;
+    let plain = !turn.is_empty() && !turn.starts_with('0') && number(turn);
+
+    plain.then(|| turn.parse().ok()).flatten().map(Some)
+}
 /// Only digits: the number of an output, never a name a call gives.
 pub fn number(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_digit())
@@ -596,13 +613,15 @@ fn loaded(name: String) -> std::result::Result<String, String> {
 fn unreadable(value: &Value) -> String {
     format!(
         "read must be a stored output's name or number, an attachment's name, \
-         MOUNT/PATH, or / for a list of them, or an array of these, not {}",
+         MOUNT/PATH, /chat or /chat/N, or / for a list of them, or an array of these, not {}",
         text::prefix(&value.to_string(), 80)
     )
 }
 /// Whether `load` may spell `name`, whatever it means.
 fn loadable(name: &str) -> bool {
-    named(name) || mounted(name).is_some() || listed(name).is_some() || name == ROOT || name == LOG
+    let session = name == ROOT || name == LOG || chat(name).is_some();
+
+    named(name) || mounted(name).is_some() || listed(name).is_some() || session
 }
 /// A child's name: 1 to 64 of A-Z a-z 0-9 _ -, a directory's name.
 pub fn child_named(name: &str) -> bool {

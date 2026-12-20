@@ -130,7 +130,6 @@ fn every_foreign_path_kind_is_confined_before_prompt_reading() {
     std::fs::write(root.join("home/config.yaml"), "crew: {include: ../crew}\n").unwrap();
     for extra in [
         "rules: [out/file]",
-        "compact: [out/file]",
         "shells: [{shell: {command: [sh], description: out/file}, name: shell}]",
         "mounts: {data: out}",
         "private_mounts: {data: out}",

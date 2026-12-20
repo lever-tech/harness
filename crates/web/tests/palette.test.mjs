@@ -17,7 +17,7 @@ const COMMANDS = [
   ['profile', 'go on as another profile'],
   ['shell', "change what a shell's commands run through"],
   ['attach', 'attach a local file to the prompt'],
-  ['compact', 'summarize the context now'],
+  ['compact', 'refresh the context now'],
 ];
 
 const PREFERENCES = {

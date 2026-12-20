@@ -441,10 +441,11 @@ fn clicking_in_single_line_and_multiline_menu_queries_positions_the_caret() {
         "{sent:?}"
     );
 
-    // Multiline menu query (`/compact`).
+    // Multiline menu query (what to do instead of a call that is denied).
     let mut app = following();
     can_act(&mut app);
-    kind(&mut app, "/compact ");
+    ask(&mut app, "c1");
+    press(&mut app, char('e'));
     kind(&mut app, "one");
     press(&mut app, control('j'));
     kind(&mut app, "two");
@@ -453,7 +454,7 @@ fn clicking_in_single_line_and_multiline_menu_queries_positions_the_caret() {
     kind(&mut app, "Z");
     let sent = enter(&mut app);
     assert!(
-        matches!(&sent[..], [Intent::Send(Up::Compact { focus: Some(focus), .. })] if focus == "oZne\ntwo"),
+        matches!(&sent[..], [Intent::Send(Up::Answer { note: Some(note), .. })] if note == "oZne\ntwo"),
         "{sent:?}"
     );
 }

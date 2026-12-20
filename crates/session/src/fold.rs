@@ -5,6 +5,7 @@
 //! `apply` checks a record against everything before it and then takes it.
 //! A record it refuses changes nothing, so the same function guards the
 //! writer and validates a log read back from disk.
+mod chat;
 mod names;
 mod notes;
 
@@ -12,8 +13,8 @@ use crate::input::{PENDING_LIMIT, valid_client};
 use crate::{
     protocol::Glance,
     record::{
-        Accepted, Completion, Done, Edit, Entry, Header, Outcome, Record, Seq, Source, Standing,
-        VERSION,
+        Accepted, Completion, Done, Edit, EditKind, Entry, Header, Outcome, Record, Seq, Source,
+        Standing, VERSION,
     },
     roster::{Ended, SAID},
 };
@@ -100,6 +101,8 @@ pub struct State {
 
     measured_len: usize,
     names: names::Names,
+    /// The turns on the path to where the conversation stands.
+    chat: chat::Chat,
 
     /// What each note told the model.
     notes: BTreeMap<Source, Vec<Fact>>,
@@ -185,6 +188,7 @@ impl Default for State {
             children: BTreeMap::new(),
             measured_len: 0,
             names: names::Names::default(),
+            chat: chat::Chat::default(),
             notes: BTreeMap::new(),
             withheld: BTreeMap::new(),
             proven: BTreeMap::new(),
@@ -253,6 +257,12 @@ impl State {
 
     pub fn frame(&self) -> Option<&Frame> {
         self.frame.as_ref().map(|(frame, _)| frame)
+    }
+
+    /// The cached token estimate of the message from `source`: nothing
+    /// where the log has none.
+    pub(crate) fn tokens_at(&self, source: Source) -> u64 {
+        self.messages.get(&source).map_or(0, |(_, tokens)| *tokens)
     }
 
     /// Cached system-message and tool-definition token estimate for the active frame.
@@ -578,6 +588,7 @@ impl State {
                     number: *turn,
                     started_ms: *at_ms,
                 });
+                self.chat.started(seq, *turn);
             }
 
             Record::Message {
@@ -644,6 +655,7 @@ impl State {
                 {
                     self.turn_answer = Some(Arc::from(text));
                 }
+                self.chat.message(seq, message, !completions.is_empty());
                 self.place(Source::record(seq), seq, Arc::new((**message).clone()));
             }
 
@@ -733,7 +745,13 @@ impl State {
                 self.decided = Some(policy.clone());
             }
 
-            Record::Edit(edit) => self.edit(seq, edit)?,
+            Record::Edit(edit) => {
+                self.edit(seq, edit)?;
+
+                if edit.kind == EditKind::Compaction {
+                    self.chat.refreshed(seq);
+                }
+            }
 
             Record::Rewind { to } => {
                 require(self.turn.is_none())?;
@@ -742,6 +760,7 @@ impl State {
                 self.names.rewound(seq, *to, &slots);
                 self.begin(seq, slots);
                 self.rewound(*to);
+                self.chat.rewound(seq, *to);
                 self.ended = None;
                 self.last_answer = None;
                 self.turn_answer = None;
@@ -766,6 +785,7 @@ impl State {
 
             Record::Done(done) => {
                 self.done(seq, done)?;
+                self.chat.done(seq, done.outcome);
 
                 // A turn that ended with a withholding waiting for the retry
                 // that answers it: nothing said the media was the cause, so

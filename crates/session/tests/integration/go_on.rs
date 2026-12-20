@@ -1,7 +1,6 @@
 //! Going on with a turn that did not end well, with no new prompt.
 use super::common::*;
 use lh_core::{
-    compaction::Policy,
     conversation::{Assistant, End, Message},
     model::Wire,
     record::Purpose,
@@ -9,7 +8,7 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    machine::{Config, Delta, Effect, Input},
+    machine::{Delta, Effect, Input},
     record::{Outcome, Record},
 };
 
@@ -303,30 +302,18 @@ fn nothing_goes_on_after_an_answer_or_during_a_turn_and_nothing_is_written() {
 
 #[test]
 fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
-    let compact = Config {
-        compact_threshold: Some(1),
-        compaction: Policy {
-            tail_tokens: 0,
-            ..Policy::default()
-        },
-        ..auto()
-    };
     let mut unattended = auto();
     unattended.grant.tree.attended = false;
     let mut zero = failed("HttpStatus", 429);
     zero.retry_after_ms = Some(0);
     let connect = || failed("ConnectLimit", 0);
-    for (config, failure, phase) in [
-        (auto(), connect(), Phase::Requested),
-        (compact, failed("HttpStatus", 503), Phase::Compacting),
-        (unattended, connect(), Phase::Requested),
-        (auto(), zero, Phase::Requested),
+    for (config, failure) in [
+        (auto(), connect()),
+        (auto(), failed("HttpStatus", 503)),
+        (unattended, connect()),
+        (auto(), zero),
     ] {
         let attended = !config.grant.tree.attended;
-        let purpose = match phase {
-            Phase::Compacting => Purpose::Summary,
-            _ => Purpose::Reply,
-        };
         let mut session = Session::new(config);
 
         session.prompt("p");
@@ -342,15 +329,12 @@ fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
         assert_eq!(refusal(&mut session), None);
         assert!(session.machine.state().grant().unwrap().tree.attended);
         let after = session.machine.status(session.now().at).unwrap();
-        assert_eq!(after.phase, phase);
+        assert_eq!(after.phase, Phase::Requested);
         assert!(after.retry.is_none());
         let (id, request) = session.request_body();
-        assert_eq!((request.attempt, request.purpose), (2, purpose));
+        assert_eq!((request.attempt, request.purpose), (2, Purpose::Reply));
         let texts = texts(request.messages.iter().map(|message| &**message));
-        match purpose {
-            Purpose::Summary => assert_eq!(texts[0], "p"),
-            _ => assert_eq!(texts, ["p"]),
-        }
+        assert_eq!(texts, ["p"]);
 
         // A late tick after waking does not send a duplicate request.
         session.feed(Input::Tick);
@@ -360,9 +344,6 @@ fn continuing_during_a_backoff_without_retry_after_wakes_the_request_now() {
             request: id,
             exchange: Box::new(answer("a")),
         });
-        if purpose == Purpose::Summary {
-            session.reply(answer("done"));
-        }
         assert_eq!(outcome(&session), Outcome::Completed);
         assert!(State::replay(&session.log).is_ok());
     }
@@ -434,14 +415,12 @@ fn runtime_can_continue_reflects_failed_compact_rewind_and_approval_required() {
     assert!(!session.machine.runtime().can_continue);
     assert!(session.machine.runtime().can_compact);
 
-    // A failed manual compaction leaves an unbroken assistant answer at the
-    // tail, so there is nothing to continue even though the last outcome was
-    // Failed.
-    session.feed(Input::Compact { focus: None });
-    session.reply(failed("HttpStatus", 400));
-    assert_eq!(outcome(&session), Outcome::Failed);
+    // A refresh of a conversation that ended on its answer keeps nothing,
+    // so there is nothing to continue.
+    session.feed(Input::Compact);
+    assert_eq!(outcome(&session), Outcome::Completed);
     assert!(!session.machine.runtime().can_continue);
-    assert!(session.machine.runtime().can_compact);
+    assert!(!session.machine.runtime().can_compact);
 
     // Rewinding back to a user prompt makes the context resumable even though
     // no failed turn followed it.

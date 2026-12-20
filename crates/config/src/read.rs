@@ -829,7 +829,6 @@ fn resolved(
         effort,
         compact_threshold: m.typed("compact_threshold")?.or(room),
         compact_reserve,
-        compaction: p.typed("compaction")?.unwrap_or_default(),
         max_running_agents: p
             .typed("max_running_agents")?
             .unwrap_or(Int::of::<MAX_RUNNING_AGENTS_DEFAULT>()),
@@ -845,7 +844,6 @@ fn resolved(
         agent_models,
         agent_efforts,
         rules: paths.list(p, "rules")?,
-        compact: paths.list(p, "compact")?,
         mounts: mounts(p, &mut paths)?,
         policy: policy(p, &mut paths)?,
         limits,
@@ -859,10 +857,6 @@ fn resolved(
         absent_servers: selected.absent,
         confined: paths.confined,
     };
-    profile
-        .compaction
-        .check()
-        .map_err(|error| p.locate(error.field("compaction")))?;
     let prompts = prompts(&profile).map_err(|error| p.locate(error))?;
     prompts.check().map_err(|error| p.locate(error))?;
     let cfg = Config {
@@ -902,7 +896,6 @@ pub(crate) fn authentication(
     let mut paths = Paths::default();
     servers(&p, &mut paths)?;
     paths.list(&p, "rules")?;
-    paths.list(&p, "compact")?;
     shells(&p, &mut paths)?;
     tools(&p, &mut paths)?;
     mounts(&p, &mut paths)?;

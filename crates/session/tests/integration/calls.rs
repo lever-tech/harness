@@ -286,8 +286,8 @@ fn a_listing_of_the_reply_names_no_value_under_a_name_it_refused() {
 
     // x holds nothing in this reply, so the list does not offer the value the
     // log has under it: what a load would be refused is not advertised.
-    let list = "0  1 byte, not text  shell {\"command\":\"old\",\"store\":\"x\"}\nROOT/\n/log  session log (JSONL)\n";
-    assert_eq!(sources(&session), [Outside::Listing(list.into())]);
+    let list = "0  1 byte, not text  shell {\"command\":\"old\",\"store\":\"x\"}\nROOT/\n/chat  the conversation, cut to fit; /chat/N  turn N whole\n/log  session log (JSONL)\n";
+    assert_eq!(sources(&session), [Outside::Text(list.into())]);
 
     session.feed(Input::Frozen {
         call: "list".into(),
@@ -552,8 +552,9 @@ fn the_root_loads_as_the_list_of_what_a_load_can_name_now() {
     let list = "0  7 bytes, 2 lines  shell {\"command\":\"make\\nall\",\"store\":\"build\"}\n\
                 build  7 bytes, 2 lines\n\
                 ROOT/\n\
+                /chat  the conversation, cut to fit; /chat/N  turn N whole\n\
                 /log  session log (JSONL)\n";
-    assert_eq!(sources(&session), [Outside::Listing(list.into())]);
+    assert_eq!(sources(&session), [Outside::Text(list.into())]);
 
     session.feed(Input::Frozen {
         call: "list".into(),
@@ -571,6 +572,66 @@ fn the_root_loads_as_the_list_of_what_a_load_can_name_now() {
 
         assert_eq!(sources(&session), [Outside::Mounted(name.into())]);
     }
+}
+
+#[test]
+fn the_chat_reads_as_text_the_session_makes_of_its_log() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    session.reply(answer("one"));
+    session.prompt("second");
+    reply(
+        &mut session,
+        vec![
+            call("made", json!({"command": "cd /w && make"})),
+            call("chat", json!({"read": "/chat"})),
+            call("turn", json!({"read": "/chat/2"})),
+            call("none", json!({"read": "/chat/7"})),
+            call("zero", json!({"load": "/chat/02"})),
+        ],
+    );
+    job(&mut session);
+    exited(&mut session, "made", None);
+
+    // Every turn's messages, and of the turn that runs how far it is.
+    let chat = "[1] user: first\n[1] assistant: one\n\n[2] user: second\n[2] 5 calls so far";
+    assert_eq!(sources(&session), [Outside::Text(chat.into())]);
+    session.effects.clear();
+    session.feed(Input::Frozen {
+        call: "chat".into(),
+        frozen: Ok(vec![value(3)]),
+    });
+    job(&mut session);
+    exited(&mut session, "chat", Some(value(3)));
+
+    // A turn whole: a line for each call, by the number that reads what it
+    // gave, and how it ended where it has.
+    let turn = "[2] user:\nsecond\n   \
+                0  cd /w && make  → exit 0, 0 B\n   \
+                1  read /chat  → exit 0, 0 B\n   \
+                2  read /chat/2  → no result\n   \
+                3  read /chat/7  → no result\n   \
+                4  read /chat/02  → no result\n";
+    assert_eq!(sources(&session), [Outside::Text(turn.into())]);
+    session.feed(Input::Frozen {
+        call: "turn".into(),
+        frozen: Ok(vec![value(4)]),
+    });
+    job(&mut session);
+    exited(&mut session, "turn", Some(value(4)));
+
+    // A turn the chat has none of is answered with those it has, and a
+    // spelling that is no number names nothing.
+    let none = why(result(&session, "none")).unwrap();
+    assert_eq!(
+        none,
+        "\"/chat/7\" is no turn of the chat: it has turns 1 to 2"
+    );
+    let zero = why(result(&session, "zero")).unwrap();
+    assert!(
+        zero.starts_with("read must be a stored output's name"),
+        "{zero}"
+    );
 }
 
 #[test]

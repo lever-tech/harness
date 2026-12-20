@@ -151,7 +151,7 @@ fn outline(nodes: &[Node]) -> Vec<String> {
                         tokens(edited.before),
                         tokens(edited.after),
                         edited.kept(),
-                        edited.summary().unwrap_or("-"),
+                        edited.written().as_deref().unwrap_or("-"),
                     )
                 }
             };

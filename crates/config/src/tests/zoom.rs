@@ -49,7 +49,6 @@ fn checking_the_file_refuses_a_level_that_is_not_one_of_the_three() {
     let tree = files(&[("/home/config.yaml", &body)]).unwrap();
     let checked = crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
         Ok(Prompts {
-            compact: "Summarize.".into(),
             ..Default::default()
         })
     })

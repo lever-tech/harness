@@ -1056,22 +1056,21 @@ pub fn shell_schema(
         mounted => format!("{}\n\n{mounted}\n\n{seen}", text.trim_end()),
     };
 
-    let read = match input {
+    let fed = match input {
         crate::argv::InputMode::Arg => {
-            "One stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
-             a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
-             Or an array of 1 to 16 of these: they are concatenated in order with a name header before each, so one command can filter several at once. \
-             With command: that command's stdin; without command: the call's result. \
-             An earlier call in the reply may store it."
+            "With command: that command's stdin; without command: the call's result."
         }
         crate::argv::InputMode::Stdin => {
-            "One stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
-             a directory is its list, `/log` this session's full JSONL log (including pre-compaction history), and `/` the list of all of these. \
-             Or an array of 1 to 16 of these: they are concatenated in order with a name header before each, so one command can filter several at once. \
-             Without command only: the call's result (commands use stdin). \
-             An earlier call in the reply may store it."
+            "Without command only: the call's result (commands use stdin)."
         }
     };
+    let read = format!(
+        "One stored output's name or number, an attachment's name, or a mount's name and a path in it, as `notes/plan.md` for plan.md in the mount notes; \
+         a directory is its list. Of this session: `/chat` is the conversation's messages, cut to fit; `/chat/N` is turn N whole, with a line for each call; \
+         `/log` is the full JSONL log; `/` lists all of these. \
+         Or an array of 1 to 16 of these: they are concatenated in order with a name header before each, so one command can filter several at once. \
+         {fed} An earlier call in the reply may store it."
+    );
     let limit = match max_timeout {
         Timeout::Unlimited => {
             let default = match timeout {

@@ -328,9 +328,9 @@ fn a_compact_at_a_call_still_to_come_is_refused_and_the_call_still_runs() {
     let mut session = before_a_call();
     let records = session.log.len();
 
-    // A summary cannot be made of a context that waits on a call: the request
-    // is refused where it stands, and no record is written for it.
-    session.feed(Input::Compact { focus: None });
+    // A context that waits on a call cannot begin again: the request is
+    // refused where it stands, and no record is written for it.
+    session.feed(Input::Compact);
     refused(&mut session, "CallsPending", records);
     assert!(!session.machine.runtime().can_compact);
 

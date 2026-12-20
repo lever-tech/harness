@@ -112,18 +112,6 @@ fn time_offline_is_capped_across_pauses_and_a_stop_ends_one() {
     probe(&mut stopped, false);
     stopped.feed(Input::Stop);
     assert_eq!(outcome(&stopped), Outcome::Cancelled);
-
-    // A summary the cap ends fails its compaction, not the turn's pause.
-    let compacting = Config {
-        compact_threshold: Some(1),
-        ..auto()
-    };
-    let mut summary = configured(5_000, compacting);
-    summary.reply(failed("ConnectFailed", 0));
-    probe(&mut summary, false);
-    summary.pass(5_000);
-    summary.feed(Input::Tick);
-    assert_ne!(summary.phase(), Some(Phase::Offline));
 }
 
 #[test]

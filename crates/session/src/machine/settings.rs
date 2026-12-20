@@ -344,12 +344,6 @@ impl Machine {
             return Err(Error::new("InvalidSettings"));
         }
 
-        if let Some(config) = &change.config
-            && let Some(focus) = &self.pending_compact
-        {
-            Self::check_compact_instruction(config.compact_prompt.as_deref(), focus.as_deref())?;
-        }
-
         if change
             .config
             .as_ref()

@@ -287,7 +287,8 @@ impl Withheld {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditKind {
-    /// The harness summarized the context to make room.
+    /// The harness refreshed the context: it begins again from notes of
+    /// what the log holds.
     Compaction,
     /// The user rewrote it.
     Manual,

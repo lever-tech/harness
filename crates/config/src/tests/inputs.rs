@@ -21,10 +21,9 @@ fn root(extra: &str) -> String {
     )
 }
 
-/// The prompts `parse` gives: a real `compact`, so the load reads them.
+/// The prompts `parse` gives.
 fn prompts() -> Prompts {
     Prompts {
-        compact: "Summarize.".into(),
         ..Default::default()
     }
 }
@@ -38,7 +37,6 @@ fn parse(tree: &Tree, requested: Option<&str>) -> Result<Config> {
         None,
         |_| {
             Ok(Prompts {
-                compact: "Summarize.".into(),
                 ..Default::default()
             })
         },

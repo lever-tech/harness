@@ -745,7 +745,7 @@ fn a_non_cut_warm_after_rewind_updates_measured_len() {
 
 #[test]
 fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer() {
-    // 1. Warm with existing new work succeeds -> starts standalone compact turn.
+    // 1. Warm with existing new work succeeds -> the refresh is its own turn.
     let mut session = Session::new(auto());
     session.prompt("hello");
     let id = session.request();
@@ -757,20 +757,15 @@ fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer
     warm(&mut session, 1);
     let warm_id = session.request();
     assert!(session.machine.runtime().can_compact);
-    session.feed(Input::Compact {
-        focus: Some("keep facts".into()),
-    });
+    session.feed(Input::Compact);
     assert!(session.machine.runtime().pending.compact);
+    assert!(!refreshed(&session));
     session.feed(Input::Replied {
         request: warm_id,
         exchange: Box::new(measured(spoke("ok"), usage(50, 1))),
     });
-    let (summary_id, summary_req) = session.request_body();
-    assert_eq!(summary_req.purpose, Purpose::Summary);
-    session.feed(Input::Replied {
-        request: summary_id,
-        exchange: Box::new(measured(spoke("summary"), usage(20, 5))),
-    });
+    assert!(refreshed(&session));
+    assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
     assert_eq!(session.phase(), None);
     assert!(!session.machine.runtime().pending.compact);
 
@@ -785,7 +780,7 @@ fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer
     stopped.ms += 5_000;
     warm(&mut stopped, 2);
     let warm_id = stopped.request();
-    stopped.feed(Input::Compact { focus: None });
+    stopped.feed(Input::Compact);
     assert!(stopped.machine.runtime().pending.compact);
     stopped.feed(Input::Stop);
     assert!(!stopped.machine.runtime().pending.compact);
@@ -795,6 +790,7 @@ fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer
     });
     assert_eq!(stopped.phase(), None);
     assert!(!stopped.machine.runtime().pending.compact);
+    assert!(!refreshed(&stopped));
 
     // 3. Steered prompt during warm carries pending_compact into the new turn.
     let mut steered = Session::new(auto());
@@ -807,28 +803,28 @@ fn compact_staged_during_warm_runs_on_success_drops_on_stop_and_carries_on_steer
     steered.ms += 5_000;
     warm(&mut steered, 3);
     let warm_id = steered.request();
-    steered.feed(Input::Compact {
-        focus: Some("carry over".into()),
-    });
+    steered.feed(Input::Compact);
     steered.prompt("new work");
     steered.feed(Input::Steer);
     steered.feed(Input::Replied {
         request: warm_id,
         exchange: Box::new(cancelled("")),
     });
-    // The new turn starts by running the staged compact before answering "new work".
-    let (summary_id, summary_req) = steered.request_body();
-    assert_eq!(summary_req.purpose, Purpose::Summary);
-    steered.feed(Input::Replied {
-        request: summary_id,
-        exchange: Box::new(measured(spoke("checkpoint"), usage(20, 5))),
-    });
+    // The new turn starts with the staged refresh, before answering "new work".
+    assert!(refreshed(&steered));
     let reply_id = steered.request();
     steered.feed(Input::Replied {
         request: reply_id,
         exchange: Box::new(measured(spoke("answered"), usage(30, 5))),
     });
     assert_eq!(steered.phase(), None);
+}
+
+fn refreshed(session: &Session) -> bool {
+    session
+        .log
+        .iter()
+        .any(|record| matches!(record, Record::Edit(_)))
 }
 
 /// Whether a warm would be taken: a prefix to keep, and no turn of the

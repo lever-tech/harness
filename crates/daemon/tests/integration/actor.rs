@@ -1362,15 +1362,13 @@ fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_co
     assert!(!last.can_continue);
     let after_turn_1 = actor.machine().state().next() - 1;
 
-    // Compact while idle: once compaction replies, can_compact flips false.
-    actor.deliver(Mail::Input(Input::Compact { focus: None }), now(2_000));
-    let _ = statuses(&events);
-    actor.deliver(replied(2, answer("summary")), now(2_500));
+    // Compact while idle: the refresh is made at once, and can_compact flips false.
+    actor.deliver(Mail::Input(Input::Compact), now(2_000));
     let after_compact = statuses(&events);
     let last = after_compact.last().expect("status after compact");
     assert!(
         !last.can_compact,
-        "after compaction completes, can_compact must flip false: {last:?}"
+        "after a refresh, can_compact must flip false: {last:?}"
     );
 
     // Start turn 2 and stop it: once the aborted request settles, can_continue flips true.
@@ -1379,7 +1377,7 @@ fn event_status_publishes_runtime_transitions_for_pending_settings_rewind_and_co
     actor.deliver(Mail::Input(Input::Stop), now(3_100));
     let mut cancelled = answer("");
     cancelled.result = Err(lh_core::Error::new(lh_core::Error::CANCELLED));
-    actor.deliver(replied(3, cancelled), now(3_200));
+    actor.deliver(replied(2, cancelled), now(3_200));
     let after_stop = statuses(&events);
     let last = after_stop.last().expect("status after stop");
     assert!(

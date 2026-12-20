@@ -75,8 +75,6 @@ pub(crate) fn framed(config: &Config, id: &str) -> (Frame, machine::Config) {
             .profile
             .context_tokens
             .map(|value| u64::from(value.get())),
-        compaction: config.profile.compaction.clone(),
-        compact_prompt: Some(config.prompts.compact.clone()),
         billing: config.profile.billing,
         efforts: config.profile.efforts.clone(),
         default_effort: config.profile.effort,

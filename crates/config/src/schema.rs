@@ -23,7 +23,6 @@ fields!(PROFILE {
     description: "text" => "One-line summary shown to a parent profile that may start this one; at most 1024 characters.",
     effort: "[EFFORT...]" => "The efforts this role prefers, in order: the first the model offers wins, and one effort is one preference. Unset takes the model's own.",
     rules: "[PATH...]" => "System prompt files joined byte for byte; unset uses the built-in prompt.",
-    compact: "[PATH...]" => "Compaction prompt files; unset uses the built-in prompt.",
     hidden: "boolean" => "Default false: leaves the profile out of the listing; by name, and as an agent, it is still reachable.",
     tool_descriptions: "name or {mcp, agent}" => "Files replacing the tools' descriptions; a shell's is its record's `description`.",
     mcp: "[SERVER or {server, tools, name}...]" => "Selected servers and optional tool patterns; absent servers grant nothing.",
@@ -33,15 +32,14 @@ fields!(PROFILE {
     meter: "{template, command, timeout_s, max_bytes}" => "Opt-in footer appended to tool results (off by default).",
     mounts: "{NAME: PATH...}" => "Named host directories: the model reads them, you send their files.",
     private_mounts: "{NAME: PATH...}" => "Named host directories only you send files of; a name is in one of the two.",
-    compact_reserve: "1 to 1000000000" => "Tokens kept free at compaction; default 32000.",
-    compaction: "{tail_tokens, keep_user_tokens, mask_outputs, summary_model}" => "Whole-atom compaction policy; summaries run no tools.",
+    compact_reserve: "1 to 1000000000" => "Tokens kept free when the context is refreshed; default 32000.",
     max_running_agents: "1 to 1024" => "Agents of one session's whole tree that run at once; default 32.",
     retry_budget_s: "0 to 1800" => "Elapsed retry budget; default 300 seconds; zero disables retries.",
 });
 fields!(MODEL {
     id: "text" => "Required provider model id, 1 to 256 bytes; MODEL must be replaced.",
     provider: "PROVIDER name or record" => "Required provider connection settings.",
-    context_tokens: "1 to 1000000000" => "Model window: the compaction threshold derives from it, and the border shows the context against it.",
+    context_tokens: "1 to 1000000000" => "Model window: the refresh threshold derives from it, and the border shows the context against it.",
     max_tokens: "1 to 4294967295" => "Reply cap, smaller than the window; required for Claude.",
     cost: "rates record" => "Nonnegative USD per million tokens, for displayed estimates only.",
     billing: "metered | plan" => "How the provider charges: by the token, else not at all; default metered. A plan shows no dollars and never estimates one.",
@@ -50,7 +48,7 @@ fields!(MODEL {
     extra_body: "JSON map" => "Extra request fields, at most 4096 bytes, excluding wire-owned keys.",
     efforts: "[EFFORT...]" => "Allowed efforts in picker order, no repeats; unset offers the wire's set.",
     default_effort: "EFFORT" => "The effort a role that asks for none runs at; must be one the model offers.",
-    compact_threshold: "1 to 1000000000" => "Compact after a batch at this many tokens; default window less reserve.",
+    compact_threshold: "1 to 1000000000" => "Refresh the context after a batch at this many tokens; default window less reserve.",
 });
 fields!(DEFAULT {
     profile: "PROFILE name" => "The profile a command starts when it names none.",

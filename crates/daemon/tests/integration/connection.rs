@@ -494,7 +494,6 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
     stage.take(Up::Compact {
         tag: 8,
         session: session.clone(),
-        focus: Some("focus".into()),
     });
     stage.take(Up::Withdraw {
         session: session.clone(),
@@ -550,7 +549,7 @@ fn every_input_and_seen_goes_by_session_to_the_registry() {
         .collect();
     assert!(matches!(&inputs[0], Input::Prompt { own: None,
         attended: false, client, key: 7, text, origin: InputOrigin::View, grant: None, files: _ } if client == CLIENT && text == "hello"));
-    assert!(matches!(&inputs[1], Input::Compact { focus: Some(focus) } if focus == "focus"));
+    assert!(matches!(&inputs[1], Input::Compact));
     assert!(matches!(&inputs[2], Input::Withdraw { inputs } if inputs == &[7]));
     assert!(matches!(&inputs[3], Input::Stop));
     assert!(matches!(

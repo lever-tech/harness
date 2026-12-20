@@ -271,7 +271,7 @@ and so does the first request of a session, which finds nothing because
 there is nothing yet: a cold start is not a cache lh saw go.
 
 Before a long session's next prompt you see whether to go on, to `/compact`
-first (with `compaction.summary_model`, by a cheaper model) or to begin anew.
+first (which asks no model, and so costs nothing) or to begin anew.
 Measured in November 2026: the ChatGPT endpoint still had a prompt after an
 hour, and not always after an hour and a half.
 

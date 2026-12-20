@@ -193,7 +193,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
     assert_eq!(result(1, "read"), "exit 0\n\nb\na\n");
     assert_eq!(
         result(1, "missing"),
-        r#"not run: nothing is named "nope": load takes a stored name, the number of a call that produced a value, an attachment's name, or MOUNT/PATH; / lists them"#
+        r#"not run: nothing is named "nope": read takes a stored name, the number of a call that produced a value, an attachment's name, MOUNT/PATH, /chat or /chat/N; / lists them"#
     );
     assert!(result(1, "invalid").starts_with("not run: timeout"));
     assert_eq!(
@@ -215,6 +215,7 @@ fn named_outputs_feed_later_calls_and_outlive_the_run() {
         r#"5  4 bytes, 2 lines  shell {"command":"cat","read":"0"}"#,
         r#"7  4 bytes, 0 lines  shell {"command":"printf kept","store":"kept"}"#,
         "kept  4 bytes, 0 lines",
+        "/chat  the conversation, cut to fit; /chat/N  turn N whole",
         "/log  session log (JSONL)",
     ];
     assert_eq!(
@@ -325,7 +326,7 @@ fn load_reads_mounted_files_and_mcp_takes_its_arguments_from_one() {
     assert_eq!(result("directory"), "exit 0\n\nSKILL.md  46 bytes\n");
     assert_eq!(
         result("counted"),
-        "exit 0\n\nargs  17 bytes, 0 lines\nskills/\n/log  session log (JSONL)\n"
+        "exit 0\n\nargs  17 bytes, 0 lines\nskills/\n/chat  the conversation, cut to fit; /chat/N  turn N whole\n/log  session log (JSONL)\n"
     );
     assert_eq!(
         result("unmounted"),
