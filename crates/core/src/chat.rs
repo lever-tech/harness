@@ -8,10 +8,11 @@
 //! budget; a turn (`/chat/N`) has its messages whole and a line for each
 //! call; a call's number gives its output.
 //!
-//! A refresh writes the overview into the context it begins, in place of
-//! the messages it leaves out. No model writes any of it: the text is the
-//! record, cut, so it costs no request, cannot fail and says nothing the
-//! log does not.
+//! A refresh writes none of it into the context it begins: it says that the
+//! earlier messages are out of view and where they are, and whoever goes on
+//! reads what the work needs. No model writes any of it either: the text is
+//! the record, cut, so it costs no request, cannot fail and says nothing
+//! the log does not.
 use crate::{conversation::ToolResult, text, tool::Builtin};
 use serde_json::Value;
 use std::fmt::Write;
@@ -20,14 +21,8 @@ use std::fmt::Write;
 /// overview with every message at its first cut was under this in 151, and
 /// lost part of a user's message in 10.
 pub const OVERVIEW: usize = 24_000;
-/// The most lines of work a refresh shows: the calls nearest to it.
-const WORK: usize = 30;
-/// The most bytes of a command or a remark that a line of work shows.
-const LINE: usize = 110;
 /// The most bytes of a command that a line of a turn shows.
 const WIDE: usize = 160;
-/// The most bytes of the last reasoning a refresh shows.
-const THOUGHT: usize = 600;
 /// A text this much over its cut is left whole: the mark would save nothing.
 const SLACK: usize = 60;
 
@@ -49,8 +44,6 @@ pub enum Item<'a> {
         /// The bytes of text that files sent along added after `text`.
         attached: usize,
     },
-    /// A reply's readable reasoning.
-    Thought(&'a str),
     /// What a reply said beside its calls.
     Said(&'a str),
     Call {
@@ -104,52 +97,43 @@ const DETAIL: [Detail; 5] = [
 const NEWEST: usize = 0;
 const OLDER: usize = 1;
 
+/// The task a refresh found unfinished: the turns it runs over, and the
+/// calls made in them.
+pub struct Progress {
+    pub from: u64,
+    pub to: u64,
+    pub calls: usize,
+}
+
 const REFRESHED: &str = "Context was refreshed";
 const LEFT: &str =
     "the earlier messages are no longer in view, and the workspace is as the work left it.";
-const WHOLE: &str = "replies shortened (`read` of `/chat/N` gives turn N whole)";
+const HOW: &str = "They are read with a shell call's `read` parameter, not as files: `/chat` is \
+    the conversation so far, cut to fit;";
+const CALL: &str = "a call's number is its output.";
 const RECORDS: &str = "The records say what was so when they were written: check the workspace before relying on one.";
 
-/// What a context begins with when a refresh leaves a task unfinished:
-/// the conversation before the message the context keeps.
-pub fn before(turns: &[Turn<'_>]) -> String {
-    let head = format!("{REFRESHED} while this task was in progress: {LEFT}");
+/// What a refresh writes in place of the messages it leaves out: that they
+/// are out of view, and what reads them. `progress` is the task it
+/// interrupted, where it interrupted one: the note then names the turns of
+/// that task as `read` takes them, so going on needs no search for them.
+pub fn refreshed(progress: Option<&Progress>) -> String {
+    let Some(Progress { from, to, calls }) = progress else {
+        return format!(
+            "{REFRESHED}: {LEFT} {HOW} `/chat/N` is turn N whole, with a line for each call; \
+             {CALL} {RECORDS}"
+        );
+    };
 
-    if turns.is_empty() {
-        return head;
-    }
+    let turns = match from == to {
+        true => format!("`/chat/{from}` is the turn in progress"),
+        false => format!("`/chat/{from}` to `/chat/{to}` are the turns in progress"),
+    };
 
-    let chat = overview(turns, OVERVIEW);
-
-    format!("{head} The conversation before the message below, {WHOLE}:\n\n{chat}")
-}
-
-/// What follows the message a refresh keeps: the work done for it so far,
-/// the calls nearest to the refresh, and where the rest is. `items` are
-/// those of turn `number` after that message. Nothing where nothing was
-/// done for it yet: the message itself says what is asked.
-pub fn after(number: u64, items: &[Item<'_>]) -> Option<String> {
-    let mut out = work(number, items);
-
-    if out.is_empty() {
-        return None;
-    }
-
-    let _ = write!(out, "The task continues from here. {RECORDS}");
-
-    Some(out)
-}
-
-/// What a context is when a refresh finds no task in progress: the whole
-/// conversation, and nothing kept but a message nothing was done for yet.
-pub fn settled(turns: &[Turn<'_>]) -> String {
-    if turns.is_empty() {
-        return format!("{REFRESHED}: {LEFT}");
-    }
-
-    let chat = overview(turns, OVERVIEW);
-
-    format!("{REFRESHED}: {LEFT} The conversation so far, {WHOLE}:\n\n{chat}\n\n{RECORDS}")
+    format!(
+        "{REFRESHED} while this task was in progress: {LEFT} {HOW} {turns} whole, with a line \
+         for each call, {calls} so far; {CALL} {RECORDS}"
+    )
 }
 
 /// `/chat`: every turn's messages, within `budget` bytes. The newest answer
@@ -280,7 +264,7 @@ fn brief(turn: &Turn<'_>, detail: &Detail) -> String {
                 calls = 0;
                 open = false;
             }
-            Item::Thought(_) | Item::Said(_) | Item::Told(_) | Item::Refreshed => {}
+            Item::Said(_) | Item::Told(_) | Item::Refreshed => {}
         }
     }
 
@@ -335,7 +319,6 @@ pub fn turn(turn: &Turn<'_>) -> String {
                 let _ = writeln!(out, "harness: {}", line(text, WIDE));
             }
             Item::Refreshed => out.push_str("— context refreshed —\n"),
-            Item::Thought(_) => {}
         }
     }
 
@@ -343,72 +326,6 @@ pub fn turn(turn: &Turn<'_>) -> String {
         && !matches!(turn.items.last(), Some(Item::Answer(_)))
     {
         let _ = writeln!(out, "[{number}] {ended}");
-    }
-
-    out
-}
-
-/// The work a refresh shows of turn `number`: how many calls `items` made,
-/// a line for each of the last, what the model said between them, and the
-/// reasoning it ended on. Nothing where nothing was said or done.
-fn work(number: u64, items: &[Item<'_>]) -> String {
-    let mut lines = Vec::new();
-    let mut calls = 0;
-    let mut last = None;
-    let mut thought = None;
-
-    for item in items {
-        match item {
-            Item::Call { .. } => {
-                calls += 1;
-                lines.push((true, call(item, LINE, &mut last)));
-            }
-            Item::Said(text) => {
-                lines.push((false, format!("      said: {}", line(text, 3 * LINE))))
-            }
-            Item::Answer(text) => {
-                lines.push((false, format!("      answered: {}", line(text, 3 * LINE))));
-            }
-            Item::Told(text) => lines.push((false, format!("      harness: {}", line(text, LINE)))),
-            Item::Refreshed => lines.push((false, "      — context refreshed —".into())),
-            Item::Thought(text) => thought = Some(*text),
-            Item::Sent { .. } => {}
-        }
-    }
-
-    if lines.is_empty() {
-        return String::new();
-    }
-
-    let shown = &lines[lines.len().saturating_sub(WORK)..];
-    let listed = shown.iter().filter(|(is_call, _)| *is_call).count();
-    let which = match listed == calls {
-        true => String::new(),
-        false => format!(", the last {listed} below"),
-    };
-
-    let mut out = match calls {
-        0 => format!(
-            "Said for the message above before the refresh \
-             (`read` of `/chat/{number}` gives it whole):\n"
-        ),
-        calls => format!(
-            "Work for the message above before the refresh: {}{which} \
-             (`read` of `/chat/{number}` lists them all, `read` of a call's number gives its output).\n",
-            counted(calls)
-        ),
-    };
-
-    for (_, text) in shown {
-        let _ = writeln!(out, "{text}");
-    }
-
-    if let Some(thought) = thought {
-        let _ = writeln!(
-            out,
-            "Last reasoning recorded:\n{}",
-            end(thought.trim(), THOUGHT)
-        );
     }
 
     out

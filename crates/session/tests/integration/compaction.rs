@@ -125,38 +125,31 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
     assert_eq!(edit.kind, EditKind::Compaction);
     assert!(edit.frame.is_none());
 
-    // What the session works with, what came before the prompt, the prompt
-    // as it was sent, and the work done for it.
-    let [works, before, kept, after] = edit.entries.as_slice() else {
-        panic!("four entries: {:?}", edit.entries)
+    // What the session works with, where the conversation is, and the
+    // prompt as it was sent: nothing of what was said or done.
+    let [works, wrote, kept] = edit.entries.as_slice() else {
+        panic!("three entries: {:?}", edit.entries)
     };
     assert_eq!(note(works), told);
     assert_eq!(*kept, Entry::Keep(prompt));
     assert_eq!(
-        note(before),
+        note(wrote),
         "Context was refreshed while this task was in progress: the earlier messages are no \
-         longer in view, and the workspace is as the work left it."
+         longer in view, and the workspace is as the work left it. They are read with a shell \
+         call's `read` parameter, not as files: `/chat` is the conversation so far, cut to \
+         fit; `/chat/1` is the turn in progress whole, with a line for each call, 1 so far; \
+         a call's number is its output. The records say what was so when they were written: \
+         check the workspace before relying on one."
     );
 
-    let after = note(after);
-    assert!(
-        after.starts_with("Work for the message above before the refresh: 1 call ("),
-        "{after}"
-    );
-    assert!(after.contains("   0  echo hello  → exit 0"), "{after}");
-    assert!(after.contains("      said: looking"), "{after}");
-    assert!(
-        after.contains("Last reasoning recorded:\nthe file must be read first"),
-        "{after}"
-    );
-    assert!(after.ends_with(
-        "The task continues from here. The records say what was so when they were written: \
-         check the workspace before relying on one."
-    ));
+    // What it points at has the work.
+    let turn = session.machine.state().chat(Some(1)).unwrap();
+    assert!(turn.contains("   0  echo hello  → exit 0"), "{turn}");
+    assert!(turn.contains("assistant: looking"), "{turn}");
 
     let sent = said(request.messages.iter().map(|message| &**message));
     assert_eq!(sent, context(&session));
-    assert_eq!(sent.len(), 4);
+    assert_eq!(sent.len(), 3);
     assert_eq!(sent[2], "task");
 
     // Nothing in the refreshed context is new work: the turn goes on.
@@ -171,7 +164,7 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
     // The log replays to the same context, and a rewind to the prompt has
     // the context that prompt had.
     let mut state = State::replay(&session.log).unwrap();
-    assert_eq!(state.context().len(), 5);
+    assert_eq!(state.context().len(), 4);
     state.apply(&Record::Rewind { to: prompt.seq }).unwrap();
     assert_eq!(state.context().len(), 2);
     assert_eq!(state.context()[1].source, prompt);
@@ -179,7 +172,7 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
 }
 
 #[test]
-fn a_refresh_shows_the_turns_before_the_message_it_keeps() {
+fn a_prompt_nothing_was_done_for_follows_a_note_of_no_task() {
     let mut session = Session::resumed(at(4000), history());
     session.prompt("continue");
 
@@ -187,25 +180,27 @@ fn a_refresh_shows_the_turns_before_the_message_it_keeps() {
     let [edit] = all.as_slice() else {
         panic!("one edit: {all:?}")
     };
-    let before = note(&edit.entries[1]);
+    let [_, wrote, _] = edit.entries.as_slice() else {
+        panic!("three entries: {:?}", edit.entries)
+    };
+    let wrote = note(wrote);
 
-    // Nothing was done for the prompt yet, so no task is in progress and
-    // no note follows it.
-    assert_eq!(edit.entries.len(), 3);
     assert!(
-        before.starts_with("Context was refreshed: the earlier messages"),
-        "{before}"
+        wrote.starts_with("Context was refreshed: the earlier messages"),
+        "{wrote}"
     );
-    assert!(before.contains("The conversation so far"), "{before}");
-    assert!(
-        before.contains("[1] user: old request\n[1] assistant: old answer"),
-        "{before}"
-    );
-    // The answer is cut, and the line says where the whole of it is.
-    assert!(before.contains(" cut: /chat/1 …]"), "{before}");
-    assert!(before.len() < 4000, "{}", before.len());
-    assert!(!before.contains("continue"), "{before}");
+    assert!(!wrote.contains("in progress"), "{wrote}");
+    assert!(!wrote.contains("old"), "{wrote}");
     assert_eq!(context(&session)[2], "continue");
+
+    // The turn before it is where the note says, its answer cut.
+    let chat = session.machine.state().chat(None).unwrap();
+    assert!(
+        chat.starts_with("[1] user: old request\n[1] assistant: old answer"),
+        "{chat}"
+    );
+    assert!(chat.contains(" cut: /chat/1 …]"), "{chat}");
+    assert!(chat.len() < 4000, "{}", chat.len());
 
     let (_, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Reply);
@@ -234,8 +229,8 @@ fn a_refresh_nobody_waits_on_keeps_nothing_and_ends_its_turn() {
         settled.starts_with("Context was refreshed: the earlier messages"),
         "{settled}"
     );
-    assert!(settled.contains("The conversation so far"), "{settled}");
-    assert!(settled.contains("[1] user: old request"), "{settled}");
+    assert!(settled.contains("`/chat/N` is turn N whole"), "{settled}");
+    assert!(!settled.contains("old request"), "{settled}");
     assert!(!settled.contains("in progress"), "{settled}");
 
     // Nothing is new since: a second has nothing to do, and the turn that
@@ -267,20 +262,25 @@ fn a_message_sent_while_working_is_the_one_kept() {
     let [edit] = all.as_slice() else {
         panic!("one edit: {all:?}")
     };
-    let before = note(&edit.entries[1]);
+    let wrote = note(&edit.entries[1]);
 
+    // The call was made before the message came, in the turn it joined:
+    // the task in progress is that turn, and the message the last thing said.
     assert!(
-        before.contains("[1] user: task\n[1] 1 call so far"),
-        "{before}"
+        wrote.starts_with("Context was refreshed while this task was in progress"),
+        "{wrote}"
     );
-    assert_eq!(context(&session)[2], "also the tests");
-    // The task is in progress, and no work was done for the message yet:
-    // it is the last thing said.
     assert!(
-        before.starts_with("Context was refreshed while this task was in progress"),
-        "{before}"
+        wrote.contains(
+            " `/chat/1` is the turn in progress whole, with a line for each call, 1 so far; "
+        ),
+        "{wrote}"
     );
     assert_eq!(edit.entries.len(), 3);
+    assert_eq!(context(&session)[2], "also the tests");
+
+    let chat = session.machine.state().chat(None).unwrap();
+    assert!(chat.starts_with("[1] user: task\n"), "{chat}");
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn a_refresh_asked_for_while_busy_waits_for_the_step_and_a_stop_drops_it() {
     assert!(!session.machine.runtime().pending.compact);
     let (_, request) = session.request_body();
     assert_eq!(request.purpose, Purpose::Reply);
-    assert_eq!(request.messages.len(), 4);
+    assert_eq!(request.messages.len(), 3);
 
     let mut stopped = Session::new(auto());
     stopped.prompt("task");
@@ -444,7 +444,11 @@ fn a_refresh_asked_for_during_the_answer_is_made_before_the_turn_ends() {
         panic!("one edit: {all:?}")
     };
     assert_eq!(edit.entries.len(), 2);
-    assert!(note(&edit.entries[1]).contains("[1] user: task\n[1] assistant: done"));
+    assert!(!note(&edit.entries[1]).contains("in progress"));
+    assert_eq!(
+        session.machine.state().chat(None).unwrap(),
+        "[1] user: task\n[1] assistant: done"
+    );
 }
 
 #[test]
@@ -481,18 +485,58 @@ fn a_reply_that_broke_off_is_no_answer_to_settle_on() {
         panic!("one edit: {all:?}")
     };
 
-    // The prompt is kept: what was shown of the reply is work for it.
-    assert_eq!(edit.entries.len(), 4);
+    // The prompt is kept: what was shown of the reply is work for it,
+    // and the turn has it.
+    assert_eq!(edit.entries.len(), 3);
     assert_eq!(context(&session)[2], "task");
-    let after = note(&edit.entries[3]);
+    let wrote = note(&edit.entries[1]);
     assert!(
-        after.starts_with("Said for the message above before the refresh"),
-        "{after}"
+        wrote.contains(
+            " `/chat/1` is the turn in progress whole, with a line for each call, 0 so far; "
+        ),
+        "{wrote}"
     );
-    assert!(after.contains("      said: the first half of\n"), "{after}");
+    let turn = session.machine.state().chat(Some(1)).unwrap();
+    assert!(turn.contains("assistant: the first half of\n"), "{turn}");
 
     // And the turn can be gone on with.
     assert!(session.machine.runtime().can_continue);
+}
+
+#[test]
+fn a_task_gone_on_with_in_a_later_turn_is_all_of_those_turns() {
+    let mut session = Session::new(at(1000));
+    session.prompt("task");
+    let id = session.request();
+    send(&mut session, id, calls(&[("one", "make")]));
+    session.ran("one", End::exited(0));
+    let id = session.request();
+    session.feed(Input::Stop);
+    send(&mut session, id, cancelled(""));
+    assert_eq!(outcome(&session), Outcome::Cancelled);
+
+    // Gone on with: a turn of its own, with no message of its own.
+    session.feed(Input::Continue { attended: true });
+    let id = session.request();
+    send(
+        &mut session,
+        id,
+        measured(calls(&[("two", "make test")]), 999),
+    );
+    session.ran("two", End::exited(0));
+
+    let all = edits(&session);
+    let [edit] = all.as_slice() else {
+        panic!("one edit: {all:?}")
+    };
+    let wrote = note(&edit.entries[1]);
+
+    assert!(
+        wrote.contains(" `/chat/1` to `/chat/2` are the turns in progress whole, with a line for each call, 2 so far; "),
+        "{wrote}"
+    );
+    assert_eq!(context(&session)[2], "task");
+    assert_eq!(session.machine.state().chat_turns(), [1, 2]);
 }
 
 #[test]
@@ -568,11 +612,11 @@ fn a_context_a_checkpoint_begins_is_sent_as_it_was_and_refreshed_like_any_other(
         |slot: &lh_session::fold::Slot| matches!(*slot.message, Message::Checkpoint(_));
     assert!(!session.machine.state().context().iter().any(checkpoint));
     // The record has every turn, whatever the context held.
-    let settled = context(&session).pop().unwrap();
-    assert!(settled.contains("[1] user: old request"), "{settled}");
+    let chat = session.machine.state().chat(None).unwrap();
+    assert!(chat.contains("[1] user: old request"), "{chat}");
     assert!(
-        settled.contains("[2] user: go on\n[2] assistant: gone on"),
-        "{settled}"
+        chat.contains("[2] user: go on\n[2] assistant: gone on"),
+        "{chat}"
     );
 }
 

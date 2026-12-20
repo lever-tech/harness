@@ -7,7 +7,7 @@
 use super::State;
 use crate::record::{Entry, Outcome, Seq, Source};
 use lh_core::{
-    chat::{self, Item, Turn},
+    chat::{self, Item, Progress, Turn},
     conversation::{Message, ToolResult},
 };
 use std::collections::BTreeMap;
@@ -148,40 +148,35 @@ impl State {
         self.chat.shown().iter().map(|turn| turn.number).collect()
     }
 
-    /// The context a refresh begins: what the session works with, then the
-    /// conversation. Where the conversation ends on an answer nothing is
-    /// unfinished, and its overview is all of it. Where it does not, the
-    /// last message somebody sent is kept as it was sent, between what came
-    /// before it and the work done since, if any was.
+    /// The context a refresh begins: what the session works with, then
+    /// where the conversation is. Where the conversation ends on an answer
+    /// nothing is unfinished, and that is all of it. Where it does not, the
+    /// last message somebody sent follows as it was sent.
     pub fn refresh(&self) -> Vec<Entry> {
-        let shown = self.chat.shown();
-        let (before, keep, after) = self.refreshed(&shown);
+        let (text, keep) = self.refreshed();
         let note = |text: String| Entry::New(Box::new(Message::note(text)));
 
         let mut entries = Vec::new();
 
         entries.extend(self.note_in(keep).map(note));
-        entries.push(note(before));
+        entries.push(note(text));
         entries.extend(keep.map(Entry::Keep));
-        entries.extend(after.map(note));
 
         entries
     }
 
-    /// What a refresh writes before the message it keeps, that message,
-    /// and what it writes after it.
-    fn refreshed(&self, shown: &[&Held]) -> (String, Option<Source>, Option<String>) {
+    /// What a refresh writes, and the message it keeps.
+    fn refreshed(&self) -> (String, Option<Source>) {
+        let shown = self.chat.shown();
         let typed = |seq| self.message_at(seq).is_some_and(Message::typed);
-        let all = |turns: &[&Held]| -> Vec<Turn<'_>> {
-            turns.iter().map(|turn| self.turn_of(turn, ..)).collect()
-        };
-        let settled = || (chat::settled(&all(shown)), None, None);
+        let settled = (chat::refreshed(None), None);
 
-        let Some((at, index, seq)) = last_sent(shown, typed) else {
-            return settled();
+        let Some((at, index, seq)) = last_sent(&shown, typed) else {
+            return settled;
         };
 
         let held = shown[at];
+        let mut before = self.turn_of(held, ..index).items;
         let mut after = self.turn_of(held, index + 1..).items;
 
         for later in &shown[at + 1..] {
@@ -189,31 +184,34 @@ impl State {
         }
 
         let answered = |item: &Item<'_>| matches!(item, Item::Answer(_));
-        let worked = |item: &Item<'_>| matches!(item, Item::Call { .. });
+        let called = |item: &Item<'_>| matches!(item, Item::Call { .. });
         let last = after
             .iter()
             .rev()
-            .find(|item| answered(item) || worked(item));
+            .find(|item| answered(item) || called(item));
 
         if last.is_some_and(answered) {
-            return settled();
+            return settled;
         }
 
-        let mut before = all(&shown[..at]);
-
-        if index > 0 {
-            before.push(self.turn_of(held, ..index));
-        }
+        let keep = Some(Source::record(seq));
+        let worked = |item: &Item<'_>| !matches!(item, Item::Sent { .. } | Item::Refreshed);
 
         // A message that begins a turn nothing was done for yet interrupts
-        // no task: what came before it is the conversation so far.
-        let after = chat::after(held.number, &after);
-        let before = match after.is_some() || index > 0 {
-            true => chat::before(&before),
-            false => chat::settled(&before),
+        // no task: it is the next thing asked.
+        if index == 0 && !after.iter().any(worked) {
+            return (chat::refreshed(None), keep);
+        }
+
+        before.extend(after);
+
+        let progress = Progress {
+            from: held.number,
+            to: shown.last().map_or(held.number, |turn| turn.number),
+            calls: before.iter().filter(|item| called(item)).count(),
         };
 
-        (before, Some(Source::record(seq)), after)
+        (chat::refreshed(Some(&progress)), keep)
     }
 
     fn message_at(&self, seq: Seq) -> Option<&Message> {
@@ -255,15 +253,6 @@ impl State {
                 }
                 (Part::Message, Some(Message::Assistant(reply))) => {
                     let said = reply.content.as_deref().map(str::trim).unwrap_or_default();
-                    let thought = reply
-                        .reasoning
-                        .as_deref()
-                        .map(str::trim)
-                        .unwrap_or_default();
-
-                    if !thought.is_empty() {
-                        items.push(Item::Thought(thought));
-                    }
 
                     // What a reply showed before it broke off is no answer.
                     let answer = reply.tool_calls.is_empty() && !self.broken(Source::record(*seq));

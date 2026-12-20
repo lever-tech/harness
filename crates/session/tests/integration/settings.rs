@@ -1106,7 +1106,10 @@ fn a_context_a_refresh_begins_says_what_the_session_works_with_now() {
         works.ends_with("[`mcp` servers: none]\n[`agent` profiles: none]"),
         "{works}"
     );
-    assert!(conversation.contains("[2] user: second"), "{conversation}");
+    assert!(
+        conversation.starts_with("Context was refreshed: "),
+        "{conversation}"
+    );
 
     // And the next turn has nothing to add, nor a reader of the log.
     assert_eq!(session.machine.state().note(), None);

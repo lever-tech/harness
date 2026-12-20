@@ -158,7 +158,6 @@ fn a_turn_whole_has_its_messages_and_a_line_for_each_call() {
         number: 2,
         items: vec![
             sent("  fix the build  "),
-            Item::Thought("never shown"),
             Item::Said("looking at it"),
             shell(
                 4,
@@ -207,7 +206,6 @@ fn a_turn_whole_has_its_messages_and_a_line_for_each_call() {
             "fixed"
         ]
     );
-    assert!(!text.contains("never shown"));
 
     let cancelled = Turn {
         number: 9,
@@ -218,104 +216,84 @@ fn a_turn_whole_has_its_messages_and_a_line_for_each_call() {
 }
 
 #[test]
-fn the_work_a_refresh_shows_is_the_last_of_it_and_bounded() {
-    let done = ToolResult::exited(0);
-    let command = format!(r#"{{"command":"echo {}"}}"#, "c".repeat(500));
-    let thought = format!("{}the end of the thought", "t".repeat(2000));
-    let remark = "r".repeat(1000);
+fn what_a_refresh_writes_says_what_it_is_and_what_reads_the_rest() {
+    let left = "the earlier messages are no longer in view, and the workspace is as the work \
+                left it. They are read with a shell call's `read` parameter, not as files: \
+                `/chat` is the conversation so far, cut to fit;";
+    let records = "a call's number is its output. The records say what was so when they were \
+                   written: check the workspace before relying on one.";
 
-    let mut items = vec![Item::Thought("an early thought")];
-    items.extend((0..40).map(|ordinal| shell(ordinal, &command, Some(&done))));
-    items.push(Item::Said(&remark));
-    items.push(Item::Thought(&thought));
-
-    let text = after(5, &items).unwrap();
-    let lines: Vec<_> = text.lines().collect();
-
+    // No task in progress: only what reads the conversation.
     assert_eq!(
-        lines[0],
-        "Work for the message above before the refresh: 40 calls, the last 29 below \
-         (`read` of `/chat/5` lists them all, `read` of a call's number gives its output)."
+        refreshed(None),
+        format!(
+            "Context was refreshed: {left} `/chat/N` is turn N whole, with a line for each \
+             call; {records}"
+        )
     );
-    // The last lines of work, each within its width.
-    assert_eq!(lines.len(), 1 + WORK + 3);
-    assert!(lines[1].starts_with("  11  echo ccc"), "{}", lines[1]);
-    assert!(
-        lines[1..=WORK]
-            .iter()
-            .all(|line| line.len() <= 3 * LINE + 20)
+
+    // A task in progress: its turn as `read` takes it, and how much was
+    // done in it.
+    let one = Progress {
+        from: 7,
+        to: 7,
+        calls: 14,
+    };
+    assert_eq!(
+        refreshed(Some(&one)),
+        format!(
+            "Context was refreshed while this task was in progress: {left} `/chat/7` is the \
+             turn in progress whole, with a line for each call, 14 so far; {records}"
+        )
     );
+
+    // One that went on over more turns than the one it began in.
+    let more = Progress {
+        from: 7,
+        to: 9,
+        calls: 1,
+    };
     assert!(
-        lines[WORK].starts_with("      said: rrr"),
+        refreshed(Some(&more)).contains(
+            " `/chat/7` to `/chat/9` are the turns in progress whole, with a line for each \
+             call, 1 so far; "
+        ),
         "{}",
-        lines[WORK]
-    );
-    assert!(lines[WORK].ends_with("r…"), "{}", lines[WORK]);
-
-    // The reasoning it ended on, its end.
-    assert_eq!(lines[WORK + 1], "Last reasoning recorded:");
-    assert!(
-        lines[WORK + 2].len() <= THOUGHT,
-        "{}",
-        lines[WORK + 2].len()
-    );
-    assert!(lines[WORK + 2].ends_with("the end of the thought"));
-    assert!(!text.contains("an early thought"));
-    assert!(lines[WORK + 3].starts_with("The task continues from here. "));
-
-    // No work, no note: the message says what is asked.
-    assert_eq!(after(5, &[]), None);
-    assert_eq!(after(5, &[Item::Thought("idle")]), None);
-}
-
-#[test]
-fn what_a_refresh_writes_says_what_it_is_and_where_the_rest_is() {
-    let turns = [asked(1, "first", "one")];
-
-    assert_eq!(
-        before(&[]),
-        "Context was refreshed while this task was in progress: the earlier messages are no \
-         longer in view, and the workspace is as the work left it."
-    );
-    assert_eq!(
-        before(&turns),
-        "Context was refreshed while this task was in progress: the earlier messages are no \
-         longer in view, and the workspace is as the work left it. The conversation before \
-         the message below, replies shortened (`read` of `/chat/N` gives turn N whole):\n\n\
-         [1] user: first\n[1] assistant: one"
-    );
-    assert_eq!(
-        settled(&[]),
-        "Context was refreshed: the earlier messages are no longer in view, and the \
-         workspace is as the work left it."
-    );
-    assert_eq!(
-        settled(&turns),
-        "Context was refreshed: the earlier messages are no longer in view, and the \
-         workspace is as the work left it. The conversation so far, replies shortened \
-         (`read` of `/chat/N` gives turn N whole):\n\n\
-         [1] user: first\n[1] assistant: one\n\n\
-         The records say what was so when they were written: check the workspace before \
-         relying on one."
+        refreshed(Some(&more))
     );
 }
 
-/// What the notes say reads the rest is a parameter the shell has: a
-/// parameter that gets another name takes these texts along.
+/// What the notes say reads the rest is a parameter the shell has, and what
+/// they name is what it takes: a parameter that gets another name takes
+/// these texts along.
 #[test]
 fn the_notes_name_a_parameter_of_the_shell() {
     let mode = crate::argv::InputMode::Arg;
     let shell =
         crate::conversation::shell_schema("shell", "", 60.into(), 86_400.into(), &[], "", mode);
-    let done = ToolResult::exited(0);
-    let work = [shell_call(&done)];
+    let progress = Progress {
+        from: 2,
+        to: 3,
+        calls: 4,
+    };
 
-    for text in [WHOLE.to_owned(), after(1, &work).unwrap()] {
-        let named = text.split('`').nth(1).unwrap();
+    for note in [refreshed(None), refreshed(Some(&progress))] {
+        let mut named = note.split('`').skip(1).step_by(2);
 
+        let parameter = named.next().unwrap();
         assert!(
-            shell["parameters"]["properties"].get(named).is_some(),
-            "{named}"
+            shell["parameters"]["properties"].get(parameter).is_some(),
+            "{parameter}"
+        );
+
+        // Every other word in backticks is what the parameter takes.
+        let taken: Vec<_> = named.collect();
+        assert!(taken.len() >= 2, "{note}");
+        assert!(
+            taken
+                .iter()
+                .all(|name| *name == "/chat" || name.starts_with("/chat/")),
+            "{taken:?}"
         );
     }
 
@@ -326,8 +304,4 @@ fn the_notes_name_a_parameter_of_the_shell() {
         read.contains("`/chat`") && read.contains("`/chat/N`"),
         "{read}"
     );
-}
-
-fn shell_call(result: &ToolResult) -> Item<'_> {
-    shell(0, r#"{"command":"true"}"#, Some(result))
 }

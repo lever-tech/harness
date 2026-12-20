@@ -1,9 +1,10 @@
 //! A refresh begins the context again from the record.
 //!
-//! The log holds everything said and done, and `State::refresh` cuts it to
-//! what whoever goes on with the work needs first. No model is asked: the
-//! edit that writes it is the whole of a refresh, so it costs no request,
-//! waits for nothing and cannot fail.
+//! The log holds everything said and done, so `State::refresh` leaves the
+//! context a note of where that is and the last message somebody sent:
+//! whoever goes on with the work reads what it needs. No model is asked:
+//! the edit that writes it is the whole of a refresh, so it costs no
+//! request, waits for nothing and cannot fail.
 use super::{Effect, Machine, Now, Stage, request::RequestMode};
 use crate::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
