@@ -120,6 +120,7 @@ fn child_authority() {
             shells: Vec::new(),
             reply: reply.into(),
             model: None,
+            effort: None,
             archived: false,
         })
         .unwrap();

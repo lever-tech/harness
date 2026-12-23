@@ -330,7 +330,7 @@ impl Coordinator {
     /// allows.
     fn fresh_settings(&self) -> Option<SettingsOut> {
         let offer = self.fresh_profile()?;
-        let efforts = super::commands::efforts(offer);
+        let efforts = super::commands::efforts(&offer);
         let efforts = efforts.iter().map(|effort| effort.label().to_owned());
 
         Some(SettingsOut {
@@ -341,6 +341,7 @@ impl Coordinator {
             effort: SettingOut {
                 now: self
                     .fresh
+                    .picks
                     .effort
                     .or(offer.effort)
                     .map(|effort| effort.label().to_owned()),

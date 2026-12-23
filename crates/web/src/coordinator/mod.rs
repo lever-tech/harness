@@ -24,9 +24,8 @@ use lh_client::{
     record::Seq,
     roster::Brief,
 };
-use lh_core::model::Effort;
 use lh_core::time::Wall;
-use lh_view::{command::Command, page::Zoom};
+use lh_view::{command::Command, page::Zoom, settings::Picks};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
@@ -122,13 +121,12 @@ struct Asking {
     out: QuestionOut,
 }
 
-/// What a session not made yet is to be: its profile, its effort and where
-/// its shells run, each the owner's own while it holds nothing. What the next
-/// send makes takes all three.
+/// What a session not made yet is to be: what the person last chose to run
+/// on, and where its shells run, each the owner's own while it holds nothing.
 #[derive(Default)]
 struct Fresh {
-    profile: Option<String>,
-    effort: Option<Effort>,
+    /// Kept from one session to the next.
+    picks: Picks,
     /// Where each shell runs, under its name, as `lh --shell NAME=VALUE`
     /// gives it: the `Create` carries these.
     shells: BTreeMap<String, String>,
@@ -179,9 +177,7 @@ pub struct Coordinator {
     /// background read is made for each, and none asks the person anything.
     profiles_for: Option<u64>,
     creating: Option<u64>,
-    /// What the session the next send makes is to be: a profile and an
-    /// effort the person chose before it existed, each the default's where
-    /// none was chosen.
+    /// What the session the next send makes is to be.
     fresh: Fresh,
     /// The tag of the `Create` the choices in `fresh` went with.
     made_fresh: Option<u64>,

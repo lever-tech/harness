@@ -109,6 +109,7 @@ pub struct Request {
     pub directory: Option<PathBuf>,
     pub shells: Vec<(Option<String>, String)>,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
 }
 
 /// What a new session begins with.
@@ -130,9 +131,9 @@ pub struct Birth {
     /// its parent's `agents` entry's model, when that names one; else the
     /// model its own profile names.
     pub model: Option<String>,
-    /// The efforts a child's `agents` entry prefers, in order: the first its
-    /// model offers wins, ahead of its profile's own. A root's birth names
-    /// none; its effort is the person's choice at the session's start.
+    /// The efforts it prefers, in order: the first its model offers wins,
+    /// ahead of its profile's own. A child's are its `agents` entry's, a
+    /// root's is the one the person chose for it.
     pub effort: Option<Vec<Effort>>,
 }
 
@@ -158,6 +159,8 @@ pub enum Post {
         shells: Vec<(Option<String>, String)>,
         /// The model it runs on, as `Up::Create` carries it.
         model: Option<String>,
+        /// The effort it begins at, as `Up::Create` carries it.
+        effort: Option<Effort>,
         /// Whether the session is put away as it begins.
         archived: bool,
         reply: Sink<Result<String>>,
@@ -478,6 +481,7 @@ impl<H: Host> Registry<H> {
                 directory,
                 shells,
                 model,
+                effort,
                 archived,
                 mut reply,
             } => {
@@ -487,6 +491,7 @@ impl<H: Host> Registry<H> {
                     directory,
                     shells,
                     model,
+                    effort,
                 };
                 let made = self.create(id, start, archived);
                 let _ = reply.send(made);
@@ -739,7 +744,7 @@ impl<H: Host> Registry<H> {
             directory: start.directory,
             shells: start.shells,
             model: start.model,
-            effort: None,
+            effort: start.effort.map(|effort| vec![effort]),
         };
         self.wake(&id, Some(&birth))?;
         Ok(id)

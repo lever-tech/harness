@@ -170,6 +170,7 @@ impl Stage {
             shells: Vec::new(),
             reply: sender.into(),
             model: None,
+            effort: None,
             archived: false,
         });
 
@@ -325,6 +326,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
             shells: Vec::new(),
             reply: sender.into(),
             model: None,
+            effort: None,
             archived: false,
         });
         assert_eq!(made.recv().unwrap().unwrap(), "named");
@@ -340,6 +342,7 @@ fn mail_starts_its_session_and_a_view_of_none_is_told() {
         shells: Vec::new(),
         reply: sender.into(),
         model: None,
+        effort: None,
         archived: false,
     });
     assert!(made.recv().unwrap().is_err());

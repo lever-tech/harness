@@ -246,7 +246,8 @@ impl RegistryHost for Host {
                 config.set_effort(effort)?;
             }
         }
-        // A child's birth may carry the efforts its `agents` entry prefers:
+        // A birth may carry the efforts its maker prefers, a child's those of
+        // its `agents` entry and a root's the one the person chose:
         // the first its model offers wins, ahead of the one its profile
         // resolved to. A child already made keeps the effort it has.
         let entry = start

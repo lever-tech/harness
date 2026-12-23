@@ -361,9 +361,9 @@ pub static COMMANDS: &[Command] = &[
     ),
     named(
         "new",
-        "a new session, of a profile if one is given",
+        "a new session, on the profile and model last chosen here",
         Action::New,
-        Argument::Text,
+        Argument::None,
         &[(C, "alt+n")],
     ),
     named(

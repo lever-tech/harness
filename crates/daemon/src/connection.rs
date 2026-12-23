@@ -356,6 +356,7 @@ impl Connection {
                 directory,
                 shells,
                 model,
+                effort,
                 auto,
                 archived,
             } => self.post(Post::Create {
@@ -365,6 +366,7 @@ impl Connection {
                 directory: Some(directory.into()),
                 shells,
                 model,
+                effort,
                 archived,
                 reply: self.answer(tag, move |session| Down::Created { tag, session }),
             }),

@@ -49,6 +49,7 @@ fn every_message_up_reads_back_as_it_was() {
             directory: String::new(),
             shells: Vec::new(),
             model: Some("models/big".into()),
+            effort: None,
             archived: false,
         },
         Up::Subscribe {
@@ -337,6 +338,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         directory: "/srv".into(),
         shells: vec![(None, "/w".into()), (Some("db".into()), "/srv/db".into())],
         model: None,
+        effort: None,
         archived: false,
     };
 
@@ -357,6 +359,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         directory: "/srv".into(),
         shells: Vec::new(),
         model: None,
+        effort: None,
         archived: false,
     };
     assert_eq!(
@@ -372,6 +375,7 @@ fn a_new_session_says_where_each_of_its_shells_runs() {
         shells: Vec::new(),
         auto: false,
         model: None,
+        effort: None,
         archived: false,
     };
     assert_eq!(bare, expected);
@@ -386,6 +390,7 @@ fn a_session_put_away_as_it_begins_says_so_on_the_wire() {
         directory: "/srv".into(),
         shells: Vec::new(),
         model: None,
+        effort: None,
         archived: true,
     };
     let fork = Up::Fork {
@@ -924,7 +929,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_core::argv::{Argv, InputMode, Shell};
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 40);
+    assert_eq!(VERSION, 41);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -933,7 +938,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 40})
+        json!({"type": "hello", "version": 41})
     );
 
     let hello_some = Down::Hello {
@@ -942,7 +947,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 40, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 41, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

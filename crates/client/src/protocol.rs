@@ -61,7 +61,7 @@ pub enum Live {
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 40;
+pub const VERSION: u32 = 41;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -380,6 +380,10 @@ pub enum Up {
         /// is the profile's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// The effort it begins at: its model's own where the model does not
+        /// offer this one, and where none is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
         /// Every call is allowed and no rule is consulted in the whole tree.
         #[serde(default)]
         auto: bool,

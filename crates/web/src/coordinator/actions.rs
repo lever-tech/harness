@@ -123,17 +123,18 @@ impl Coordinator {
             self.tell_problem("a session is already being made");
             return;
         }
-        let profile = self.fresh.profile.clone().unwrap_or_default();
+        let picks = self.fresh.picks.clone();
         let shells = (self.fresh.shells.iter())
             .map(|(name, target)| (Some(name.clone()), target.clone()))
             .collect();
         self.creating = self.tagged("made", |tag| Up::Create {
             tag,
-            profile,
+            profile: picks.profile.unwrap_or_default(),
             directory: String::new(),
             shells,
             auto: false,
-            model: None,
+            model: picks.model,
+            effort: picks.effort,
             archived: false,
         });
         // A fork is tagged under `creating` too: the choices in `fresh` go

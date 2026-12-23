@@ -234,6 +234,11 @@ fn open(
         auto: invocation.has("auto"),
         program: format!("{} {}", lh_host::TITLE, lh_host::VERSION),
         status: looks.status,
+        picks: lh_view::settings::Picks::new(
+            invocation.get("profile").map(str::to_owned),
+            invocation.get("model").map(str::to_owned),
+            super::effort(invocation)?,
+        ),
         started_unix_ms: clock.wall(),
         remote: invocation.has("host"),
     };

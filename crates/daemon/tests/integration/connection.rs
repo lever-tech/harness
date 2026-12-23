@@ -110,6 +110,7 @@ impl Stage {
             directory: String::new(),
             shells: Vec::new(),
             model: None,
+            effort: None,
             archived: false,
         });
         let Down::Created { tag: 1, session } = self.down.try_recv().unwrap() else {
@@ -164,6 +165,7 @@ fn hello_is_first_and_agrees_on_version_and_client_identity() {
             directory: String::new(),
             shells: Vec::new(),
             model: None,
+            effort: None,
             archived: false,
         });
         assert!(stage.registry.host().started.is_empty());
@@ -698,6 +700,7 @@ fn reads_and_creation_reply_without_waiting_and_keep_their_tags() {
         directory: String::new(),
         shells: Vec::new(),
         model: None,
+        effort: None,
         archived: false,
     });
     let Post::Create {
@@ -789,6 +792,7 @@ fn a_connection_mirrors_a_turn_from_real_actors() {
         directory: String::new(),
         shells: Vec::new(),
         model: None,
+        effort: None,
         archived: false,
     });
     let Down::Created { session, .. } = heard(&down) else {
@@ -881,6 +885,7 @@ fn a_new_session_carries_its_directory_and_where_each_shell_runs() {
         ],
         auto: false,
         model: None,
+        effort: None,
         archived: false,
     });
 
@@ -928,6 +933,7 @@ fn attendance(attended: bool) {
         shells: Vec::new(),
         auto: false,
         model: None,
+        effort: None,
         archived: false,
     });
     assert!(matches!(
@@ -1322,6 +1328,7 @@ fn fork_and_restore_deliver_briefs_strictly_before_reply() {
         shells: Vec::new(),
         auto: false,
         model: None,
+        effort: None,
         archived: false,
     });
     let root = loop {

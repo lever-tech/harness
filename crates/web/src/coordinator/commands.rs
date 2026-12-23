@@ -105,7 +105,7 @@ impl Coordinator {
         let mut facts = match self.selected.is_some() {
             true => lh_view::acts::Facts::of(self.current_mirror(), profiles),
             false => match self.fresh_profile() {
-                Some(offer) => lh_view::acts::Facts::offer(offer, profiles),
+                Some(offer) => lh_view::acts::Facts::offer(&offer, profiles),
                 None => lh_view::acts::Facts::none(),
             },
         };
@@ -139,12 +139,12 @@ impl Coordinator {
             self.tell_problem(format!("there is no command {name}"));
             return;
         };
-        // With no session shown, a profile, an effort and where its shells
-        // run are what the session the next send makes is to be.
+        // With no session shown, a profile, a model, an effort and where its
+        // shells run are what the session the next send makes is to be.
         if self.selected.is_none()
             && matches!(
                 command.action,
-                Action::Profile | Action::Effort | Action::Shell
+                Action::Profile | Action::Model | Action::Effort | Action::Shell
             )
         {
             self.choose_fresh(command, arg);
@@ -598,7 +598,7 @@ impl Coordinator {
     fn choose_fresh(&mut self, command: &'static Command, arg: Option<String>) {
         match (command.action, arg) {
             (Action::Profile, None) => {
-                let now = self.fresh_profile().map(|offer| offer.name.clone());
+                let now = self.fresh_profile().map(|offer| offer.name);
                 let choices = self.profiles.iter().map(|offer| {
                     let profile = &offer.name;
                     let label = match now.as_ref() == Some(profile) {
@@ -615,17 +615,31 @@ impl Coordinator {
                     self.tell_problem(format!("there is no profile {profile}"));
                     return;
                 };
-                let allowed = efforts(offer);
-                let kept = self.fresh.effort.filter(|effort| allowed.contains(effort));
+                let shells = offer.shells.clone();
+                let kept = self.fresh.picks.effort;
 
-                self.fresh.effort = kept.filter(|&effort| Some(effort) != offer.effort);
-                self.fresh.profile = Some(profile);
+                self.fresh.picks.profile = Some(profile);
+
+                let allowed = self.fresh_profile().map(|offer| {
+                    kept.filter(|effort| efforts(&offer).contains(effort))
+                        .filter(|&effort| Some(effort) != offer.effort)
+                });
+                self.fresh.picks.effort = allowed.flatten();
 
                 // A shell the new profile has not got runs no command, so a
                 // where held for it is nothing to start a session with.
-                self.fresh
-                    .shells
-                    .retain(|name, _| (offer.shells.iter()).any(|shell| shell == name));
+                self.fresh.shells.retain(|name, _| shells.contains(name));
+            }
+            (Action::Model, None) => {
+                self.asking = self.models().map(|tag| (tag, command));
+            }
+            (Action::Model, Some(model)) => {
+                self.tell(match model.is_empty() {
+                    true => "the next session runs on its profile's own model".into(),
+                    false => format!("the next session runs on {model}"),
+                });
+                self.fresh.picks.model = Some(model).filter(|name| !name.is_empty());
+                self.fresh.picks.effort = None;
             }
             (Action::Effort, None) => {
                 let Some(offer) = self.fresh_profile() else {
@@ -633,10 +647,11 @@ impl Coordinator {
                 };
                 let now = self
                     .fresh
+                    .picks
                     .effort
                     .or(offer.effort)
                     .unwrap_or(Effort::Default);
-                let choices = efforts(offer).iter().map(|&effort| {
+                let choices = efforts(&offer).iter().map(|&effort| {
                     let label = match effort == now {
                         true => format!("{} · now", effort.label()),
                         false => effort.label().into(),
@@ -650,7 +665,8 @@ impl Coordinator {
                 let Some(offer) = self.fresh_profile() else {
                     return;
                 };
-                let effort = Effort::parse(&label).filter(|effort| efforts(offer).contains(effort));
+                let effort =
+                    Effort::parse(&label).filter(|effort| efforts(&offer).contains(effort));
                 let Some(effort) = effort else {
                     self.tell_problem(format!("{} takes no effort {label}", offer.name));
                     return;
@@ -658,7 +674,7 @@ impl Coordinator {
                 let default = offer.effort.unwrap_or(Effort::Default);
 
                 // The profile's own effort is what no choice gives.
-                self.fresh.effort = Some(effort).filter(|&effort| effort != default);
+                self.fresh.picks.effort = Some(effort).filter(|&effort| effort != default);
             }
             (Action::Shell, None) => {
                 if !self.fresh_shells().is_empty() {
@@ -691,9 +707,7 @@ impl Coordinator {
     /// would be of. Why there are none to name is said in the notice, since
     /// nothing held is a change nobody was told of.
     fn fresh_shells(&mut self) -> Vec<String> {
-        let read = self
-            .fresh_profile()
-            .map(|offer| (offer.name.clone(), offer.shells.clone()));
+        let read = self.fresh_profile().map(|offer| (offer.name, offer.shells));
         let Some((profile, shells)) = read else {
             self.tell_problem("not held: the profiles are not read yet");
 
@@ -706,13 +720,22 @@ impl Coordinator {
         shells
     }
 
-    /// The profile the session not made yet is to be: the one chosen, else
-    /// the owner's default, which it lists first.
-    pub(super) fn fresh_profile(&self) -> Option<&Offer> {
-        let chosen = self.fresh.profile.as_deref();
+    /// What the session not made yet is to be of: the profile chosen, else the
+    /// owner's default, which it lists first. A model chosen takes the place of
+    /// the profile's, and what it offers is said once a session runs on it.
+    pub(super) fn fresh_profile(&self) -> Option<Offer> {
+        let picks = &self.fresh.picks;
+        let chosen = picks.profile.as_deref();
         let chosen = chosen.and_then(|name| self.profiles.iter().find(|offer| offer.name == name));
+        let mut offer = chosen.or(self.profiles.first())?.clone();
 
-        chosen.or(self.profiles.first())
+        if picks.model.is_some() {
+            offer.efforts = None;
+            offer.effort = None;
+            offer.context_tokens = None;
+        }
+
+        Some(offer)
     }
 
     /// Asks the person what `command` needs: text, or one of `choices`.
@@ -785,12 +808,14 @@ impl Coordinator {
     fn set(&mut self, session: String, change: Change) {
         let deferred = change.deferred();
         let defers = self.current_mirror().runtime.defers_settings;
-        if self
-            .tagged("updated", |tag| change.into_up(session, tag))
-            .is_some()
-            && deferred
-            && defers
-        {
+        let sent = self.tagged("updated", |tag| {
+            Change::into_up(change.clone(), session.clone(), tag)
+        });
+
+        if let Some(tag) = sent {
+            self.fresh.picks.ask(tag, &session, &change);
+        }
+        if sent.is_some() && deferred && defers {
             self.tell("taken on the next request");
         }
     }

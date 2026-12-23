@@ -52,6 +52,7 @@ use lh_view::{
         },
     },
     paint, roster,
+    settings::Picks,
 };
 use std::{
     borrow::Cow,
@@ -265,6 +266,9 @@ pub struct Origin {
     pub program: String,
     /// What each side of the status bar says, in its order.
     pub status: Status,
+    /// What the client was told to run on: what a session it makes begins
+    /// with until the person chooses otherwise.
+    pub picks: Picks,
     /// The time, in milliseconds since 1970, at which the clock `handle`
     /// and `screen` are given read 0.
     pub started_unix_ms: Wall,
@@ -1506,6 +1510,7 @@ impl App {
 
             Down::Failed { tag, error } if self.creating == Some(tag) => {
                 self.creating = None;
+                self.origin.picks.forget();
                 self.tell_problem(format!("no new session: {}", error.summary));
             }
 
@@ -1591,6 +1596,7 @@ impl App {
             // known to be finished. Another client's delete is not this
             // client's to call done.
             Down::Done { tag } => {
+                self.origin.picks.answered(tag, true);
                 let mut settled_sessions = Vec::new();
                 for view in self.views() {
                     if view.sent_done(tag) {
@@ -1623,6 +1629,8 @@ impl App {
             }
 
             Down::Failed { tag, error } => {
+                self.origin.picks.answered(tag, false);
+
                 if self.upload_failed(tag, &error) {
                     return;
                 }

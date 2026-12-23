@@ -109,6 +109,8 @@ pub(super) fn create(
         directory: here()?,
         shells: super::shells(invocation)?,
         model: invocation.get("model").map(str::to_owned),
+        // `Wanted::settle` sets it, and refuses one the model does not offer.
+        effort: None,
         auto: invocation.has("auto"),
         archived,
     };

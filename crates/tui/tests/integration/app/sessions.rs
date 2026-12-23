@@ -461,13 +461,13 @@ fn a_new_session_is_made_where_the_client_stands_and_shown_once_made() {
 
     press(&mut app, control('p'));
     kind(&mut app, "new");
-    assert_eq!(enter(&mut app), [Intent::Send(Up::Profiles { tag: 3 })]);
-    kind(&mut app, "sol");
 
-    assert_eq!(enter(&mut app), [create(4, "sol")]);
+    // Nothing is asked first, however many profiles there are.
+    assert_eq!(enter(&mut app), [create(3, "")]);
+    assert_eq!(app.focus(), Focus::Composer);
 
     let made = Down::Created {
-        tag: 4,
+        tag: 3,
         session: "fresh".into(),
     };
     let sent = asked(app.handle(Occurrence::Down(made), 0));
@@ -520,61 +520,74 @@ fn create(tag: u64, profile: &str) -> Intent {
         shells: Vec::new(),
         auto: false,
         model: None,
+        effort: None,
         archived: false,
     })
 }
 
 #[test]
-fn a_new_session_is_of_a_profile_the_owner_lists_or_of_one_that_is_typed() {
-    let offered = || {
-        Occurrence::Down(Down::Profiles {
-            tag: 2,
-            profiles: vec![
-                Offer::named("sol"),
-                Offer::named("luna"),
-                Offer::named("opus"),
-            ],
-        })
-    };
-    let asked = || {
-        let mut app = following();
-        kind(&mut app, "/new");
-
-        let asks = [Intent::Send(Up::Profiles { tag: 3 })];
-        assert_eq!(press(&mut app, char(' ')), asks);
-        app
-    };
-
-    // Before the owner has said, and with nothing typed: its default.
-    let mut app = asked();
-    assert_eq!(enter(&mut app), [create(4, "")]);
-
-    // The list comes under the question, the owner's default against the
-    // query, at the foot of it.
-    let mut app = asked();
-    assert!(app.handle(offered(), 0).is_empty());
-    let screen = text(&mut app);
-    assert!(screen.find("luna").unwrap() < screen.find("sol").unwrap());
-    assert_eq!(enter(&mut app), [create(4, "sol")]);
-
-    // What is typed chooses among them, also when it was typed first.
-    let mut app = asked();
-    kind(&mut app, "lu");
-    app.handle(offered(), 0);
-    assert!(!text(&mut app).contains("opus"));
-    assert_eq!(enter(&mut app), [create(4, "luna")]);
-
-    // A profile the owner does not list is still one by its name.
-    let mut app = asked();
-    app.handle(offered(), 0);
-    kind(&mut app, "child/sol");
-    assert_eq!(enter(&mut app), [create(4, "child/sol")]);
-
-    // A list that comes when nobody asks any more changes nothing.
+fn a_new_session_begins_on_what_was_last_chosen_here() {
     let mut app = following();
-    let before = text(&mut app);
-    assert!(app.handle(offered(), 0).is_empty());
-    assert_eq!(text(&mut app), before);
+    let choose = |app: &mut App, command: &str, name: &str, taken: bool| {
+        kind(app, command);
+        press(app, char(' '));
+        kind(app, name);
+
+        let sent = enter(app);
+        let [Intent::Send(Up::Set { tag, .. })] = &sent[..] else {
+            panic!("a change, not {sent:?}");
+        };
+        let tag = *tag;
+        let answer = match taken {
+            true => Down::Done { tag },
+            false => Down::Failed {
+                tag,
+                error: lh_client::protocol::WireError {
+                    code: "UnknownProfile".into(),
+                    summary: "no such profile".into(),
+                    detail: None,
+                },
+            },
+        };
+        app.handle(Occurrence::Down(answer), 0);
+    };
+    let begun = |app: &mut App| {
+        kind(app, "/new");
+
+        let sent = enter(app);
+        let [
+            Intent::Send(Up::Create {
+                tag,
+                profile,
+                model,
+                ..
+            }),
+        ] = &sent[..]
+        else {
+            panic!("a create, not {sent:?}");
+        };
+        (*tag, profile.clone(), model.clone())
+    };
+
+    choose(&mut app, "/profile", "luna", true);
+    choose(&mut app, "/model", "opus", true);
+    // What the owner refused was no choice.
+    choose(&mut app, "/profile", "nosuch", false);
+    let (tag, profile, model) = begun(&mut app);
+    assert_eq!((profile.as_str(), model.as_deref()), ("luna", Some("opus")));
+
+    // A session it cannot make of them is not asked for the same way twice.
+    let refused = Down::Failed {
+        tag,
+        error: lh_client::protocol::WireError {
+            code: "UnknownProfile".into(),
+            summary: "no such profile".into(),
+            detail: None,
+        },
+    };
+    app.handle(Occurrence::Down(refused), 0);
+    let (_, profile, model) = begun(&mut app);
+    assert_eq!((profile.as_str(), model), ("", None));
 }
 
 #[test]
@@ -584,10 +597,9 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
     press(&mut app, control('p'));
     kind(&mut app, "new");
     enter(&mut app);
-    enter(&mut app);
 
     let failed = Down::Failed {
-        tag: 4,
+        tag: 3,
         error: lh_client::protocol::WireError::from(&lh_core::Error::new("UnknownProfile")),
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());

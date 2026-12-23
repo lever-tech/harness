@@ -9,6 +9,7 @@ use lh_client::{
     protocol::{Launch, Up},
 };
 use lh_core::{model::Effort, record::Switch};
+use std::collections::BTreeMap;
 
 /// What a client says of a session whose profile offers no shell to move.
 pub const NO_SHELL: &str = "the session has no shell";
@@ -27,7 +28,7 @@ pub fn effort_next(mirror: &Mirror) -> Effort {
 }
 
 /// One change of a session's settings, each part absent where it stays.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Change {
     pub name: Option<String>,
     pub effort: Option<Effort>,
@@ -76,6 +77,96 @@ impl Change {
             agent_effort: self.agent_effort,
             agent_max: self.agent_max,
         }
+    }
+}
+
+/// What the person last chose a session to run on, in this client: what the
+/// next session it makes begins with, each part the owner's default until one
+/// is chosen. It lives as long as the client does.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Picks {
+    pub profile: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    /// The changes sent and not answered, by tag: one the owner refuses was
+    /// no choice.
+    asked: BTreeMap<u64, Picked>,
+}
+
+/// The part of a change that is a choice of what to run on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Picked {
+    profile: Option<String>,
+    model: Option<String>,
+    effort: Option<Effort>,
+}
+
+/// The most changes kept waiting for their answer. The owner answers each, so
+/// more than a few is an owner that went, and the oldest are let go.
+const ASKED_MOST: usize = 16;
+
+impl Picks {
+    /// What the client was started with, as if it were chosen there.
+    pub fn new(profile: Option<String>, model: Option<String>, effort: Option<Effort>) -> Self {
+        Self {
+            profile,
+            model,
+            effort,
+            asked: BTreeMap::new(),
+        }
+    }
+
+    /// `change` was sent for `session` under `tag`. A child's settings are no
+    /// choice for a session of the person's own.
+    pub fn ask(&mut self, tag: u64, session: &str, change: &Change) {
+        let picked = Picked {
+            profile: change.profile.clone(),
+            model: change.model.clone(),
+            effort: change.effort,
+        };
+        let empty = picked.profile.is_none() && picked.model.is_none() && picked.effort.is_none();
+
+        if empty || session.contains('/') {
+            return;
+        }
+
+        self.asked.insert(tag, picked);
+        while self.asked.len() > ASKED_MOST {
+            self.asked.pop_first();
+        }
+    }
+
+    /// The owner answered `tag`: a change it took is what the person chose.
+    pub fn answered(&mut self, tag: u64, taken: bool) {
+        let Some(picked) = self.asked.remove(&tag).filter(|_| taken) else {
+            return;
+        };
+
+        // As the owner has it: another profile keeps the model chosen, and
+        // another of either brings its own effort where none came with it.
+        if picked.profile.is_some() || picked.model.is_some() {
+            self.effort = None;
+        }
+        if let Some(profile) = picked.profile {
+            self.profile = Some(profile).filter(|name| !name.is_empty());
+        }
+        if let Some(model) = picked.model {
+            self.model = Some(model).filter(|name| !name.is_empty());
+        }
+        if let Some(effort) = picked.effort {
+            self.effort = Some(effort);
+        }
+    }
+
+    /// The connection went: what was asked on it is not answered.
+    pub fn lose(&mut self) {
+        self.asked.clear();
+    }
+
+    /// The owner refused to make a session of these. The next one is of the
+    /// defaults, so a profile since taken out of the file stops nobody twice.
+    pub fn forget(&mut self) {
+        *self = Self::default();
     }
 }
 

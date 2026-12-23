@@ -105,6 +105,7 @@ impl Running {
                 shells: Vec::new(),
                 reply: reply.into(),
                 model: None,
+                effort: None,
                 archived: false,
             })
             .unwrap();
@@ -199,6 +200,7 @@ impl Running {
                 shells,
                 reply: reply.into(),
                 model: None,
+                effort: None,
                 archived: false,
             })
             .unwrap();

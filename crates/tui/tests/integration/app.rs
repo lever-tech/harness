@@ -43,6 +43,7 @@ fn origin() -> Origin {
                 right: vec![Phase, Profile, Model, Effort, Cache, Zoom],
             }
         },
+        picks: Default::default(),
         started_unix_ms: Wall::from_millis(10 * DAY_MS),
         remote: false,
     }

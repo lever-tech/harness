@@ -116,20 +116,13 @@ impl App {
             return;
         }
 
-        // One listed profile is no question: a session of it is the owner's
-        // default, and begins at once.
-        if command.action == Action::New && self.listed_profiles() == Some(1) {
-            self.create(String::new(), intents);
-            return;
-        }
-
         // What a command needs first, the menu asks for.
         if let Some(stage) = self.argument(command) {
             self.menus.push(stage);
 
             // The owner knows which profiles there are. Until it has said, and
             // for one it does not list, the profile is what is typed.
-            if matches!(command.action, Action::New | Action::Profile) {
+            if command.action == Action::Profile {
                 self.tag += 1;
                 intents.push(Intent::Send(Up::Profiles { tag: self.tag }));
             }
@@ -400,9 +393,9 @@ impl App {
             | Action::Profile
             | Action::Model
             | Action::Shell
-            | Action::Attach
-            | Action::New => debug_assert!(false, "handled by argument(): {action:?}"),
+            | Action::Attach => debug_assert!(false, "handled by argument(): {action:?}"),
 
+            Action::New => self.create(intents),
             Action::Paste => self.paste_clipboard(intents),
             Action::Detach => self.detach_menu(),
             Action::Recall => self.recall(),

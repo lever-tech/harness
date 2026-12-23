@@ -597,14 +597,11 @@ fn keybound_new_and_profile_request_profiles_from_the_owner() {
         ..Key::new(Code::Char(ch))
     };
 
-    assert_eq!(
-        press(&mut app, alt('n')),
-        [Intent::Send(Up::Profiles { tag: 3 })]
+    let made = press(&mut app, alt('n'));
+    assert!(
+        matches!(&made[..], [Intent::Send(Up::Create { tag: 3, .. })]),
+        "{made:?}"
     );
-    assert_eq!(app.focus(), Focus::Menu);
-    assert!(border(&mut app).starts_with("─ new ·"));
-
-    press(&mut app, Key::new(Code::Esc));
     assert_eq!(app.focus(), Focus::Composer);
 
     assert_eq!(
@@ -1210,40 +1207,6 @@ fn the_border_leaves_out_an_effort_that_cannot_change() {
     let line = border(&mut app);
     assert!(line.contains(" p "), "{line}");
     assert!(line.contains("high"), "{line}");
-}
-
-#[test]
-fn new_begins_at_once_with_the_one_profile_listed() {
-    let mut app = following();
-    profiles(&mut app, vec![Offer::named("p")]);
-
-    press(&mut app, control('p'));
-    let mut sent = Vec::new();
-    for ch in "new".chars() {
-        sent.extend(press(&mut app, char(ch)));
-    }
-    sent.extend(press(&mut app, char(' ')));
-
-    assert!(
-        matches!(&sent[..], [Intent::Send(Up::Create { profile, .. })] if profile.is_empty()),
-        "{sent:?}"
-    );
-    assert_eq!(app.focus(), Focus::Composer);
-
-    // With another to choose, the ask stands, as it always did.
-    let mut app = following();
-    profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
-    press(&mut app, control('p'));
-    for ch in "new".chars() {
-        let _ = press(&mut app, char(ch));
-    }
-    let _ = press(&mut app, char(' '));
-    assert_eq!(app.focus(), Focus::Menu);
-    assert!(
-        border(&mut app).starts_with("─ new"),
-        "{}",
-        border(&mut app)
-    );
 }
 
 #[test]

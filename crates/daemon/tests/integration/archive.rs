@@ -112,6 +112,7 @@ fn created(inbox: &Sender<Post>, id: Option<&str>) -> String {
         shells: Vec::new(),
         reply: sender.into(),
         model: None,
+        effort: None,
         archived: false,
     };
     inbox.send(create).ok().unwrap();

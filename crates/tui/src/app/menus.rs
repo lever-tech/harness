@@ -1046,13 +1046,8 @@ impl App {
             }
 
             Some(Choice::Profile(profile)) => {
-                let action = match stage.kind {
-                    StageKind::Text(action) => action,
-                    _ => Action::New,
-                };
-
                 self.menus.clear();
-                self.say(action, profile, intents);
+                self.say(Action::Profile, profile, intents);
             }
 
             Some(Choice::Model(model)) => {
@@ -1192,23 +1187,15 @@ impl App {
     /// The owner's profiles have come: the stage that asks for one lists
     /// them, under what was typed meanwhile.
     pub(super) fn offer(&mut self, profiles: Vec<String>) {
-        let asks = |stage: &&mut Stage| {
-            matches!(stage.kind, StageKind::Text(Action::New | Action::Profile))
-        };
+        let asks = |stage: &&mut Stage| matches!(stage.kind, StageKind::Text(Action::Profile));
         let Some(stage) = self.menus.iter_mut().find(asks) else {
             return;
         };
 
-        // Where the session's own profile is asked for, the one it has and any
-        // staged change waiting for the next request are said.
-        let (now, pending) = match stage.kind {
-            StageKind::Text(Action::Profile) => (
-                self.view.mirror.glance.profile.as_str(),
-                self.view.mirror.runtime.pending.profile.as_deref(),
-            ),
-            _ => ("", None),
-        };
-
+        // The one the session has, and any staged change waiting for the next
+        // request, are said.
+        let now = self.view.mirror.glance.profile.as_str();
+        let pending = self.view.mirror.runtime.pending.profile.as_deref();
         let pending = pending.filter(|&next| next != now);
         let place = (!now.is_empty())
             .then(|| profiles.iter().position(|name| name == now))
@@ -1306,9 +1293,6 @@ impl App {
 
             Action::Shell => self.launch(&text.unwrap_or_default(), intents),
 
-            // No profile is the owner's default.
-            Action::New => self.create(text.unwrap_or_default(), intents),
-
             Action::Attach => self.attach_path(text.unwrap_or_default(), intents),
 
             Action::Stats => intents.push(Intent::Stats(text.unwrap_or_default())),
@@ -1378,6 +1362,8 @@ impl App {
             self.tell("taken on the next request".into());
         }
 
+        let session = self.view.session.clone();
+        self.origin.picks.ask(self.tag + 1, &session, &change);
         self.tagged(|session, tag| change.into_up(session, tag), intents);
     }
 

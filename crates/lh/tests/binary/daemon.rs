@@ -188,6 +188,7 @@ pub(super) fn create(connection: &mut Connection, auto: bool) -> String {
             shells: Vec::new(),
             auto,
             model: None,
+            effort: None,
             archived: false,
         })
         .unwrap();

@@ -3492,12 +3492,18 @@ fn a_child_session_takes_no_model_and_is_told_so() {
 }
 
 #[test]
-fn model_with_no_session_open_says_so() {
+fn a_model_chosen_with_no_session_open_is_the_next_sessions() {
     let mut page = online();
 
-    let answer = run(&mut page, "model", None);
-    assert!(lines(&answer).is_empty());
-    assert_eq!(notice_of(&answer), "model: no session is open");
+    let asked = run(&mut page, "model", None);
+    assert_eq!(sent(&asked, "models").len(), 1);
+
+    let chosen = run(&mut page, "model", Some("opus"));
+    assert!(lines(&chosen).is_empty());
+    assert_eq!(notice_of(&chosen), "the next session runs on opus");
+
+    let made = page.act(json!({"type": "create"}));
+    assert_eq!(sent(&made, "create")[0]["model"], "opus");
 }
 
 #[test]
@@ -5544,20 +5550,18 @@ fn a_new_session_is_made_of_the_profile_and_effort_chosen_before_it() {
     assert_eq!(create[0]["profile"], "fast");
     let tag = create[0]["tag"].as_u64().unwrap();
 
-    // The effort is set on the session made before anything else is sent
-    // to it, and the next new session starts from the defaults.
+    // It goes with the making, so the session is never at another first; and
+    // the next new session begins on what was last chosen here.
+    assert_eq!(create[0]["effort"], "high");
     let answer = page.down(&Down::Created {
         tag,
         session: "made".into(),
     });
-    let set = sent(&answer, "set");
-    assert_eq!(set.len(), 1);
-    assert_eq!(set[0]["session"], "made");
-    assert_eq!(set[0]["effort"], "high");
+    assert_eq!(sent(&answer, "set").len(), 0);
 
     let answer = page.act(json!({"type": "select", "session": null}));
-    assert_eq!(answer["state"]["settings"]["profile"]["now"], "main");
-    assert_eq!(answer["state"]["settings"]["effort"]["now"], "medium");
+    assert_eq!(answer["state"]["settings"]["profile"]["now"], "fast");
+    assert_eq!(answer["state"]["settings"]["effort"]["now"], "high");
 }
 
 #[test]

@@ -108,6 +108,7 @@ impl Owner {
             profile: "default".into(),
             shells: Vec::new(),
             model: None,
+            effort: None,
             archived: false,
             reply: reply.into(),
         };

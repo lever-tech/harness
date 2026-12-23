@@ -250,7 +250,7 @@ impl App {
 
             match next {
                 Some(next) => self.turn(&next),
-                None => self.create(String::new(), intents),
+                None => self.create(intents),
             }
         }
 
@@ -279,7 +279,7 @@ impl App {
 
         match previous.or(first) {
             Some(next) => self.turn(&next),
-            None => self.create(String::new(), intents),
+            None => self.create(intents),
         }
     }
 
@@ -344,19 +344,22 @@ impl App {
         self.view.deferred.clear();
     }
 
-    /// Asks for a new session of `profile`, or of the owner's default with
-    /// none. It is shown once it is made.
-    pub(super) fn create(&mut self, profile: String, intents: &mut Vec<Intent>) {
+    /// Asks for a new session on what the person last chose here, or on the
+    /// owner's defaults. Nothing is asked first: it is shown once it is made,
+    /// and changed there like any other.
+    pub(super) fn create(&mut self, intents: &mut Vec<Intent>) {
         self.tag += 1;
         self.creating = Some(self.tag);
+        let picks = self.origin.picks.clone();
 
         intents.push(Intent::Send(Up::Create {
             tag: self.tag,
-            profile,
+            profile: picks.profile.unwrap_or_default(),
             directory: self.origin.directory.clone(),
             shells: self.origin.shells.clone(),
             auto: self.origin.auto,
-            model: None,
+            model: picks.model,
+            effort: picks.effort,
             archived: false,
         }));
     }

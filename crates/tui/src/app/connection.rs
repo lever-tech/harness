@@ -35,6 +35,7 @@ impl App {
             view.deferred.clear();
         }
         self.creating = None;
+        self.origin.picks.lose();
         // A `Done` that answers the delete asked for is gone with the
         // connection: nothing is promised about it from here.
         self.deleting = None;

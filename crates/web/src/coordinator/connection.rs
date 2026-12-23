@@ -4,7 +4,7 @@
 //! greeting the owner, taking the roster, and the way a session that leaves
 //! strands a prompt whose fate nothing can settle.
 
-use super::{Connection, Coordinator, Fresh, Hello};
+use super::{Connection, Coordinator, Hello};
 use crate::state::Recovered;
 use lh_client::{
     mirror::Pending,
@@ -15,7 +15,6 @@ use lh_core::time::Wall;
 use lh_view::{
     error_words,
     roster::{label, news},
-    settings::Change,
 };
 use std::collections::BTreeMap;
 
@@ -44,6 +43,7 @@ impl Coordinator {
         self.loadable_profile = None;
         self.loadable.clear();
         self.asking = None;
+        self.fresh.picks.lose();
         self.warming_tag = None;
         // An upload in flight on the last connection will not be answered on
         // this one: what the owner holds stays, what was arriving is gone.
@@ -298,18 +298,10 @@ impl Coordinator {
         }
         self.creating = None;
 
-        // The effort chosen before the session was is set before anything is
-        // sent to it, and the next new session starts from the defaults again.
-        let fresh = match self.made_fresh.take() == Some(tag) {
-            true => std::mem::take(&mut self.fresh),
-            false => Fresh::default(),
-        };
-        if let Some(effort) = fresh.effort {
-            let change = Change {
-                effort: Some(effort),
-                ..Change::default()
-            };
-            self.tagged("updated", |tag| change.into_up(session.clone(), tag));
+        // Where its shells run was said of this session alone. What it runs
+        // on is what the next one begins with too.
+        if self.made_fresh.take() == Some(tag) {
+            self.fresh.shells.clear();
         }
 
         // Created is the authority for a new draft or fork. It need not be in
@@ -346,7 +338,12 @@ impl Coordinator {
         let making = self.creating == Some(tag);
         if making {
             self.creating = None;
+            // A fork is made of its session, not of these.
+            if self.made_fresh.take() == Some(tag) && error.is_some() {
+                self.fresh.picks.forget();
+            }
         }
+        self.fresh.picks.answered(tag, error.is_none());
         if self.profiles_tag == Some(tag) {
             self.profiles_tag = None;
         }
