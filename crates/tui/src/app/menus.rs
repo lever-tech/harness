@@ -23,6 +23,7 @@ use lh_core::{
 };
 use lh_front::keys::{Code, Key};
 use lh_view::{
+    ask::{AgentSetting, OWN, Standing},
     command::{Action, Argument, COMMANDS, Command, Focus},
     page,
     settings::Change,
@@ -66,13 +67,6 @@ pub(super) enum StageKind {
     AgentMax,
     /// It lists staged attachments of the shown session to remove.
     Detach,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum AgentSetting {
-    Model,
-    Effort,
-    Max,
 }
 
 #[derive(Clone)]
@@ -559,42 +553,20 @@ impl App {
             (Argument::Text, _) => typed(&default_title(), ""),
 
             (Argument::Effort, _) => {
-                let now = glance.effort.unwrap_or(Effort::Default);
-                let pending = self
-                    .view
-                    .mirror
-                    .runtime
-                    .pending
-                    .effort
-                    .map(|effort| effort.unwrap_or(Effort::Default));
-                let offered = self
-                    .view
-                    .mirror
-                    .runtime
-                    .efforts
-                    .as_deref()
-                    .unwrap_or(&Effort::ALL);
-                let pending = pending.filter(|&next| next != now);
-                let items: Vec<_> = offered
-                    .iter()
-                    .copied()
-                    .map(|effort| {
-                        let aside = if effort == now {
-                            "now"
-                        } else if pending == Some(effort) {
-                            "next"
-                        } else {
-                            ""
-                        };
+                let efforts = self.here().efforts();
+                let items: Vec<_> = (efforts.iter())
+                    .map(|&(effort, standing)| {
+                        let aside = standing.word().into();
 
-                        item(effort.label(), "", aside.into(), Choice::Effort(effort))
+                        item(effort.label(), "", aside, Choice::Effort(effort))
                     })
                     .collect();
 
                 // The menu opens on what the session has now, wherever the
                 // offer stands it.
                 let mut stage = listed("effort", items);
-                if let Some(place) = offered.iter().position(|effort| *effort == now) {
+                let now = |(_, standing): &(Effort, Standing)| *standing == Standing::Now;
+                if let Some(place) = efforts.iter().position(now) {
                     stage.menu.opens_on(place);
                 }
 
@@ -682,85 +654,47 @@ impl App {
             return;
         };
         let to = point.to;
-        let draft = point.prompt().map(str::to_owned);
-        // The row the conversation is on is the row it opens on, and going
-        // there is going nowhere: where the state is no point's, the point
-        // before it is that row.
-        let on = timeline.here(at) || timeline.tip() == Some(at);
 
-        if on {
-            return self.tell("already here".into());
+        match self.here().rewind(self.tag + 1, to) {
+            Ok((up, draft)) => {
+                self.tag += 1;
+                intents.push(Intent::Send(up));
+                self.view.rewinding = draft.map(|draft| (self.tag, draft));
+            }
+            Err(said) => self.say_so(said),
         }
-        if self.view.mirror.status.is_some() {
-            return self.tell("a turn runs: go back when it ends".into());
-        }
-
-        let tag = self.tagged(|session, tag| Up::Rewind { tag, session, to }, intents);
-        self.view.rewinding = draft.map(|draft| (tag, draft));
     }
 
     /// What the grant holds of `tool`, each as it is now (or staged for the
     /// next request) and with the switch that turns its effective state the
     /// other way. Nothing held is nothing to list.
     fn held(&self, tool: Builtin) -> Option<Vec<Item<Choice>>> {
-        let held = self
-            .view
-            .mirror
-            .glance
-            .held
-            .get(&tool)
-            .filter(|held| !held.is_empty())?;
-
-        let items = held.iter().map(|name| {
-            let (effective_on, aside) = lh_view::switch_state(&self.view.mirror, tool, name);
+        let held = self.here().held(tool);
+        let items = held.into_iter().map(|(name, on, said)| {
             let switch = Switch {
                 tool,
                 name: name.clone(),
-                on: !effective_on,
+                on: !on,
             };
 
-            item(name, "", aside.into(), Choice::Switch(switch))
+            item(&name, "", said.into(), Choice::Switch(switch))
         });
+        let items: Vec<_> = items.collect();
 
-        Some(items.collect())
+        (!items.is_empty()).then_some(items)
     }
 
     /// The sub-agent settings rows: model, effort and running cap, each
     /// with what it is now, then the profiles the grant holds.
     fn agent_items(&self) -> Vec<Item<Choice>> {
-        let runtime = &self.view.mirror.runtime;
-        let model = runtime
-            .agent_model
-            .clone()
-            .unwrap_or_else(|| "profile's own".into());
-        let effort = runtime
-            .agent_effort
-            .map(|effort| effort.label().to_owned())
-            .unwrap_or_else(|| "profile's own".into());
-        let max = runtime
-            .agent_max
-            .unwrap_or_else(|| runtime.agent_max_default.unwrap_or(32))
-            .to_string();
-        let mut items = vec![
-            item(
-                "model",
-                "what sub-agents run on",
-                model,
-                Choice::AgentSetting(AgentSetting::Model),
-            ),
-            item(
-                "effort",
-                "what effort sub-agents run at",
-                effort,
-                Choice::AgentSetting(AgentSetting::Effort),
-            ),
-            item(
-                "max",
-                "how many sub-agents may run at once",
-                max,
-                Choice::AgentSetting(AgentSetting::Max),
-            ),
-        ];
+        let settings = self.here().agent_settings();
+        let mut items: Vec<_> = (settings.into_iter())
+            .map(|(setting, now)| {
+                let choice = Choice::AgentSetting(setting);
+
+                item(setting.name(), setting.about(), now, choice)
+            })
+            .collect();
         if let Some(mut held) = self.held(Builtin::Agent) {
             items.append(&mut held);
         }
@@ -791,36 +725,18 @@ impl App {
     }
 
     fn open_agent_effort(&mut self) {
-        let runtime = &self.view.mirror.runtime;
-        let now = runtime.agent_effort;
-        let pending = runtime
-            .pending
-            .agent_effort
-            .filter(|pending| *pending != now);
-        let aside = |choice: Option<Effort>| {
-            if choice == now {
-                "now"
-            } else if pending == Some(choice) {
-                "next"
-            } else {
-                ""
-            }
-        };
-        let own = item(
-            "profile's own",
-            "",
-            aside(None).into(),
-            Choice::AgentEffort(None),
-        );
-        let items = std::iter::once(own)
-            .chain(Effort::ALL.into_iter().map(|effort| {
+        let efforts = self.here().agent_efforts();
+        let items = (efforts.into_iter())
+            .map(|(effort, standing)| {
+                let name = effort.map_or(OWN, |effort| effort.label());
+
                 item(
-                    effort.label(),
+                    name,
                     "",
-                    aside(Some(effort)).into(),
-                    Choice::AgentEffort(Some(effort)),
+                    standing.word().into(),
+                    Choice::AgentEffort(effort),
                 )
-            }))
+            })
             .collect();
         let mut stage = listed("agent effort", items);
         stage.kind = StageKind::AgentEffort;
@@ -1302,19 +1218,9 @@ impl App {
     }
 
     fn say_agent_max(&mut self, text: &str, intents: &mut Vec<Intent>) {
-        let trimmed = text.trim();
-        let max = if trimmed.is_empty() {
-            None
-        } else {
-            match trimmed.parse::<u32>() {
-                Ok(max) if (1..=AGENT_MAX_LIMIT).contains(&max) => Some(max),
-                _ => {
-                    self.tell(format!(
-                        "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
-                    ));
-                    return;
-                }
-            }
+        let max = match lh_view::ask::agent_max(text) {
+            Ok(max) => max,
+            Err(said) => return self.say_so(said),
         };
         let change = Change {
             agent_max: Some(max),
@@ -1353,18 +1259,17 @@ impl App {
 
     /// Asks for the session's settings to change.
     pub(super) fn set(&mut self, change: Change, intents: &mut Vec<Intent>) {
-        // Deferred changes asked for while a request or call runs apply at the next request.
-        let deferred =
-            self.lost.is_none() && change.deferred() && self.view.mirror.runtime.defers_settings;
         // What a part of the border already says needs no notice: the notice
         // is for a change nothing on the screen shows.
-        if deferred && self.change_unshown(&change) {
-            self.tell("taken on the next request".into());
-        }
+        let unshown = self.change_unshown(&change);
+        let asked = self.here().set(self.tag + 1, change.clone());
+        let asked = asked.map(|(up, said)| (up, said.filter(|_| unshown)));
 
-        let session = self.view.session.clone();
-        self.origin.picks.ask(self.tag + 1, &session, &change);
-        self.tagged(|session, tag| change.into_up(session, tag), intents);
+        if self.ask_of(asked, intents) {
+            let session = self.view.session.clone();
+
+            self.origin.picks.ask(self.tag, &session, &change);
+        }
     }
 
     /// Whether no part of the border carries `change`: a profile and an

@@ -7,7 +7,7 @@
 //! when an answer is too large, oldest first, so that what is happening now
 //! is what a page is told.
 
-use super::{Asking, Connection, Coordinator, commands::point_at, notice::trimmed};
+use super::{Asking, Connection, Coordinator, notice::trimmed};
 use crate::{
     abi::ANSWER_MOST,
     blocks::{BLOCKS_MOST, name, project},
@@ -125,7 +125,7 @@ impl Coordinator {
         let timeline = self.current_mirror().history().timeline();
         let ids = (timeline.points().iter().enumerate())
             .filter(|(at, point)| {
-                point.prompt().is_some() && point_at(timeline, point.to) == Ok(*at)
+                point.prompt().is_some() && lh_view::ask::point_at(timeline, point.to) == Ok(*at)
             })
             .filter_map(|(_, point)| Some(format!("{}:user", point.to.checked_add(1)?)));
         // A page draws the newest blocks and no older one: a prompt past them

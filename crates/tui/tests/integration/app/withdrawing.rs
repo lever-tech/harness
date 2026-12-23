@@ -151,7 +151,7 @@ fn withdraw_without_a_connection_is_refused_locally() {
     kind(&mut app, "/withdraw");
     assert!(enter(&mut app).is_empty());
     assert!(
-        text(&mut app).contains("not withdrawn: there is no connection to lh yet"),
+        text(&mut app).contains("not withdrawn: there is no connection to lh"),
         "{}",
         text(&mut app)
     );

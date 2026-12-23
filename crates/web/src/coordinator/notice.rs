@@ -11,6 +11,7 @@
 use super::Coordinator;
 use crate::state::NoticeOut;
 use lh_core::time::Wall;
+use lh_view::ask::{Said, Severity};
 use std::collections::VecDeque;
 
 /// How long a notice stands in the status slot.
@@ -25,22 +26,11 @@ pub(super) const LOG: usize = 20;
 /// answer no page can be told whole.
 const TEXT_MOST: usize = 200;
 
-/// Whether a notice says what happened, or that it did not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Severity {
-    /// Something happened.
-    Info,
-    /// Something did not: it reads in the theme's fault.
-    Problem,
-}
-
-impl Severity {
-    /// How a page reads this severity: the word the state carries.
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Info => "info",
-            Self::Problem => "problem",
-        }
+/// How a page reads a severity: the word the state carries.
+fn name(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Info => "info",
+        Severity::Problem => "problem",
     }
 }
 
@@ -65,7 +55,7 @@ impl Notice {
     pub(super) fn said(&self, utc_offset_seconds: i32) -> NoticeOut {
         NoticeOut {
             text: self.text.clone(),
-            severity: self.severity.name(),
+            severity: name(self.severity),
             id: self.id,
             at: self.at(utc_offset_seconds),
             in_ms: Some(NOTICE_MS),
@@ -76,7 +66,7 @@ impl Notice {
     pub(super) fn kept(&self, utc_offset_seconds: i32) -> NoticeOut {
         NoticeOut {
             text: self.text.clone(),
-            severity: self.severity.name(),
+            severity: name(self.severity),
             id: self.id,
             at: self.at(utc_offset_seconds),
             in_ms: None,
@@ -158,6 +148,11 @@ impl Coordinator {
     /// Tells the person what did not happen: it reads as a problem.
     pub(super) fn tell_problem(&mut self, text: impl Into<String>) {
         self.tell_as(Severity::Problem, text.into());
+    }
+
+    /// Tells the person what a command came to.
+    pub(super) fn say_so(&mut self, said: Said) {
+        self.tell_as(said.severity, said.text);
     }
 
     /// The notice standing, as a page reads it: nothing where none is.

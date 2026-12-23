@@ -179,7 +179,7 @@ fn warm_without_a_connection_is_refused_locally() {
     kind(&mut app, "/warm");
     assert!(enter(&mut app).is_empty());
     assert!(
-        text(&mut app).contains("not warmed: there is no connection to lh yet"),
+        text(&mut app).contains("not warmed: there is no connection to lh"),
         "{}",
         text(&mut app)
     );

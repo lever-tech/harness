@@ -328,5 +328,5 @@ fn context_command_refuses_when_empty_cancelled_or_offline() {
     kind(&mut app, "/context");
     let intents = enter(&mut app);
     assert!(intents.is_empty(), "{intents:?}");
-    assert!(text(&mut app).contains("not edited: there is no connection to lh yet"));
+    assert!(text(&mut app).contains("not edited: there is no connection to lh"));
 }

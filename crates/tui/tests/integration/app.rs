@@ -745,7 +745,7 @@ fn a_lost_connection_is_asked_for_again_ever_later_and_the_draft_stays() {
     kind(&mut app, "keep me");
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("keep me"));
-    assert!(text(&mut app).contains("not sent: there is no connection to lh yet"));
+    assert!(text(&mut app).contains("not sent: there is no connection to lh"));
 
     // Each failed attempt waits twice as long, up to eight seconds.
     let mut now = 10_000;

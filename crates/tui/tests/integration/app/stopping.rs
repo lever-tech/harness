@@ -338,7 +338,7 @@ fn enter_on_empty_draft_with_queued_prompt_steers() {
     // Disconnected refuses locally.
     app.handle(Occurrence::Lost(None), 0);
     assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("not sent: there is no connection to lh yet"));
+    assert!(text(&mut app).contains("not sent: there is no connection to lh"));
 }
 
 /// Repeated Ctrl+C unwinds queued messages one by one (move to draft, then

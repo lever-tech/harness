@@ -4050,11 +4050,11 @@ fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
     page.act(json!({"type": "lost"}));
     assert_eq!(
         notice_of(&run(&mut page, "effort", Some("low"))),
-        "not updated: there is no connection"
+        "not updated: there is no connection to lh"
     );
     assert_eq!(
         notice_of(&run(&mut page, "compact", None)),
-        "not compacted: there is no connection"
+        "not compacted: there is no connection to lh"
     );
 }
 
@@ -4376,7 +4376,7 @@ fn a_prompt_of_the_transcript_rewinds_through_its_own_confirmation_only() {
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"6:user"}}"#),
     );
     assert!(running.get("ask").is_none());
-    assert_eq!(notice_of(&running), "a turn runs: rewind when it ends");
+    assert_eq!(notice_of(&running), "a turn runs: go back when it ends");
 
     let stopped = Down::Event {
         session: SESSION.into(),
@@ -4648,7 +4648,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
         &format!(r#"{{"type":"rewind","session":"{SESSION}","block":"1:user"}}"#),
     );
     assert!(refused.get("ask").is_none());
-    assert_eq!(notice_of(&refused), "a turn runs: rewind when it ends");
+    assert_eq!(notice_of(&refused), "a turn runs: go back when it ends");
 
     let stopped = Down::Event {
         session: SESSION.into(),

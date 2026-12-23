@@ -5,7 +5,7 @@
 //! follows from the state it holds, never from what a page says the owner
 //! should hear.
 
-use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, commands::point_at};
+use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror};
 use crate::{
     action::{ReviewWay, Rings},
     blocks,
@@ -18,7 +18,11 @@ use lh_client::{
 };
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_front::notify::{Need, Notify};
-use lh_view::{error_words, roster::label};
+use lh_view::{
+    ask::{Here, Said, point_at},
+    error_words,
+    roster::label,
+};
 
 impl Coordinator {
     /// Follows `session`, or nothing.
@@ -96,13 +100,45 @@ impl Coordinator {
     /// connection to send it on; `not` words what was not done.
     pub(super) fn tagged(&mut self, not: &str, up: impl FnOnce(u64) -> Up) -> Option<u64> {
         if self.connection != Connection::Online {
-            self.tell_problem(format!("not {not}: there is no connection"));
+            self.say_so(Said::offline(not));
             return None;
         }
         self.tag = self.tag.saturating_add(1);
         self.send(up(self.tag));
 
         Some(self.tag)
+    }
+
+    /// Sends what a command on the session shown came to under the next tag,
+    /// or says why it does not go. The tag is answered where it went.
+    pub(super) fn ask_of(
+        &mut self,
+        ask: impl FnOnce(Here<'_>, u64) -> Result<(Up, Option<Said>), Said>,
+    ) -> Option<u64> {
+        let tag = self.tag.saturating_add(1);
+
+        match ask(self.here(), tag) {
+            Ok((up, said)) => {
+                self.tag = tag;
+                self.send(up);
+                if let Some(said) = said {
+                    self.say_so(said);
+                }
+                Some(tag)
+            }
+            Err(said) => {
+                self.say_so(said);
+                None
+            }
+        }
+    }
+
+    /// The session shown, for a command to act on.
+    pub(super) fn here(&self) -> Here<'_> {
+        Here {
+            mirror: self.current_mirror(),
+            online: self.connection == Connection::Online,
+        }
     }
 
     /// Which profiles a new session can be of: read once for each
@@ -132,15 +168,8 @@ impl Coordinator {
         let shells = (self.fresh.shells.iter())
             .map(|(name, target)| (Some(name.clone()), target.clone()))
             .collect();
-        self.creating = self.tagged("made", |tag| Up::Create {
-            tag,
-            profile: picks.profile.unwrap_or_default(),
-            directory: String::new(),
-            shells,
-            auto: false,
-            model: picks.model,
-            effort: picks.effort,
-            archived: false,
+        self.creating = self.tagged("made", |tag| {
+            picks.create(tag, String::new(), shells, false)
         });
         // A fork is tagged under `creating` too: the choices in `fresh` go
         // to the session this tag makes, never to a fork.
@@ -152,7 +181,7 @@ impl Coordinator {
     /// answers them by it.
     pub(super) fn start_upload(&mut self, session: &str, name: &str) {
         if self.connection != Connection::Online {
-            self.tell_problem("not attached: there is no connection");
+            self.say_so(Said::offline("attached"));
             return;
         }
         if !self.briefs.contains_key(session) {
@@ -436,11 +465,11 @@ impl Coordinator {
             return;
         }
         if !self.ready() {
-            self.tell_problem("not rewound: there is no connection");
+            self.say_so(Said::offline("rewound"));
             return;
         }
         if self.current_mirror().status.is_some() {
-            self.tell("a turn runs: rewind when it ends");
+            self.tell("a turn runs: go back when it ends");
             return;
         }
 
@@ -460,9 +489,7 @@ impl Coordinator {
         let text = match text {
             Ok(text) => text,
             Err(why) => {
-                let (severity, words) = why.said();
-
-                self.tell_as(severity, words.into());
+                self.say_so(why.said());
                 return;
             }
         };
@@ -493,7 +520,7 @@ impl Coordinator {
             return;
         }
         if !self.ready() {
-            self.tell_problem("not read: there is no connection");
+            self.say_so(Said::offline("read"));
             return;
         }
         if !self.older() {

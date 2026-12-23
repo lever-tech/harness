@@ -11,6 +11,7 @@ use lh_core::policy::Approval;
 use lh_core::tool::Builtin;
 use lh_front::keys::{Code, Key};
 use lh_view::{
+    ask::Said,
     command::{Action, COMMANDS, Command, Focus, Scroll, Way},
     outline::Part,
     page::{self, lines::live::Live},
@@ -108,12 +109,10 @@ impl App {
 
         // A child runs on the model its session began with: a model is the
         // session's to choose, not an agent's.
-        if command.action == Action::Model && self.view.session.contains('/') {
-            self.tell(format!(
-                "{}: an agent goes with the session that began it",
-                self.view.session
-            ));
-            return;
+        if command.action == Action::Model
+            && let Err(said) = self.here().model()
+        {
+            return self.say_so(said);
         }
 
         // What a command needs first, the menu asks for.
@@ -425,7 +424,7 @@ impl App {
         if self.view.composer.is_empty() && !has_files {
             if !self.view.mirror.glance.queue.is_empty() {
                 if self.lost.is_some() {
-                    self.tell_problem("not sent: there is no connection to lh yet".into());
+                    self.tell_problem("not sent: there is no connection to lh".into());
                     return;
                 }
 
@@ -439,7 +438,7 @@ impl App {
             // to do.
             if self.view.mirror.runtime.can_continue {
                 if self.lost.is_some() {
-                    self.tell("not sent: there is no connection to lh yet".into());
+                    self.tell("not sent: there is no connection to lh".into());
                     return;
                 }
 
@@ -450,7 +449,7 @@ impl App {
 
         // Nobody would take it: the draft and files stay the person's.
         if self.lost.is_some() {
-            self.tell_problem("not sent: there is no connection to lh yet".into());
+            self.tell_problem("not sent: there is no connection to lh".into());
             return;
         }
 
@@ -510,20 +509,9 @@ impl App {
         }
 
         if on_transcript && !self.view.mirror.glance.queue.is_empty() {
-            if self.lost.is_some() {
-                self.tell_problem("not withdrawn: there is no connection to lh yet".into());
-                return;
-            }
-            if !self.view.withdrawing.is_empty() {
-                return;
-            }
-            if let Some(last) = self.view.mirror.glance.queue.last() {
-                let id = last.id;
-                self.view.withdrawing.insert(id);
-                intents.push(Intent::Send(Up::Withdraw {
-                    session: self.view.session.clone(),
-                    inputs: vec![id],
-                }));
+            // One at a time: each press takes one prompt back, once.
+            if self.view.withdrawing.is_empty() || self.lost.is_some() {
+                self.withdraw(intents);
             }
             return;
         }
@@ -574,7 +562,7 @@ impl App {
     /// Fetches the session's active context to edit in the person's own editor.
     fn edit_context(&mut self, intents: &mut Vec<Intent>) {
         if self.lost.is_some() {
-            self.tell_problem("not edited: there is no connection to lh yet".into());
+            self.tell_problem("not edited: there is no connection to lh".into());
             return;
         }
         if self.fetching_context.is_some() || self.applying_edit.is_some() {
@@ -594,53 +582,57 @@ impl App {
         }));
     }
 
-    /// Asks the owner to send the session's prefix so the provider keeps it cached.
+    /// Refreshes the session's context.
     fn compact(&mut self, intents: &mut Vec<Intent>) {
-        let runtime = &self.view.mirror.runtime;
+        let asked = self.here().compact(self.tag + 1);
 
-        if self.lost.is_none() && runtime.can_compact && runtime.defers_settings {
-            self.tell("compacts on the next request".into());
-        }
-
-        self.tagged(|session, tag| Up::Compact { tag, session }, intents);
+        self.ask_of(asked, intents);
     }
 
-    fn warm(&mut self, intents: &mut Vec<Intent>) {
-        if self.lost.is_some() {
-            self.tell_problem("not warmed: there is no connection to lh yet".into());
-            return;
+    /// Sends what a command came to under the next tag, or says why it does
+    /// not go. Whether it went is answered.
+    pub(super) fn ask_of(
+        &mut self,
+        asked: Result<(Up, Option<Said>), Said>,
+        intents: &mut Vec<Intent>,
+    ) -> bool {
+        match asked {
+            Ok((up, said)) => {
+                self.tag += 1;
+                intents.push(Intent::Send(up));
+                if let Some(said) = said {
+                    self.say_so(said);
+                }
+                true
+            }
+            Err(said) => {
+                self.say_so(said);
+                false
+            }
         }
-        if self.view.warming.is_some() {
-            self.tell("already warming".into());
-            return;
-        }
+    }
 
-        self.tag += 1;
-        self.view.warming = Some(self.tag);
-        intents.push(Intent::Send(Up::Warm {
-            tag: self.tag,
-            session: self.view.session.clone(),
-        }));
+    /// Asks the owner to send the session's prefix so the provider keeps it
+    /// cached.
+    fn warm(&mut self, intents: &mut Vec<Intent>) {
+        let warming = self.view.warming.is_some();
+        let asked = self.here().warm(self.tag + 1, warming);
+
+        if self.ask_of(asked.map(|up| (up, None)), intents) {
+            self.view.warming = Some(self.tag);
+        }
     }
 
     /// Takes back the newest queued prompt: the one the turn will run next
     /// is the last to have waited.
     fn withdraw(&mut self, intents: &mut Vec<Intent>) {
-        if self.lost.is_some() {
-            self.tell_problem("not withdrawn: there is no connection to lh yet".into());
-            return;
+        match self.here().withdraw() {
+            Ok((up, id)) => {
+                self.view.withdrawing.insert(id);
+                intents.push(Intent::Send(up));
+            }
+            Err(said) => self.say_so(said),
         }
-
-        let Some(id) = self.view.mirror.glance.queue.last().map(|input| input.id) else {
-            self.tell("there is no queued prompt to withdraw".into());
-            return;
-        };
-
-        self.view.withdrawing.insert(id);
-        intents.push(Intent::Send(Up::Withdraw {
-            session: self.view.session.clone(),
-            inputs: vec![id],
-        }));
     }
 
     /// Goes to the prompt after the block the screen begins with, or the

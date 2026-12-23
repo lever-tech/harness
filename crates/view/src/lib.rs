@@ -12,6 +12,7 @@
 
 pub mod acts;
 pub mod alert;
+pub mod ask;
 pub mod attachments;
 pub mod command;
 pub mod outline;

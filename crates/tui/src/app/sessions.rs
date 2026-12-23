@@ -128,11 +128,8 @@ impl App {
             return;
         };
 
-        if session.contains('/') {
-            self.tell(format!(
-                "{session}: an agent goes with the session that began it"
-            ));
-            return;
+        if let Err(said) = lh_view::ask::whole(&session) {
+            return self.say_so(said);
         }
 
         if self.holds_draft(&session) {
@@ -181,11 +178,8 @@ impl App {
             return;
         };
 
-        if session.contains('/') {
-            self.tell(format!(
-                "{session}: an agent goes with the session that began it"
-            ));
-            return;
+        if let Err(said) = lh_view::ask::whole(&session) {
+            return self.say_so(said);
         }
 
         let has_draft = self.holds_draft(&session);
@@ -350,18 +344,14 @@ impl App {
     pub(super) fn create(&mut self, intents: &mut Vec<Intent>) {
         self.tag += 1;
         self.creating = Some(self.tag);
-        let picks = self.origin.picks.clone();
+        let up = self.origin.picks.create(
+            self.tag,
+            self.origin.directory.clone(),
+            self.origin.shells.clone(),
+            self.origin.auto,
+        );
 
-        intents.push(Intent::Send(Up::Create {
-            tag: self.tag,
-            profile: picks.profile.unwrap_or_default(),
-            directory: self.origin.directory.clone(),
-            shells: self.origin.shells.clone(),
-            auto: self.origin.auto,
-            model: picks.model,
-            effort: picks.effort,
-            archived: false,
-        }));
+        intents.push(Intent::Send(up));
     }
 
     /// Asks for the session on screen to be made again beside itself. The

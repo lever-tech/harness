@@ -90,7 +90,7 @@ impl App {
             return;
         }
         if self.lost.is_some() {
-            self.tell_problem("not attached: there is no connection to lh yet".into());
+            self.tell_problem("not attached: there is no connection to lh".into());
             return;
         }
         let session = self.view.session.clone();
@@ -201,7 +201,7 @@ impl App {
         intents: &mut Vec<Intent>,
     ) {
         if self.lost.is_some() {
-            self.tell_problem("not attached: there is no connection to lh yet".into());
+            self.tell_problem("not attached: there is no connection to lh".into());
             return;
         }
         if self.orphan && session == self.view.session {

@@ -158,6 +158,27 @@ impl Picks {
         }
     }
 
+    /// Asks for a session on these, running its shells where `shells` says.
+    /// An empty `directory` is the owner's to fill.
+    pub fn create(
+        &self,
+        tag: u64,
+        directory: String,
+        shells: Vec<(Option<String>, String)>,
+        auto: bool,
+    ) -> Up {
+        Up::Create {
+            tag,
+            profile: self.profile.clone().unwrap_or_default(),
+            directory,
+            shells,
+            auto,
+            model: self.model.clone(),
+            effort: self.effort,
+            archived: false,
+        }
+    }
+
     /// The connection went: what was asked on it is not answered.
     pub fn lose(&mut self) {
         self.asked.clear();

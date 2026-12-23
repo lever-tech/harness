@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
+use super::{CHOICES_MOST, Coordinator};
 use crate::state::Ask;
 use lh_client::{
     history::Timeline,
@@ -13,12 +13,9 @@ use lh_client::{
     record::Seq,
 };
 use lh_core::tool::Builtin;
-use lh_core::{
-    model::Effort,
-    record::{AGENT_MAX_LIMIT, Switch},
-    text::prefix,
-};
+use lh_core::{model::Effort, record::Switch, text::prefix};
 use lh_view::{
+    ask::{OWN, point_at},
     command::{Action, COMMANDS, Command},
     roster::label,
     settings::Change,
@@ -163,11 +160,10 @@ impl Coordinator {
                 None => self.tell_problem("nothing runs to stop"),
             },
             (Action::Warm, _) => {
-                if self.warming_tag.is_some() {
-                    self.tell("already warming");
-                    return;
-                }
-                self.warming_tag = self.tagged("warmed", |tag| Up::Warm { tag, session });
+                let warming = self.warming_tag.is_some();
+                let asked = self.ask_of(|here, tag| here.warm(tag, warming).map(|up| (up, None)));
+
+                self.warming_tag = asked.or(self.warming_tag);
             }
             (Action::Withdraw, _) => self.withdraw(session),
 
@@ -176,7 +172,9 @@ impl Coordinator {
                 self.profiles();
                 self.asking = self.profiles_tag.map(|tag| (tag, command));
             }
-            (Action::Compact, _) => self.compact(session),
+            (Action::Compact, _) => {
+                self.ask_of(|here, tag| here.compact(tag));
+            }
             (Action::Name, None) => {
                 let text = glance.name.clone();
                 self.ask(command, Some(text.unwrap_or_default()), Vec::new());
@@ -196,13 +194,8 @@ impl Coordinator {
                 self.set(session, change);
             }
 
-            // A child runs on the model its session began with, as the
-            // terminal says; the owner refuses it too, so nothing is sent.
-            (Action::Model, _) if session.contains('/') => {
-                self.tell_problem(format!(
-                    "{session}: an agent goes with the session that began it"
-                ));
-            }
+            // Refused before the models are read, as in the terminal.
+            (Action::Model, None) if let Err(said) = self.here().model() => self.say_so(said),
             (Action::Model, None) => {
                 self.asking = self.models().map(|tag| (tag, command));
             }
@@ -215,29 +208,14 @@ impl Coordinator {
             }
 
             (Action::Effort, None) => {
-                let mirror = self.current_mirror();
-                let now = mirror.glance.effort.unwrap_or(Effort::Default);
-                let pending = mirror
-                    .runtime
-                    .pending
-                    .effort
-                    .map(|effort| effort.unwrap_or(Effort::Default))
-                    .filter(|&next| next != now);
-                let offered = mirror.runtime.efforts.as_deref().unwrap_or(&Effort::ALL);
-                let efforts: Vec<_> = offered
-                    .iter()
-                    .copied()
-                    .map(|effort| {
-                        let label = if effort == now {
-                            format!("{} · now", effort.label())
-                        } else if pending == Some(effort) {
-                            format!("{} · next", effort.label())
-                        } else {
-                            effort.label().into()
-                        };
-                        (label, effort.label().into())
-                    })
-                    .collect();
+                let efforts = self.here().efforts().into_iter();
+                let efforts = efforts.map(|(effort, standing)| {
+                    let name = effort.label();
+
+                    (row(name, standing.word()), name.to_owned())
+                });
+                let efforts = efforts.collect();
+
                 self.ask(command, None, efforts);
             }
             (Action::Effort, Some(label)) => match Effort::parse(&label) {
@@ -304,119 +282,59 @@ impl Coordinator {
                     return;
                 };
 
-                // The point must be one to go to: one the window places, that
-                // changes something, and that no turn is between. What going
-                // there puts in the draft is the person's own words, where a
-                // prompt stands there: a call's row is no prompt to send
-                // again, and the draft is left as it is.
-                let draft = {
-                    let timeline = self.current_mirror().history().timeline();
-                    match point_at(timeline, to) {
-                        Ok(at) => timeline.points()[at].prompt().map(str::to_owned),
-                        Err(why) => {
-                            let (severity, words) = why.said();
-
-                            self.tell_as(severity, words.into());
-                            return;
-                        }
-                    }
-                };
-                if self.current_mirror().status.is_some() {
-                    self.tell("a turn runs: go back when it ends");
-                    return;
-                }
-
                 // Nothing is lost by going back, so nothing is asked of a row
                 // of the palette's own, as in the terminal: it goes at once.
-                let draft = draft.unwrap_or_default();
-                let Some(tag) = self.tagged("rewound", |tag| Up::Rewind {
-                    tag,
-                    session: session.clone(),
-                    to,
-                }) else {
+                // What going there puts in the draft is the person's own
+                // words, where a prompt stands there: a call's row is no
+                // prompt to send again, and the draft is left as it is.
+                let mut draft = None;
+                let asked = self.ask_of(|here, tag| {
+                    let (up, words) = here.rewind(tag, to)?;
+                    draft = words;
+
+                    Ok((up, None))
+                });
+                let Some(tag) = asked else {
                     return;
                 };
 
                 // The prompt leaves the transcript with the rewind, and is the
                 // person's again once the session went back, and no earlier:
                 // nothing of it goes into the draft before the record says so.
-                self.rewinding = Some((tag, session, to, draft));
+                self.rewinding = Some((tag, session, to, draft.unwrap_or_default()));
                 self.tell(GOING_BACK);
             }
 
             (Action::Switch(Builtin::Agent), None) => {
-                let (model, effort, max) = {
-                    let runtime = &self.current_mirror().runtime;
-                    (
-                        runtime
-                            .agent_model
-                            .clone()
-                            .unwrap_or_else(|| "profile's own".into()),
-                        runtime
-                            .agent_effort
-                            .map(|effort| effort.label().to_owned())
-                            .unwrap_or_else(|| "profile's own".into()),
-                        runtime
-                            .agent_max
-                            .unwrap_or_else(|| runtime.agent_max_default.unwrap_or(32)),
-                    )
-                };
-                let mut choices = vec![
-                    (format!("model · {model}"), "model".to_owned()),
-                    (format!("effort · {effort}"), "effort".to_owned()),
-                    (format!("max · {max}"), "max".to_owned()),
-                ];
-                let mirror = self.current_mirror();
-                if let Some(held) = glance.held.get(&Builtin::Agent) {
-                    for name in held {
-                        let (_, now) = lh_view::switch_state(mirror, Builtin::Agent, name);
-                        choices.push((format!("{name} · {now}"), format!("toggle {name}")));
-                    }
-                }
+                let here = self.here();
+                let settings = here.agent_settings().into_iter();
+                let settings = settings
+                    .map(|(setting, now)| (row(setting.name(), &now), setting.name().to_owned()));
+                let held = here.held(Builtin::Agent).into_iter();
+                let held = held.map(|(name, _, now)| (row(&name, now), format!("toggle {name}")));
+                let choices = settings.chain(held).collect();
+
                 self.ask(command, None, choices);
             }
             (Action::Switch(Builtin::Agent), Some(arg)) => {
                 if arg == "model" {
                     self.asking = self.models().map(|tag| (tag, command));
                 } else if arg == "effort" {
-                    let (now, pending) = {
-                        let runtime = &self.current_mirror().runtime;
-                        (
-                            runtime.agent_effort,
-                            runtime
-                                .pending
-                                .agent_effort
-                                .filter(|pending| *pending != runtime.agent_effort),
-                        )
-                    };
-                    let aside = |choice: Option<Effort>| {
-                        if choice == now {
-                            "now"
-                        } else if pending == Some(choice) {
-                            "next"
-                        } else {
-                            ""
-                        }
-                    };
-                    let mut choices = vec![(
-                        format!("profile's own{}", aside(None))
-                            .trim_end()
-                            .to_owned(),
-                        "effort ".to_owned(),
-                    )];
-                    for effort in Effort::ALL {
-                        let label = match aside(Some(effort)) {
-                            "" => effort.label().to_owned(),
-                            now => format!("{} · {now}", effort.label()),
-                        };
-                        choices.push((label, format!("effort {}", effort.label())));
-                    }
-                    self.ask(command, None, choices);
+                    let efforts = self.here().agent_efforts().into_iter();
+                    let efforts = efforts.map(|(effort, standing)| {
+                        let name = effort.map(|effort| effort.label());
+                        let value = format!("effort {}", name.unwrap_or_default());
+
+                        (row(name.unwrap_or(OWN), standing.word()), value)
+                    });
+                    let efforts = efforts.collect();
+
+                    self.ask(command, None, efforts);
                 } else if arg == "max" {
                     self.ask(
                         command,
                         Some("max ".to_owned()),
-                        vec![("profile's own".to_owned(), "max ".to_owned())],
+                        vec![(OWN.to_owned(), "max ".to_owned())],
                     );
                     if let Some(ask) = self.ask.as_mut() {
                         ask.hint = Some("1 to 1024; empty for the profile's own");
@@ -445,41 +363,11 @@ impl Coordinator {
                         self.set(session, change);
                     }
                 } else if let Some(rest) = arg.strip_prefix("max ") {
-                    let rest = rest.trim();
-                    let max = if rest.is_empty() {
-                        Some(None)
-                    } else {
-                        match rest.parse::<u32>() {
-                            Ok(max) if (1..=AGENT_MAX_LIMIT).contains(&max) => Some(Some(max)),
-                            _ => {
-                                self.tell_problem(format!(
-                                    "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
-                                ));
-                                None
-                            }
-                        }
-                    };
-                    if let Some(max) = max {
-                        let change = Change {
-                            agent_max: Some(max),
-                            ..Change::default()
-                        };
-                        self.set(session, change);
-                    }
+                    self.cap_agents(session, rest);
                 } else if let Some(name) = arg.strip_prefix("toggle ") {
                     self.toggle_switch(session, Builtin::Agent, name.to_owned());
-                } else if let Ok(max) = arg.trim().parse::<u32>()
-                    && (1..=AGENT_MAX_LIMIT).contains(&max)
-                {
-                    let change = Change {
-                        agent_max: Some(Some(max)),
-                        ..Change::default()
-                    };
-                    self.set(session, change);
-                } else if arg.trim().is_empty() {
-                    self.tell_problem(format!(
-                        "not set: max must be 1 to {AGENT_MAX_LIMIT}, or empty for the profile's own"
-                    ));
+                } else if arg.trim().is_empty() || arg.trim().parse::<u32>().is_ok() {
+                    self.cap_agents(session, &arg);
                 } else {
                     let change = Change {
                         agent_model: Some(arg.trim().to_owned()),
@@ -489,17 +377,8 @@ impl Coordinator {
                 }
             }
             (Action::Switch(tool), None) => {
-                let mirror = self.current_mirror();
-                let held = glance
-                    .held
-                    .get(&tool)
-                    .into_iter()
-                    .flatten()
-                    .map(|name| {
-                        let (_, now) = lh_view::switch_state(mirror, tool, name);
-                        (format!("{name} · {now}"), name.clone())
-                    })
-                    .collect();
+                let held = self.here().held(tool).into_iter();
+                let held = held.map(|(name, _, now)| (row(&name, now), name)).collect();
                 self.ask(command, None, held);
             }
             (Action::Switch(tool), Some(name)) => {
@@ -806,17 +685,24 @@ impl Coordinator {
     /// Changes what `session` is set to, and says where a change has to wait
     /// for its next request.
     fn set(&mut self, session: String, change: Change) {
-        let deferred = change.deferred();
-        let defers = self.current_mirror().runtime.defers_settings;
-        let sent = self.tagged("updated", |tag| {
-            Change::into_up(change.clone(), session.clone(), tag)
-        });
+        let sent = self.ask_of(|here, tag| here.set(tag, change.clone()));
 
         if let Some(tag) = sent {
             self.fresh.picks.ask(tag, &session, &change);
         }
-        if sent.is_some() && deferred && defers {
-            self.tell("taken on the next request");
+    }
+
+    /// Lets as many of the session's agents run at once as `text` says.
+    fn cap_agents(&mut self, session: String, text: &str) {
+        match lh_view::ask::agent_max(text) {
+            Ok(max) => {
+                let change = Change {
+                    agent_max: Some(max),
+                    ..Change::default()
+                };
+                self.set(session, change);
+            }
+            Err(said) => self.say_so(said),
         }
     }
 
@@ -886,38 +772,17 @@ impl Coordinator {
         self.set(session.to_owned(), change);
     }
 
-    /// Refreshes the context of `session` now.
-    fn compact(&mut self, session: String) {
-        let runtime = &self.current_mirror().runtime;
-        let defers = runtime.can_compact && runtime.defers_settings;
-        if self
-            .tagged("compacted", |tag| Up::Compact { tag, session })
-            .is_some()
-            && defers
-        {
-            self.tell("compacts on the next request");
-        }
-    }
-
     /// Takes the latest queued prompt back into the draft.
     fn withdraw(&mut self, session: String) {
-        if self.connection != Connection::Online {
-            self.tell_problem("not withdrawn: there is no connection");
-            return;
+        match self.here().withdraw() {
+            Ok((up, id)) => {
+                if let Some(hot) = self.mirrors.get_mut(&session) {
+                    hot.withdrawing.insert(id);
+                }
+                self.send(up);
+            }
+            Err(said) => self.say_so(said),
         }
-        let Some(hot) = self.mirrors.get_mut(&session) else {
-            return;
-        };
-        let Some(last) = hot.mirror.glance.queue.last() else {
-            self.tell("there is no queued prompt to withdraw");
-            return;
-        };
-        let id = last.id;
-        hot.withdrawing.insert(id);
-        self.send(Up::Withdraw {
-            session,
-            inputs: vec![id],
-        });
     }
 }
 
@@ -938,60 +803,12 @@ fn cut(text: &str, most: usize) -> String {
     }
 }
 
-/// Why going to the point `to` of `timeline` is no way back, or which point
-/// that is. The palette's rows and the transcript's control keep one rule, so
-/// that neither offers a jump the other refuses.
-///
-/// Every point that names the state is asked, not the first of them alone.
-/// That is defensive: no log written today gives two points one `to` — a
-/// prompt sent where a branch ended takes that end's row rather than standing
-/// beside it — and the walk is what keeps a jump open where one was written
-/// that did.
-/// Why a point of the timeline is not one to go back to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Unplaced {
-    /// The conversation stands there already: going back changes nothing.
-    Here,
-    /// The session holds no such point, or the window cannot place it.
-    Unknown,
-}
-
-impl Unplaced {
-    /// How this refusal reads, and what it says of itself.
-    pub(super) fn said(&self) -> (Severity, &'static str) {
-        match self {
-            Self::Here => (Severity::Info, "already here"),
-            Self::Unknown => (
-                Severity::Problem,
-                "not rewound: that is no point of the session shown",
-            ),
-        }
+/// One row of a list to choose from: what it is, and how it stands now.
+fn row(name: &str, now: &str) -> String {
+    match now {
+        "" => name.to_owned(),
+        now => format!("{name} · {now}"),
     }
-}
-
-pub(super) fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, Unplaced> {
-    let mut why = Unplaced::Unknown;
-
-    for (at, point) in timeline.points().iter().enumerate() {
-        if point.to != to {
-            continue;
-        }
-        // A point the window cannot place is no state to go back to: what
-        // going there leaves is not for it to say.
-        if !timeline.placed(at) {
-            continue;
-        }
-        // The point the conversation is on changes nothing, and neither does
-        // the one on the way to it.
-        if timeline.here(at) || timeline.tip() == Some(at) {
-            why = Unplaced::Here;
-            continue;
-        }
-
-        return Ok(at);
-    }
-
-    Err(why)
 }
 
 /// The rows of the timeline, as the tree the points make: a prompt under the

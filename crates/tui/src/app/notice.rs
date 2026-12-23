@@ -2,6 +2,7 @@
 //! and the ones before it kept to be read again.
 use lh_core::time::Wall;
 use lh_front::{Line, line::Style, width::columns};
+use lh_view::ask::Severity;
 use std::collections::VecDeque;
 
 /// How long a notice stands in the status slot.
@@ -10,23 +11,10 @@ pub(super) const NOTICE_MS: u64 = 3_000;
 /// How many notices are kept to be read again.
 pub(super) const LOG: usize = 20;
 
-/// Whether a notice says what happened, or that it did not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Severity {
-    /// Something happened.
-    Info,
-    /// Something did not: it reads in the theme's fault.
-    Problem,
-}
-
-impl Severity {
+/// How a severity reads in the status slot.
+pub(super) trait Reads {
     /// This severity's role in the theme.
-    pub(super) fn style(self) -> Style {
-        match self {
-            Self::Info => Style::Notice,
-            Self::Problem => Style::Fault,
-        }
-    }
+    fn style(self) -> Style;
 
     /// `text` as the status slot holds it, `room` columns wide, ending in a
     /// mark where that cuts it: the whole of it is in the log.
@@ -34,7 +22,18 @@ impl Severity {
     /// One of the slot's columns is the space that keeps the rule filling the
     /// border off its first word, as every other piece of the row keeps one,
     /// and nothing is said where that leaves no room for a word.
-    pub(super) fn line(self, text: &str, room: usize) -> Line {
+    fn line(self, text: &str, room: usize) -> Line;
+}
+
+impl Reads for Severity {
+    fn style(self) -> Style {
+        match self {
+            Self::Info => Style::Notice,
+            Self::Problem => Style::Fault,
+        }
+    }
+
+    fn line(self, text: &str, room: usize) -> Line {
         let Some(room) = room.checked_sub(1) else {
             return Line::default();
         };

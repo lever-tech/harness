@@ -49,6 +49,7 @@ use lh_front::{
 };
 use lh_view::{
     alert,
+    ask::{Here, Said, Severity},
     command::{Action, COMMANDS, Focus, Way},
     outline::Shape,
     page::{
@@ -61,6 +62,7 @@ use lh_view::{
     paint, roster,
     settings::Picks,
 };
+use notice::Reads as _;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
@@ -735,9 +737,7 @@ impl App {
                         summary,
                     } => {
                         if self.lost.is_some() {
-                            self.tell_problem(
-                                "not edited: there is no connection to lh yet".into(),
-                            );
+                            self.tell_problem("not edited: there is no connection to lh".into());
                         } else {
                             self.tag += 1;
                             self.applying_edit = Some((self.tag, summary));
@@ -1193,18 +1193,31 @@ impl App {
     /// Tells the person what happened; `handle` gives it the occurrence's
     /// deadline.
     fn tell(&mut self, text: String) {
-        self.tell_as(notice::Severity::Info, text);
+        self.tell_as(Severity::Info, text);
     }
 
     /// Tells the person what did not happen: it reads as a problem.
     fn tell_problem(&mut self, text: String) {
-        self.tell_as(notice::Severity::Problem, text);
+        self.tell_as(Severity::Problem, text);
+    }
+
+    /// Tells the person what a command came to.
+    fn say_so(&mut self, said: Said) {
+        self.tell_as(said.severity, said.text);
+    }
+
+    /// The session on screen, for a command to act on.
+    fn here(&self) -> Here<'_> {
+        Here {
+            mirror: &self.view.mirror,
+            online: self.lost.is_none(),
+        }
     }
 
     /// Says one thing in the status slot, and keeps it in the log. A
     /// notice is text on a row, so what a terminal would take as something
     /// else is escaped once, here.
-    fn tell_as(&mut self, severity: notice::Severity, text: String) {
+    fn tell_as(&mut self, severity: Severity, text: String) {
         let said = notice::Notice {
             text: lh_front::line::safe_borrowed(&text).into_owned(),
             severity,
@@ -1247,23 +1260,21 @@ impl App {
     /// live, then a problem that is not resolved yet — a fault the session
     /// has not run past, a connection that is gone — and otherwise the keys
     /// of a sequence that waits for its next one. Nothing where none is.
-    fn saying(&self) -> Option<(notice::Severity, Cow<'_, str>)> {
+    fn saying(&self) -> Option<(Severity, Cow<'_, str>)> {
         match (&self.notice, &self.view.mirror.fault, &self.lost) {
             (Some(notice), ..) => Some((notice.severity, Cow::Borrowed(notice.text.as_str()))),
             (None, Some(fault), _) => Some((
-                notice::Severity::Problem,
+                Severity::Problem,
                 Cow::Owned(format!(
                     "fault · {}",
                     lh_front::line::safe_borrowed(&fault.summary)
                 )),
             )),
-            (None, None, Some(lost)) => {
-                Some((notice::Severity::Problem, Cow::Borrowed(lost.as_str())))
-            }
+            (None, None, Some(lost)) => Some((Severity::Problem, Cow::Borrowed(lost.as_str()))),
             (None, None, None) if !self.pending.is_empty() => {
                 let keys = self.pending.said();
 
-                Some((notice::Severity::Info, Cow::Owned(format!("{keys} …"))))
+                Some((Severity::Info, Cow::Owned(format!("{keys} …"))))
             }
             (None, None, None) => None,
         }

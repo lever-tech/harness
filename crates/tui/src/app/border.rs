@@ -2,6 +2,7 @@
 //! session, at its right what the file lists there and what the next key does,
 //! and at the very end the session's name.
 use super::App;
+use super::notice::Reads as _;
 use crate::composer_paint::left_room;
 use lh_front::{
     Line,
