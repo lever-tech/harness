@@ -6,7 +6,7 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK};
+use super::{Connection, Coordinator, Exchange, Hello, actions::page_at, commands::GOING_BACK};
 use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 impl Coordinator {
     /// Takes one line of the owner's.
-    pub(super) fn receive(&mut self, down: Down, wire_bytes: usize) -> Vec<u8> {
+    pub(super) fn receive(&mut self, down: Down, wire_bytes: usize) -> Exchange {
         self.submitted = false;
 
         // Nothing of the owner's is applied outside a connection this page

@@ -71,13 +71,17 @@ fn offered(command: &Command) -> bool {
 
 /// The palette's commands as `[name, about]` pairs, the same for every page.
 pub(crate) fn commands() -> Vec<u8> {
-    let offered: Vec<_> = COMMANDS
+    let offered: Vec<_> = listed().collect();
+
+    serde_json::to_vec(&offered).unwrap_or_default()
+}
+
+/// The same pairs as values, for a client in this process.
+pub fn listed() -> impl Iterator<Item = (&'static str, &'static str)> {
+    COMMANDS
         .iter()
         .filter(|command| offered(command))
         .map(|command| (command.name, command.about))
-        .collect();
-
-    serde_json::to_vec(&offered).unwrap_or_default()
 }
 
 impl Coordinator {

@@ -8,13 +8,13 @@ use serde::Serialize;
 
 /// One answer of the coordinator: what to send, what to show.
 #[derive(Serialize)]
-pub struct Answer<'a> {
+pub struct Answer {
     /// Lines of the owner's to send up, in order, each without a line feed.
     pub up: Vec<String>,
     pub state: State,
     /// Provisional blocks that became recorded in this exchange, by old and new id.
-    #[serde(skip_serializing_if = "<[(_, _)]>::is_empty")]
-    pub recorded: &'a [(String, String)],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recorded: Vec<(String, String)>,
     /// A send of this exchange took the draft: it is the session's now.
     pub submitted: bool,
     /// A prompt this page sent was not taken: the person has the text again.
@@ -27,13 +27,13 @@ pub struct Answer<'a> {
     /// A prompt of this page's given back to the draft: something of it was
     /// asked for again, and it is not lost by leaving it unsaid.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub returned: Option<&'a Returned>,
+    pub returned: Option<Returned>,
     /// What a command the person ran asks of them.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ask: Option<&'a Ask>,
+    pub ask: Option<Ask>,
     /// Text for the draft, at its caret.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub insert: Option<&'a str>,
+    pub insert: Option<String>,
     /// The drafts the owner holds, as they changed: one per session, this
     /// page's own save answered as much as another connection's.
     pub drafts: Vec<DraftOut>,
@@ -227,7 +227,7 @@ pub struct NoticeOut {
 }
 
 /// What a command needs before it runs: text, or one of its choices.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Ask {
     pub name: &'static str,
     /// A text field, with what it holds to begin with.
@@ -509,7 +509,7 @@ pub struct RetryOut {
 /// A prompt of this page's that was given back to the draft, and why: a
 /// queued prompt withdrawn, one the owner would not take, or a prompt a
 /// rewind took out of the transcript.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Returned {
     pub session: String,
     pub text: String,

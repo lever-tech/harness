@@ -16,7 +16,7 @@
 //! with the fact that it may have arrived, and the page's one slot is free.
 use crate::{
     action::Action,
-    state::{Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
+    state::{Answer, Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
 use lh_client::{
     mirror::{Mirror, Pending},
@@ -30,7 +30,7 @@ use lh_view::{alert::Alerts, command::Command, page::Zoom, settings::Picks};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
-pub(crate) mod commands;
+pub mod commands;
 mod connection;
 mod notice;
 mod render;
@@ -131,6 +131,13 @@ struct Fresh {
     /// Where each shell runs, under its name, as `lh --shell NAME=VALUE`
     /// gives it: the `Create` carries these.
     shells: BTreeMap<String, String>,
+}
+
+/// One exchange: what it came to, for a client in this process, and the same
+/// as the JSON a page reads, whose size is what bounded it.
+pub struct Exchange {
+    pub answer: Answer,
+    pub bytes: Vec<u8>,
 }
 
 /// One page's coordinator.
@@ -335,7 +342,7 @@ impl Coordinator {
     /// send and the state to render, as UTF-8 JSON. `None` where the bytes
     /// are not a known frame or page action. An unrecognized owner line
     /// does not apply anything, but still returns the current state.
-    pub fn take(&mut self, input: &[u8]) -> Option<Vec<u8>> {
+    pub fn take(&mut self, input: &[u8]) -> Option<Exchange> {
         let (frame, rest) = input.split_first()?;
 
         match *frame {
@@ -357,7 +364,7 @@ impl Coordinator {
     }
 
     /// Applies one decoded page action and returns the encoded JSON answer.
-    pub fn apply(&mut self, action: Action) -> Vec<u8> {
+    pub fn apply(&mut self, action: Action) -> Exchange {
         self.submitted = false;
         if action.is_intent() {
             self.notice = None;

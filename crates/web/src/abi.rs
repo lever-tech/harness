@@ -74,7 +74,7 @@ impl Engine {
     pub fn take(&mut self, len: u32) -> Option<&[u8]> {
         self.take_room(len)?;
         let answer = self.coordinator.take(&self.room)?;
-        self.frame(&answer)
+        self.frame(&answer.bytes)
     }
 
     /// Read a Markdown room without sending it to the coordinator.
