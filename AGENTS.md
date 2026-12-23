@@ -4,7 +4,7 @@
 - Tests never sleep or read the wall clock; they use the test clock.
 - Bound every buffer, request, retry, wait, and test each limit.
 - One writer per session log, and its lock is innermost. A format change bumps `record::VERSION`.
-- Old logs, by the version of lh in `Cargo.toml`: at `0.0.0` nothing is converted. From `0.1.0` lh opens the logs of every release since: a change of the log format lands with a converter from the last released format, and a test that opens a log that release wrote. A format no release carried needs none. At `1.0.0` the converters are deleted and the format no longer breaks.
+- Old logs, by the version of lh in `Cargo.toml`: at `0.0.0` nothing is converted. From `0.1.0` lh opens the logs of every release since: a change of the log format lands with a converter from the last released format, and a test that opens a log that release wrote. A format no release carried needs none. The last `0.x` release converts every old log on disk, so that `1.0.0` can delete the converters; whoever upgrades runs that release first. From `1.0.0` the format no longer breaks.
 - Credentials lh fetches never reach errors, logs, argv or child environments; children get lh's own environment whole.
 
 - Crate edges point down. The portable crates (core, wire, yaml, config, session, front, view, web) do no I/O; their `clippy.toml` enforces it.
