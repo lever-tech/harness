@@ -77,7 +77,8 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     let after: Vec<_> = app.screen(0).lines.iter().map(Line::text).collect();
     // Three rows up over the draft: the history's rows are three rows
     // higher, and one prompt on the screen is the one they answer.
-    assert_eq!(&after[3..16], &before[..13]);
+    assert_eq!(&after[3..15], &before[..12]);
+    assert!(after[15].starts_with(&before[12]), "{after:?}");
     assert_eq!(app.focus(), Focus::Composer);
     point(&mut app, MouseKind::WheelDown, 10, 0);
     assert_eq!(text(&mut app), before.join("\n"));
@@ -115,14 +116,75 @@ fn wheels_scroll_history_anywhere_on_the_page_and_request_earlier_pages() {
     assert_eq!(paging.focus(), Focus::Composer);
 }
 
+/// A click never scrolls: every row above what was pressed, and the pressed
+/// row itself, stay where they were, wherever the view stood.
+#[test]
+fn a_click_on_an_item_moves_no_row_above_it() {
+    let mut app = many_prompts();
+    let rows = |app: &mut App| -> Vec<String> {
+        let lines = app.screen(0).lines;
+        lines.iter().map(Line::text).collect()
+    };
+
+    for (step, scrolled) in [false, true].into_iter().enumerate() {
+        if scrolled {
+            point(&mut app, MouseKind::WheelUp, 3, 2);
+        }
+        for (at, row) in (0..12u16).enumerate() {
+            let before = rows(&mut app);
+            let now = 10_000 * (step as u64 + 1) + 1_000 * at as u64;
+            point_at(&mut app, 3, row, now);
+            let after = rows(&mut app);
+            let row = usize::from(row);
+
+            assert_eq!(after[..row], before[..row], "row {row}");
+        }
+    }
+}
+
+/// The way back to the end floats over the last row of the history, covering
+/// only its own columns, and is there only while the end is not in sight.
+#[test]
+fn the_way_to_the_bottom_floats_only_while_the_end_is_out_of_sight() {
+    let mut app = many_prompts();
+    let button = "↓ go to bottom";
+    let end = text(&mut app);
+    assert!(!end.contains(button));
+
+    point(&mut app, MouseKind::WheelUp, 3, 2);
+    let at = row(&mut app, button);
+    assert_eq!(at, 15, "over the last row of the history");
+    let line = app.screen(0).lines[usize::from(at)].text();
+    assert!(
+        line.starts_with("reply"),
+        "what it floats over shows: {line}"
+    );
+    let column = column_of(&line, button) as u16;
+
+    // Beside it the row is the history's; on it, a click goes to the end.
+    point_at(&mut app, 1, at, 1_000);
+    assert!(text(&mut app).contains(button));
+    point_at(&mut app, column, at, 2_000);
+    assert_eq!(text(&mut app), end);
+
+    // A question that waits takes the keys, and not the way back.
+    ask(&mut app, "waiting");
+    let end = text(&mut app);
+    point(&mut app, MouseKind::WheelUp, 3, 2);
+    let at = row(&mut app, button);
+    point_at(&mut app, column, at, 3_000);
+    assert_eq!(text(&mut app), end);
+    assert_eq!(app.focus(), Focus::Question);
+}
+
 /// A press on any head row of a foldable block folds it and keeps the keys in
-/// the draft; a plain block's head only scrolls to it; a question ignores
+/// the draft; a plain block's head scrolls nothing; a question ignores
 /// presses.
 #[test]
 fn presses_on_foldable_heads_fold_without_taking_the_keys_from_the_draft() {
     let mut app = super::folding::worked();
 
-    // A plain block has no fold: a press brings it to the top of the screen.
+    // A plain block has no fold: a press on it moves nothing.
     let begin = row(&mut app, "begin");
     point_at(&mut app, 10, begin, 0);
     assert_eq!(app.focus(), Focus::Composer);

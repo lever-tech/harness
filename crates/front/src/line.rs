@@ -467,6 +467,56 @@ impl Line {
             dim: self.dim,
         }
     }
+    /// The same row with `piece` floating over it from display column `at`:
+    /// only the columns under the piece are covered. A wide cluster the piece
+    /// covers in part shows as blanks where it is left.
+    pub fn under(&self, piece: Line, at: usize) -> Line {
+        let (text, seams) = self.seams();
+        let end = at + columns(&piece.text());
+        let width = seams.last().map_or(0, |seam| seam.column);
+
+        // The bytes kept on each side of the piece, whole clusters only.
+        let head = column_byte_before(&seams, at);
+        let tail = match end < width {
+            true => seam_to(&seams, end),
+            false => text.len(),
+        };
+        let left = at - column_at(&seams, head).min(at);
+        let right = column_at(&seams, tail).saturating_sub(end);
+
+        let mut spans = Vec::with_capacity(self.spans.len() + piece.spans.len() + 2);
+        let cut = |range: Range<usize>, spans: &mut Vec<Span>| {
+            let mut from = 0;
+            for span in &self.spans {
+                let to = from + span.text.len();
+                let low = range.start.max(from);
+                let high = range.end.min(to);
+
+                if low < high {
+                    spans.push(span.part(low - from, high - from, span.style));
+                }
+                from = to;
+            }
+        };
+
+        cut(0..head, &mut spans);
+        if left > 0 {
+            spans.push(Span::of(Style::Text, " ".repeat(left)));
+        }
+        spans.extend(piece.spans);
+        if tail < text.len() {
+            if right > 0 {
+                spans.push(Span::of(Style::Text, " ".repeat(right)));
+            }
+            cut(tail..text.len(), &mut spans);
+        }
+
+        Line {
+            spans,
+            paper: self.paper,
+            dim: self.dim,
+        }
+    }
     /// The same row with `from_col..to_col` on the selection ground.
     pub fn selected(&self, from_col: usize, to_col: usize) -> Line {
         self.restyle(from_col, to_col, Style::Selection)
@@ -749,6 +799,12 @@ fn seam_to(seams: &[Seam], column: usize) -> usize {
     let at = seams.partition_point(|seam| seam.column < column);
 
     seams[at.min(seams.len().saturating_sub(1))].byte
+}
+/// The byte the last whole cluster ending at or before a display column ends at.
+fn column_byte_before(seams: &[Seam], column: usize) -> usize {
+    let at = seams.partition_point(|seam| seam.column <= column);
+
+    seams[at.saturating_sub(1)].byte
 }
 /// The column a byte starts at, snapped down to its cluster.
 fn column_at(seams: &[Seam], byte: usize) -> usize {

@@ -28,8 +28,9 @@ impl App {
         // them — but its own rows are text like the rest: a press on one of
         // them is the selection's, so what it says can be copied whole.
         // By design, as on main: a press on the border's name does nothing while a question waits.
-        if kind == MouseKind::Press && self.focus() == Focus::Question && !self.on_panel(row.into())
-        {
+        // The way back to the end answers nothing, and stays pressable.
+        let quiet = self.on_panel(row.into()) || self.on_latest(column.into(), row.into());
+        if kind == MouseKind::Press && self.focus() == Focus::Question && !quiet {
             return;
         }
         let (column, row) = (usize::from(column), usize::from(row));

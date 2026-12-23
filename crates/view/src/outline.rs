@@ -196,19 +196,6 @@ impl<K, L> Row<K, L> {
     pub fn turning(&self) -> Option<u64> {
         self.turning
     }
-
-    /// A blank row before a sheet too short for its viewport.
-    fn blank() -> Self {
-        Self {
-            key: None,
-            part: Part::Gap,
-            glyph: Glyph::None,
-            gutter: 0,
-            parent: None,
-            lines: None,
-            turning: None,
-        }
-    }
 }
 
 impl<K: Copy, L> Clone for Row<K, L> {
@@ -253,8 +240,16 @@ fn gutter(depth: usize, marked: bool) -> usize {
 enum Scroll<K> {
     /// The last row is at the bottom, whatever is added.
     Follow,
-    /// This row is on screen row `at`, whatever changes around it.
-    Pin { key: K, part: Part, at: usize },
+    /// This row is on screen row `at`, whatever changes around it. `past`:
+    /// it keeps that row even where the history then ends above the bottom
+    /// of the screen. The rows under the end stay empty until more is said
+    /// and fills them, which is when the view follows again.
+    Pin {
+        key: K,
+        part: Part,
+        at: usize,
+        past: bool,
+    },
     /// Banner row `row` is at the top of the screen.
     Top(usize),
 }
@@ -263,8 +258,6 @@ enum Scroll<K> {
 #[derive(Clone, Copy)]
 struct Window {
     top: usize,
-    lead: usize,
-    split: usize,
     end: usize,
 }
 
@@ -284,19 +277,14 @@ pub struct Outline<K, L> {
     scroll: Scroll<K>,
     lines: BTreeMap<K, Lines<L>>,
     rows: Vec<Row<K, L>>,
-    /// The rows on screen, including the blank rows above a short sheet that
-    /// is kept at the bottom, computed once from `rows`, `height` and `scroll`.
+    /// The rows on screen, the first of them row `first` of `rows`: computed
+    /// once from `rows`, `height` and `scroll`.
     screen: Vec<Row<K, L>>,
-    /// For each screen slot, the index in `rows` it shows, or `None` for a
-    /// blank row above a short sheet. Built with `screen`, so a selection
-    /// reads the same placement the painter does.
-    screen_of: Vec<Option<usize>>,
-    /// How many banner rows `rows` begins with. A short sheet keeps them at
-    /// the top and sets its blocks at the bottom beneath them; an overflowing
-    /// sheet scrolls the banner off like any other row.
-    header: usize,
+    first: usize,
     height: usize,
     tail_space: bool,
+    /// The block a person pressed: see [`Outline::choose`].
+    chosen: Option<K>,
 }
 
 impl<K: Copy + Ord, L> Default for Outline<K, L> {
@@ -307,10 +295,10 @@ impl<K: Copy + Ord, L> Default for Outline<K, L> {
             lines: BTreeMap::new(),
             rows: Vec::new(),
             screen: Vec::new(),
-            screen_of: Vec::new(),
-            header: 0,
+            first: 0,
             height: 0,
             tail_space: false,
+            chosen: None,
         }
     }
 }
@@ -337,10 +325,20 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         {
             self.toggled.insert(to);
         }
-        if let Scroll::Pin { key, part, at } = self.scroll
+        if let Scroll::Pin {
+            key,
+            part,
+            at,
+            past,
+        } = self.scroll
             && key == from
         {
-            self.scroll = to.map_or(Scroll::Follow, |key| Scroll::Pin { key, part, at });
+            self.scroll = to.map_or(Scroll::Follow, |key| Scroll::Pin {
+                key,
+                part,
+                at,
+                past,
+            });
         }
         self.refresh_screen();
     }
@@ -377,7 +375,6 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let mut kept = BTreeMap::new();
         let mut rows = Vec::new();
 
-        self.header = header.len();
         if !header.is_empty() {
             let header: Rc<[L]> = header.into();
             for line in 0..header.len() {
@@ -514,6 +511,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.lines = kept;
         self.rows = rows;
         self.settle(held);
+        self.fill();
         self.refresh_screen();
     }
 
@@ -531,7 +529,10 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// so closing never loses the place.
     fn stand_in(&mut self, key: K, group: K, top: usize) {
         if let Scroll::Pin {
-            key: pinned, at, ..
+            key: pinned,
+            at,
+            past,
+            ..
         } = self.scroll
             && pinned == key
         {
@@ -545,6 +546,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                 key: group,
                 part: Part::Head(0),
                 at,
+                past,
             };
         }
     }
@@ -562,7 +564,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
     /// A pin on a part that went moves to the head that stands for it.
     fn settle(&mut self, held: Option<usize>) {
-        if let Scroll::Pin { key, part, at } = self.scroll
+        if let Scroll::Pin {
+            key,
+            part,
+            at,
+            past,
+        } = self.scroll
             && self.index(key, part).is_none()
         {
             let at = held.unwrap_or(at);
@@ -572,9 +579,26 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     key,
                     part: Part::Head(0),
                     at,
+                    past,
                 },
                 None => Scroll::Follow,
             };
+        }
+    }
+
+    /// Once what is said reaches the bottom again, a view that stood past the
+    /// end of the history follows it.
+    fn fill(&mut self) {
+        if let Scroll::Pin {
+            key,
+            part,
+            at,
+            past: true,
+        } = self.scroll
+            && let Some(row) = self.index(key, part)
+            && row.saturating_sub(at) <= self.last_top()
+        {
+            self.scroll = Scroll::Follow;
         }
     }
 
@@ -605,8 +629,8 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     /// The furthest a window can stand down the content rows: at the end it
-    /// keeps the tail row clear, and a sheet shorter than the screen cannot
-    /// move at all.
+    /// keeps the tail row clear, and a sheet shorter than the screen stands at
+    /// the top.
     fn last_top(&self) -> usize {
         self.rows
             .len()
@@ -620,80 +644,39 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         let top = match self.scroll {
             Scroll::Follow => most,
             Scroll::Top(row) => row.min(most),
-            Scroll::Pin { key, part, at } => {
-                let row = self.index(key, part).unwrap_or(most);
-                row.saturating_sub(at).min(most)
+            Scroll::Pin {
+                key,
+                part,
+                at,
+                past,
+            } => {
+                let top = self.index(key, part).unwrap_or(most).saturating_sub(at);
+
+                match past {
+                    true => top,
+                    false => top.min(most),
+                }
             }
         };
 
         top.min(self.rows.len())
     }
 
-    /// What a screen shows: the first row of `rows` on screen, the blank rows
-    /// above the block section of a short sheet, where those blanks are
-    /// inserted (after the banner rows), and the end row.
-    ///
-    /// A short sheet is kept at its bottom with its tail row clear: its banner
-    /// rows stay at the top and its blocks stand at the bottom beneath the
-    /// blank rows between them, so no history ends with blank space under its
-    /// last message and no scroll has anywhere to go. A sheet too tall for
-    /// the screen has no blanks above it and scrolls normally, banner and all.
+    /// What a screen shows. A sheet shorter than the screen stands at its top,
+    /// and the rows under its end are left to the painter's own fill.
     fn window(&self) -> Window {
-        let gap = self.gap();
-        let total = self.rows.len().saturating_add(gap);
-        let most = total.saturating_sub(self.height);
-
-        if self.tail_space && self.has_blocks() && total <= self.height {
-            let split = self.header.min(self.rows.len());
-
-            return Window {
-                top: 0,
-                lead: self.height - total,
-                split,
-                end: self.rows.len(),
-            };
-        }
-
-        let top = self.intended_top(most);
+        let top = self.intended_top(self.last_top());
         let end = top.saturating_add(self.height).min(self.rows.len());
 
-        Window {
-            top,
-            lead: 0,
-            split: 0,
-            end,
-        }
+        Window { top, end }
     }
 
-    /// Rebuilds the screen rows and their row indices from the one canonical
-    /// window. Rows below the screen are left to the painter's own fill.
+    /// Rebuilds the screen rows from the one canonical window.
     fn refresh_screen(&mut self) {
         let window = self.window();
-        let mut screen = Vec::new();
-        let mut screen_of = Vec::new();
 
-        if window.lead > 0 {
-            for index in 0..window.split {
-                screen.push(self.rows[index].clone());
-                screen_of.push(Some(index));
-            }
-            for _ in 0..window.lead {
-                screen.push(Row::blank());
-                screen_of.push(None);
-            }
-            for index in window.split..window.end {
-                screen.push(self.rows[index].clone());
-                screen_of.push(Some(index));
-            }
-        } else {
-            for index in window.top..window.end {
-                screen.push(self.rows[index].clone());
-                screen_of.push(Some(index));
-            }
-        }
-
-        self.screen = screen;
-        self.screen_of = screen_of;
+        self.screen = self.rows[window.top..window.end].to_vec();
+        self.first = window.top;
     }
 
     /// The first content row on screen.
@@ -703,10 +686,12 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
     /// The screen slot `index` in `rows` stands on, where it is on screen.
     pub fn screen_row(&self, index: usize) -> Option<usize> {
-        self.screen_of.iter().position(|slot| *slot == Some(index))
+        let at = index.checked_sub(self.first)?;
+
+        (at < self.screen.len()).then_some(at)
     }
 
-    /// The rows on screen, blank rows above a short sheet included.
+    /// The rows on screen.
     pub fn screen(&self) -> &[Row<K, L>] {
         &self.screen
     }
@@ -723,28 +708,68 @@ impl<K: Copy + Ord, L> Outline<K, L> {
         self.scroll == Scroll::Follow
     }
 
+    /// Whether the end of the history is on screen: there is nothing further
+    /// down to go to.
+    pub fn at_end(&self) -> bool {
+        self.top() >= self.last_top()
+    }
+
     /// Moves the rows by `lines`, down the tree when positive. At the end
-    /// it follows again. A sheet that fits has nowhere to scroll and keeps
-    /// its state, so no scroll can create blank rows under the history.
+    /// it follows again. No scroll makes blank rows under the history; one
+    /// that finds some there moves back over them.
     pub fn scroll(&mut self, lines: isize) {
-        let most = self.last_top();
-        if most == 0 {
+        let now = self.top();
+        let top = now
+            .saturating_add_signed(lines)
+            .min(self.last_top().max(now));
+        if top == now {
             return;
         }
 
-        let top = self.top().saturating_add_signed(lines).min(most);
-        if top == self.top() {
-            return;
-        }
-
-        self.pin(top, 0);
-        if top == most {
-            self.scroll = Scroll::Follow;
-        }
+        self.chosen = None;
+        self.stand(top, top, 0);
         self.refresh_screen();
     }
 
+    /// The screen row the head of `key` stands on, where it is on screen.
+    pub fn place(&self, key: K) -> Option<usize> {
+        self.screen_row(self.index(key, Part::Head(0))?)
+    }
+
+    /// Puts the head of `key` on screen row `at`: after a fold, what was
+    /// pressed is still under the pointer.
+    pub fn keep(&mut self, key: K, at: usize) {
+        if let Some(row) = self.index(key, Part::Head(0)) {
+            self.stand(row.saturating_sub(at), row, at);
+            self.refresh_screen();
+        }
+    }
+
+    /// Names the block a person pressed as the one they read, and moves
+    /// nothing. It is that until the rows are scrolled or it leaves the
+    /// screen.
+    pub fn choose(&mut self, key: K) {
+        self.chosen = Some(key);
+    }
+
+    /// Stands with content row `top` first on screen, held by `row` on screen
+    /// row `at`: following at the end exactly, and past it with blank rows
+    /// under the history.
+    fn stand(&mut self, top: usize, row: usize, at: usize) {
+        let most = self.last_top();
+        if top == most {
+            self.scroll = Scroll::Follow;
+            return;
+        }
+
+        self.pin(row, at);
+        if let Scroll::Pin { past, .. } = &mut self.scroll {
+            *past = top > most;
+        }
+    }
+
     pub fn follow(&mut self) {
+        self.chosen = None;
         self.scroll = Scroll::Follow;
         self.refresh_screen();
     }
@@ -757,15 +782,16 @@ impl<K: Copy + Ord, L> Outline<K, L> {
                     key,
                     part: row.part,
                     at,
+                    past: false,
                 },
                 None => Scroll::Top(index.saturating_sub(at)),
             };
         }
     }
 
-    /// Folds or unfolds `key`. Lay out again afterwards. While following,
-    /// the end stays in sight; otherwise what the pin holds stays on its
-    /// screen row.
+    /// Sets `key` against what it is now. Lay out again afterwards: while
+    /// following the end stays in sight, and otherwise what the pin holds
+    /// stays on its screen row.
     pub fn toggle(&mut self, key: K) {
         if !self.toggled.remove(&key) {
             self.toggled.insert(key);
@@ -800,6 +826,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// unknown key does nothing.
     pub fn show(&mut self, key: K) {
         if let Some(index) = self.index(key, Part::Head(0)) {
+            self.chosen = None;
             self.pin(index, 0);
             self.refresh_screen();
         }
@@ -809,15 +836,23 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     /// history, with the rows a page adds later coming above it. A pin
     /// would stand on the row it named; an index is what walking back needs.
     pub fn start(&mut self) {
+        self.chosen = None;
         self.scroll = Scroll::Top(0);
         self.refresh_screen();
     }
 
-    /// The block the screen begins with: the first row on screen that
+    /// The block a person pressed, while it is on screen, and otherwise the
+    /// block the screen begins with: the first row on screen that
     /// belongs to one, past any banner row and the blank row between two
     /// blocks. This is the block a person is reading, and what the verbs
     /// that act on "this one" act on.
     pub fn here(&self) -> Option<K> {
+        if let Some(key) = self.chosen
+            && self.screen().iter().any(|row| row.key == Some(key))
+        {
+            return Some(key);
+        }
+
         // A pin names the block the person asked for. Where the screen ends
         // before that row reaches the top, it is still what they asked for,
         // and the next jump must start after it.
@@ -825,6 +860,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
             key,
             part: Part::Head(0),
             at: 0,
+            ..
         } = self.scroll
             && self.index(key, Part::Head(0)).is_some()
         {

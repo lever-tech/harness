@@ -380,6 +380,9 @@ export class TranscriptView {
     // The block a tap on a phone showed the actions of, or null.
     this.touched = null;
     this.followTail = true;
+    /** The column, and the height it is held at while a click may not scroll. */
+    this.column = this.dom.blocks.parentElement;
+    this.heldHeight = null;
     this.pendingScrollTop = null;
     this.restoringScroll = false;
     this.renderedFirst = null;
@@ -430,6 +433,7 @@ export class TranscriptView {
       // Asking for the tail is the person taking the position: nothing pending wins over it.
       this.pendingScrollTop = null;
       this.followTail = true;
+      this.dropHeldView();
       this.scrollToTail();
       this.syncLatestButton();
       this.handlers.onLatest?.();
@@ -454,6 +458,7 @@ export class TranscriptView {
     this.dom.transcript.addEventListener('scroll', () => {
       // A position being restored is not the person leaving the tail.
       if (!this.restoringScroll) this.followTail = this.atTail();
+      this.releaseView();
       this.syncLatestButton();
       this.syncActiveSpineTick();
       this.handlers.onScroll();
@@ -688,14 +693,49 @@ export class TranscriptView {
    * record of the session.
    */
   restoreReading(entry) {
+    this.dropHeldView();
     this.followTail = entry ? entry.followTail : true;
     this.pendingScrollTop = entry && !entry.followTail && typeof entry.scrollTop === 'number' ? entry.scrollTop : null;
   }
 
   /**
-   * After a fold or the ledger opens or closes under the reader: one who was
-   * at the tail keeps it, since what they opened is what is newest, and the
-   * way back to it follows what now shows.
+   * Before the person opens or closes an item: nothing they click scrolls the
+   * view. The page keeps the height it needs to stand where it stands, since
+   * one that closes at the tail would end above it and be pulled down.
+   */
+  holdView() {
+    const el = this.dom.transcript;
+
+    this.heldHeight = el.scrollTop + el.clientHeight;
+    this.column.style.minHeight = `${this.heldHeight}px`;
+    this.followTail = false;
+  }
+
+  /** After it: the tail is followed only where it is still in sight. */
+  settleView() {
+    this.followTail = this.atTail();
+    this.syncLatestButton();
+  }
+
+  /** Gives back the height held under the history as the person scrolls up off it. */
+  releaseView() {
+    const el = this.dom.transcript;
+    const needed = el.scrollTop + el.clientHeight;
+
+    if (this.heldHeight === null || needed >= this.heldHeight) return;
+
+    this.heldHeight = needed;
+    this.column.style.minHeight = `${needed}px`;
+  }
+
+  dropHeldView() {
+    this.heldHeight = null;
+    this.column.style.minHeight = '';
+  }
+
+  /**
+   * After the page itself opened, closed or grew something: one who was at the
+   * tail keeps it, and the way back to it follows what now shows.
    */
   keepTail() {
     if (this.followTail) this.scrollToTail();
@@ -703,7 +743,7 @@ export class TranscriptView {
   }
 
   syncLatestButton() {
-    const label = this.questionActive ? 'review approval' : 'jump to latest';
+    const label = this.questionActive ? 'review approval' : 'go to bottom';
 
     if (this.dom.latest.getAttribute('aria-label') !== label) {
       this.dom.latest.setAttribute('aria-label', label);
@@ -1164,14 +1204,18 @@ export class TranscriptView {
       // What this fold holds stands in the page now, or no longer does: the
       // rows under it read their width again.
       this.scheduleFolds();
-      // A fold opened or closed at the tail grows or shrinks the page there.
-      this.keepTail();
       // A fold this page set is not the person's: only a change away from
       // what was applied is one, and it is theirs from then on.
-      if (details.open === entry.applied) return;
+      if (details.open === entry.applied) {
+        this.keepTail();
+        return;
+      }
+      this.settleView();
       entry.applied = details.open;
       entry.fold = { open: details.open, manual: true };
     });
+
+    summary.addEventListener('click', () => this.holdView());
 
     entry.li.append(details);
     entry.details = details;
@@ -1199,9 +1243,10 @@ export class TranscriptView {
     detail.hidden = true;
 
     line.addEventListener('click', () => {
+      this.holdView();
       detail.hidden = !detail.hidden;
       line.setAttribute('aria-expanded', String(!detail.hidden));
-      this.keepTail();
+      this.settleView();
     });
     copy.addEventListener('click', () => {
       const reply = this.replyOf(entry.li);

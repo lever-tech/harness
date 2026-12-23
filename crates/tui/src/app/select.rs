@@ -54,6 +54,8 @@ pub(super) enum Target {
     /// press lands, so a border that redraws under the button still acts on
     /// the badge that was pressed.
     Badge { of: Badge },
+    /// The way back to the end of the history, which floats over its last row.
+    Latest,
     /// A row a click does nothing on: a fact under the history, the draft's
     /// own rows, the border past its badge.
     Nothing,
@@ -202,6 +204,18 @@ impl App {
         self.pointer.drag = None;
         self.pointer.due = None;
 
+        // What floats over the last row takes the press, not the text it covers.
+        if self.on_latest(column, row) {
+            self.pointer.press = Some(Press {
+                target: Target::Latest,
+                cell: (column, row),
+                at: now_ms,
+                count,
+            });
+
+            return;
+        }
+
         // A press on a history row arms a selection. Whether it was a click,
         // a double click or a drag is not known until the button comes up.
         if row < self.view.rows {
@@ -256,6 +270,13 @@ impl App {
             }
             self.arm(column, row, count);
         }
+    }
+
+    /// Whether a surface cell is the way back to the end of the history.
+    pub(super) fn on_latest(&self, column: usize, row: usize) -> bool {
+        let button = self.latest.as_ref();
+
+        row + 1 == self.view.rows && button.is_some_and(|button| button.contains(&column))
     }
 
     /// Whether a surface row is one of the question's: the rows a fact stands
@@ -372,6 +393,13 @@ impl App {
             return;
         }
 
+        // Twice on the same cell is still the way to the end, and never a word.
+        if press.target == Target::Latest {
+            self.view.outline.follow();
+
+            return;
+        }
+
         // A drag, or a click that took a word or a row, copies what it took
         // and is gone: what was selected is not left on the screen.
         if moved || press.count > 1 {
@@ -383,7 +411,7 @@ impl App {
 
         self.pointer.drag = None;
         match press.target {
-            Target::Badge { .. } => (),
+            Target::Badge { .. } | Target::Latest => (),
             Target::Text(point) => {
                 if let Band::History {
                     key,
@@ -398,12 +426,11 @@ impl App {
         }
     }
 
-    /// One click on the head of a block: it folds when it folds, and a block
-    /// that cannot fold is what the person is reading from then on.
+    /// One click on the head of a block: it folds when it folds, and is what
+    /// the person is reading from then on. The view never scrolls to it.
     fn click_head(&mut self, key: page::Key) {
-        if !self.fold(key) {
-            self.view.outline.show(key);
-        }
+        self.fold(key);
+        self.view.outline.choose(key);
     }
 
     /// Copies what the drag selected, and says how much of it there is.

@@ -40,7 +40,7 @@ use lh_core::{
     value::Load,
 };
 use lh_front::keys::{Key, MouseKind};
-use lh_front::{Line, border::Status, line::Style};
+use lh_front::{Line, border::Status, line::Style, width::columns};
 use lh_view::{
     command::{Action, COMMANDS, Focus, Way},
     outline::Shape,
@@ -87,6 +87,9 @@ const CTRL_C_MS: u64 = 400;
 /// terminal reports no event types of its own: a held key repeats well inside
 /// this span, and a person presses again well outside it.
 const HOLD_MS: u64 = 100;
+
+/// The way back to the end of the history.
+const LATEST: &str = " ↓ go to bottom ";
 
 /// What happened, as a surface saw it.
 #[allow(clippy::large_enum_variant)]
@@ -358,6 +361,9 @@ pub struct App {
     /// The columns of the session's name on the border's row, as the last
     /// screen painted it: none where the name is cut, or no border is shown.
     name_words: Option<Range<usize>>,
+    /// The columns of the way back to the end on the last row of the history,
+    /// where the last screen showed it.
+    latest: Option<Range<usize>>,
     /// The rows of an open review on the last screen.
     review_rows: usize,
     /// The last thing said, while the status slot says it.
@@ -445,6 +451,7 @@ impl App {
             below: selection::Below::default(),
             below_top: 0,
             name_words: None,
+            latest: None,
             review_rows: 0,
             notice: None,
             notice_until: None,
@@ -964,6 +971,12 @@ impl App {
             None => line.clone(),
         };
         let mut screen: Vec<Line> = paint::paint(&self.view.outline, history, history_marks);
+        self.latest = self.latest_button(width, history);
+        if let Some(button) = &self.latest
+            && let Some(row) = screen.get_mut(history - 1)
+        {
+            *row = row.under(Line::new(Style::Selection, LATEST), button.start);
+        }
         for (at, line) in self.below.lines().enumerate() {
             screen.push(marked(self.below_top + at, line));
         }
@@ -974,6 +987,18 @@ impl App {
             lines: screen,
             caret,
         }
+    }
+
+    /// The columns of the way back to the end, floating over the last row of
+    /// the history: only while that end is off the screen.
+    fn latest_button(&self, width: usize, history: usize) -> Option<Range<usize>> {
+        let button = columns(LATEST);
+        if history == 0 || button > width || self.view.outline.at_end() {
+            return None;
+        }
+        let start = (width - button) / 2;
+
+        Some(start..start + button)
     }
 
     /// The screen as a selection reads it: the history, and the rows it last
@@ -1300,8 +1325,8 @@ impl App {
 
     /// Folds or unfolds `key` when it has a fold to give: a plain block has
     /// none. Lays out again so the next key, which may come before any
-    /// screen is shown, finds the rows the fold left, and keeps the item's
-    /// head in sight. Says whether it folded.
+    /// screen is shown, finds the rows the fold left. The item's head keeps
+    /// its screen row, so nothing above it moves. Says whether it folded.
     fn fold(&mut self, key: page::Key) -> bool {
         let blocks = self.blocks();
         let Some(block) = blocks.iter().find(|block| block.key == key) else {
@@ -1311,9 +1336,13 @@ impl App {
             return false;
         }
 
+        let place = self.view.outline.place(key);
+
         self.view.outline.toggle(key);
         self.lay();
-        self.view.outline.show(key);
+        if let Some(at) = place {
+            self.view.outline.keep(key, at);
+        }
         true
     }
 

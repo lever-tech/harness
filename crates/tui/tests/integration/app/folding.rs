@@ -249,7 +249,7 @@ fn live_reasoning_keeps_its_fold_when_recorded() {
         let thought = (app.screen(0).lines.iter())
             .position(|line| line.text().contains("thought · preview"))
             .expect("the thought on screen") as u16;
-        press_head(&mut app, thought, 0);
+        press_head(&mut app, thought, 1_000);
         assert_eq!(text(&mut app).contains("final detail"), !open);
     }
 }

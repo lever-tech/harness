@@ -330,14 +330,14 @@ fn the_banner_stays_at_the_top_of_the_scrollable_conversation() {
         ]
     );
 
-    // First message arrives: the banner is NOT replaced; it stays above a
-    // blank gap, and the short conversation sits at the bottom of the screen.
+    // First message arrives: the banner is NOT replaced, and the short
+    // conversation stands right under it, at the top of the screen.
     app.handle(recorded(0, started(1)), 0);
     app.handle(recorded(1, user("hello there")), 0);
     let after_first = rows(&mut app, 80, 12);
     assert_eq!(after_first[1], "      ▄█    ▄█  lever harness v1");
     assert_eq!(after_first[3], "  ▄█████▄█████  no mcp");
-    assert_eq!(after_first[8], "hello there");
+    assert_eq!(after_first[5], "hello there");
 
     // Conversation grows past the viewport: the banner scrolls off the top.
     let mut seq = 2;
@@ -738,7 +738,7 @@ fn the_mark_at_the_top_is_no_row_of_the_history() {
         .iter()
         .position(|line| line.contains("hello there"))
         .unwrap();
-    assert_eq!(said, 14, "{screen:#?}");
+    assert_eq!(said, 5, "{screen:#?}");
 
     app.handle(
         Occurrence::Mouse {

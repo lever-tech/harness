@@ -616,3 +616,21 @@ fn any_style_takes_the_columns_it_is_given_and_a_wide_cluster_stays_whole() {
     // Columns past the row's end add nothing.
     assert_eq!(wide.restyle(4, 9, Style::ShineEdge), wide);
 }
+
+/// What floats over a row covers its own columns and no others: the row shows
+/// on both sides of it, a cluster it halves as a blank, and a row too short to
+/// reach it is filled out to where it stands.
+#[test]
+fn a_piece_floats_over_a_row_and_covers_only_its_own_columns() {
+    let piece = || Line::new(Style::Selection, "XX");
+    let over = |text: &str, at| Line::new(Style::Text, text).under(piece(), at).text();
+
+    assert_eq!(over("abcdef", 2), "abXXef");
+    assert_eq!(over("abcdef", 0), "XXcdef");
+    assert_eq!(over("abcd", 2), "abXX");
+    assert_eq!(over("abc", 2), "abXX");
+    assert_eq!(over("a", 3), "a  XX");
+    assert_eq!(over("", 1), " XX");
+    // Both of its edges stand inside a wide cluster.
+    assert_eq!(over("中文字", 1), " XX 字");
+}

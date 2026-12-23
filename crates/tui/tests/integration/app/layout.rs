@@ -89,8 +89,10 @@ fn a_question_stands_over_the_draft_and_the_history_keeps_its_rows() {
     assert_eq!(&asked[14..16], ["allow? ls", "it lists"], "{asked:?}");
 
     // And every row above them is the history's own, in its own place: the
-    // pane took the rows the history showed at its bottom.
-    assert_eq!(&asked[..14], &quiet[..14], "no row of the history moved");
+    // pane took the rows the history showed at its bottom. The last of them
+    // stands under the way back to the end.
+    assert_eq!(&asked[..13], &quiet[..13], "no row of the history moved");
+    assert!(asked[13].starts_with(&quiet[13]), "{asked:?}");
 }
 
 /// Read whole, the request grows that pane up to the bound a header had, and
@@ -121,7 +123,8 @@ fn reading_the_whole_request_grows_the_pane_to_its_bound() {
         read[15].starts_with("… +"),
         "the pane ends in the mark of what stands beyond it: {read:?}"
     );
-    assert_eq!(&read[..7], &quiet[..7], "the history keeps its first rows");
+    assert_eq!(&read[..6], &quiet[..6], "the history keeps its first rows");
+    assert!(read[6].starts_with(&quiet[6]), "{read:?}");
 
     // Closed, the pane is what it was and the history has its rows again.
     press(&mut app, reading());
