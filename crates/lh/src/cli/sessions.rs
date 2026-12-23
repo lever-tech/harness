@@ -63,13 +63,8 @@ pub(super) fn seen(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
         })?;
     }
 
-    // The owner writes a mark in the order it was asked: its list, read
-    // after them, says which took, and which another writer had already
-    // said.
-    let briefs = resolve::watch(&mut connection)?;
-    let wrote = |(session, seq): &(String, Seq)| {
-        (briefs.iter()).any(|brief| &brief.id == session && brief.seen >= Some(*seq))
-    };
+    let marks = marks(&mut connection)?;
+    let wrote = |(session, seq): &(String, Seq)| marks.get(session) >= Some(seq);
     let marked: Vec<&str> = (chosen.iter())
         .filter(|chosen| wrote(chosen))
         .map(|(session, _)| session.as_str())
@@ -90,6 +85,37 @@ pub(super) fn seen(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     Err(Error::new("SessionNotSeen")
         .with(Fact::Detail("sessions", missed.join(", ")))
         .with(Fact::Reason(why.into())))
+}
+
+/// The marks the owner has written since `connection` began to watch its
+/// list, by session. The owner answers in the order it was asked, so by the
+/// time it answers one more request it has told of every mark asked for
+/// before. The list is not asked for again: the watch goes on, and the news of
+/// one session would be taken for the whole of it.
+fn marks(connection: &mut Connection) -> Result<BTreeMap<String, Seq>> {
+    let mut marks = BTreeMap::new();
+
+    let heard = |down: &Down| {
+        if let Down::Briefs { briefs } = down {
+            let seen = briefs
+                .iter()
+                .filter_map(|brief| Some((brief.id.clone(), brief.seen?)));
+
+            marks.extend(seen);
+        }
+
+        Ok(())
+    };
+    // What it answers is nothing to this command, a refusal included.
+    let answered = |down| match down {
+        Down::Models { tag: ASKED, .. } | Down::Failed { tag: ASKED, .. } => Some(Ok(())),
+        _ => None,
+    };
+    let last = Up::Models { tag: ASKED };
+
+    resolve::ask(connection, &last, Some(client::WAIT), heard, answered)?;
+
+    Ok(marks)
 }
 
 /// `restore`: brings back a session that was put away. No list holds it,

@@ -258,19 +258,15 @@ fn a_profile_with_no_shell_offers_no_tool() {
     );
 }
 
-/// No `shell` is set, so the shipped default, bash, runs commands: dash would
-/// read the command as one of its own options, and only bash sets
-/// `BASH_VERSION`, where another shell prints an empty line.
+/// No `shells` is set, so the shipped default, `/bin/sh -c`, runs commands,
+/// whichever shell a machine has there: `$0` is the name it was started by.
+/// It would read a leading dash as one of its own options.
 #[test]
-fn the_shipped_default_shell_is_bash_and_rejects_a_leading_dash() {
-    if lh_testkit::bash().is_none() {
-        eprintln!("skipped: bash not on PATH, so the default cannot run");
-        return;
-    }
+fn the_shipped_default_shell_is_bin_sh_and_rejects_a_leading_dash() {
     let tmp = lh_testkit::tempdir();
     let calls = json!([
         call(0, "one", "-n x"),
-        call(1, "two", r#"echo "${BASH_VERSION:+bash}""#)
+        call(1, "two", r#"echo "$0""#)
     ]);
     let peer = Peer::start(vec![response(&chat(Some(calls))), response(&chat(None))]);
     let mut profile = lh_testkit::profile("fixture", &peer.url);
@@ -283,7 +279,7 @@ fn the_shipped_default_shell_is_bash_and_rejects_a_leading_dash() {
     let said = tool_result(&requests[1], "one");
     let refused = "not run: a command must not start with \"-\"";
     assert!(said.starts_with(refused), "{said}");
-    assert_eq!(tool_result(&requests[1], "two"), "exit 0\n\nbash\n");
+    assert_eq!(tool_result(&requests[1], "two"), "exit 0\n\n/bin/sh\n");
 }
 #[test]
 fn proxy_variables_count_only_with_proxy_env() {

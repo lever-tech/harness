@@ -297,9 +297,6 @@ fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
     use std::os::fd::AsRawFd;
     use std::{io::Read, os::fd::OwnedFd, process::Stdio};
 
-    let _forking = super::FORKING
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = tempdir();
     // On Linux the help fits in a pipe's default capacity, so the writer
     // could finish before the reader closes. A small pipe makes the close
@@ -317,11 +314,12 @@ fn config_help_is_quiet_when_its_reader_closes_after_the_first_line() {
         .stdout(Stdio::from(OwnedFd::from(writer)))
         .stderr(Stdio::piped());
     let mut child = lh_testkit::spawn(&mut command).unwrap();
-    let first = lh_testkit::joined(std::thread::spawn(move || {
+    let (first, stdout) = lh_testkit::joined(std::thread::spawn(move || {
         let mut line = [0; b"# Configuring lh\n".len()];
         stdout.read_exact(&mut line).unwrap();
-        line
+        (line, stdout)
     }));
+    lh_testkit::close(stdout);
     assert_eq!(&first, b"# Configuring lh\n");
     assert_eq!(lh_testkit::exited(&mut child), Some(1));
     let mut stderr = String::new();

@@ -176,7 +176,7 @@ pub(super) const BUNDLED: &[Asset] = &[
         "application/wasm",
         include_bytes!(env!(
             "LH_WEB_WASM",
-            "use mk build-web to compile and embed the browser module"
+            "run `sh scripts/web-wasm \"$PWD/target\"` and set LH_WEB_WASM to the lh_web.wasm it builds"
         )),
     ),
 ];

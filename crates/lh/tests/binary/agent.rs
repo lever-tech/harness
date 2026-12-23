@@ -80,9 +80,7 @@ fn stdout(output: &Output) -> String {
 fn config_of(dir: &Path) -> Value {
     serde_json::from_slice(&read(dir, "config")).unwrap()
 }
-/// Claude needs a reply limit, so fixtures that set none get one. Commands run
-/// through the POSIX shell, so these tests run on a machine without bash: the
-/// shipped default, bash, is one test's subject, not every fixture's.
+/// Claude needs a reply limit, so fixtures that set none get one.
 fn configure(dir: &Path, profile: Value) {
     configure_with(dir, profile, None);
 }

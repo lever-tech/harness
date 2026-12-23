@@ -367,13 +367,14 @@ fn message(
     if cancel::CANCELLED.load(Ordering::Acquire) && !cancel::requested() {
         return Ok(Keep::End(130));
     }
-    if mine.untold() && (cancel::requested() || mine.stopping) {
-        if cancel::requested() {
-            *printing = false;
-        }
-        if !ask_stop(invocation, mine, link, session)? && cancel::requested() {
-            return Ok(Keep::End(130));
-        }
+    // What the stop brings is still printed, the turn's end with it: only an
+    // output that takes no more ends that.
+    if mine.untold()
+        && (cancel::requested() || mine.stopping)
+        && !ask_stop(invocation, mine, link, session)?
+        && cancel::requested()
+    {
+        return Ok(Keep::End(130));
     }
 
     if flags.json && *printing {

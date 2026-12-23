@@ -408,8 +408,6 @@ fn started_with(root: &std::path::Path, listener: std::os::fd::RawFd) -> lh_test
         });
     }
 
-    let _forking = crate::FORKING.read();
-
     lh_testkit::spawn(&mut command).unwrap()
 }
 

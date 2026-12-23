@@ -3,7 +3,8 @@
 - Tests are offline, never contact a real provider.
 - Tests never sleep or read the wall clock; they use the test clock.
 - Bound every buffer, request, retry, wait, and test each limit.
-- One writer per session log, and its lock is innermost. A format change bumps `session::VERSION`, with no converters.
+- One writer per session log, and its lock is innermost. A format change bumps `record::VERSION`.
+- Old logs, by the version of lh in `Cargo.toml`: at `0.0.0` nothing is converted. From `0.1.0` lh opens the logs of every release since: a change of the log format lands with a converter from the last released format, and a test that opens a log that release wrote. A format no release carried needs none. At `1.0.0` the converters are deleted and the format no longer breaks.
 - Credentials lh fetches never reach errors, logs, argv or child environments; children get lh's own environment whole.
 
 - Crate edges point down. The portable crates (core, wire, yaml, config, session, front, view, web) do no I/O; their `clippy.toml` enforces it.
@@ -31,5 +32,9 @@
 
 ## Working here
 
+- There is no CI: these checks are the only ones, and whoever makes the change runs them.
+- While editing: `nix develop -c cargo clippy --offline --locked --workspace --all-targets -- -D warnings` and `nix develop -c cargo test --offline --locked --workspace`.
+- Before a change lands on `main`: `nix flake check` passes, whole. It adds formatting, the browser build, the JS and Python tests, and a sandbox with none of this machine's programs. A test that fails once in many runs is a failure to explain, never one to run again.
+- The desktop app is outside that gate: a change under `desktop/` also builds with `nix develop .#desktop -c cargo build --manifest-path desktop/src-tauri/Cargo.toml`.
 - The flake reads only git-tracked files: `git add -N` every new file before a `nix build` or `nix run`, or the build the owner runs (`nix run .# -- serve`) fails while yours passed.
 - Search with `rg`: it skips `target/` and what `.gitignore` names, where `grep -r` walks every build artifact.

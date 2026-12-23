@@ -168,7 +168,8 @@
       });
 
       # Checks are derivations: content-hashed and cached in the store.
-      # `nix flake check` runs them all: the one command CI needs.
+      # `nix flake check` runs them all: the gate a change passes
+      # before it lands on `main`.
       checks = forAll (system:
         let pkgs = pkgsFor system; in {
           tests = lh system true;

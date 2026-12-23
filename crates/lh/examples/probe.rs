@@ -1,5 +1,5 @@
-//! Opt-in live provider conformance canary (`mk probe -- [--config PATH] [--profile NAME]`).
-//! Strictly outside `mk check`: sends one minimal real request through `lh-wire`
+//! Opt-in live provider conformance canary (`cargo run -p lh --example probe -- [--config PATH] [--profile NAME]`).
+//! Strictly outside `nix flake check`: sends one minimal real request through `lh-wire`
 //! and `lh-host` and reports wire/dialect/latency/usage/decoded output.
 use lh_config::settings::{IDLE_TIMEOUT_S, frame};
 use lh_core::{

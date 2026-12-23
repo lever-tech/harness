@@ -1,6 +1,6 @@
 # The host calls a portable crate refuses: no file, socket, process, thread,
 # environment or clock, and no libc. Clippy resolves each path, so grouped
-# imports and aliases are caught; the wasm32 check (`mk wasm-core`) proves the
+# imports and aliases are caught; the wasm32 check (`scripts/wasm-core`) proves the
 # rest builds for the browser. The engine also refuses locks and channels:
 # it owns its state on the session thread, and inputs reach it through its Host.
 disallowed-types = [

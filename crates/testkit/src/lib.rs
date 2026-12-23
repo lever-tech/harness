@@ -8,13 +8,16 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{Error, ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::DirBuilderExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::DirBuilderExt,
+    },
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
@@ -87,12 +90,36 @@ pub struct Captured {
 /// and names itself before the window kills the run.
 pub const HANG: Duration = Duration::from_secs(8);
 
+/// A listener on a loopback port, and what keeps that port from everyone else
+/// once the listener closes. A peer that sent its last reply stops listening,
+/// and a client that asks once more is to be refused: were the port free by
+/// then, another test's peer could be on it, answer that client, and leave its
+/// own with no reply.
+///
+/// On Linux a second socket is bound to the port first and never listens.
+/// Elsewhere two sockets cannot share the address, and the port is only the
+/// listener's.
+pub fn own_port() -> (TcpListener, Option<OwnedFd>) {
+    #[cfg(target_os = "linux")]
+    {
+        let held = bound(true);
+        let port = port_of(&held);
+
+        (TcpListener::bind(("127.0.0.1", port)).unwrap(), Some(held))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    (TcpListener::bind(("127.0.0.1", 0)).unwrap(), None)
+}
+
 /// A server that answers each request with the next reply. Dropped, it stops
 /// waiting for requests that will not come.
 pub struct Peer {
     pub url: String,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Vec<Captured>>>,
+    /// The port, kept from every other test until this peer goes.
+    _held: Option<OwnedFd>,
 }
 impl Peer {
     pub fn start(replies: Vec<Vec<u8>>) -> Self {
@@ -114,7 +141,7 @@ impl Peer {
         count: usize,
         mut answer: impl FnMut(usize, &Captured, &mut TcpStream) + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (listener, held) = own_port();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let stop = Arc::new(AtomicBool::new(false));
@@ -152,6 +179,7 @@ impl Peer {
             url,
             stop,
             thread: Some(thread),
+            _held: held,
         }
     }
     /// Takes connections until [`Self::stop`], replying to each with what
@@ -159,7 +187,7 @@ impl Peer {
     pub fn serve_open(
         mut answer: impl FnMut(usize, &Captured, &mut TcpStream) + Send + 'static,
     ) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (listener, held) = own_port();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let stop = Arc::new(AtomicBool::new(false));
@@ -197,6 +225,7 @@ impl Peer {
             url,
             stop,
             thread: Some(thread),
+            _held: held,
         }
     }
     /// The requests, once every reply went out.
@@ -238,42 +267,61 @@ impl Drop for Peer {
 /// never race.
 pub struct Refused {
     /// What holds the port: given up with the address.
-    _held: std::os::fd::OwnedFd,
+    _held: OwnedFd,
     url: String,
 }
 impl Refused {
     /// Binds a port on the loopback address, and never listens on it. What
     /// connects is refused, as it is by a port nothing was bound to.
     pub fn open() -> Self {
-        use std::{io::Error, mem, os::fd::FromRawFd};
-        // SAFETY: a stream socket of this process's own, taken into a
-        // descriptor that closes it when the address goes; bind and
-        // getsockname write only the address they are given.
-        unsafe {
-            let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
-            assert!(socket >= 0, "{}", Error::last_os_error());
-            let held = std::os::fd::OwnedFd::from_raw_fd(socket);
+        let held = bound(false);
+        let url = format!("http://127.0.0.1:{}", port_of(&held));
 
-            let mut address: libc::sockaddr_in = mem::zeroed();
-            address.sin_family = libc::AF_INET as _;
-            address.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
-            let mut length = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-            let pointed = (&raw mut address).cast();
-
-            let bound = libc::bind(socket, pointed, length);
-            assert_eq!(bound, 0, "{}", Error::last_os_error());
-            let named = libc::getsockname(socket, pointed, &mut length);
-            assert_eq!(named, 0, "{}", Error::last_os_error());
-
-            Self {
-                _held: held,
-                url: format!("http://127.0.0.1:{}", u16::from_be(address.sin_port)),
-            }
-        }
+        Self { _held: held, url }
     }
     /// The address to send a request to, which never leaves.
     pub fn url(&self) -> &str {
         &self.url
+    }
+}
+/// A socket bound to a loopback port of the kernel's choosing, which never
+/// listens. `shared` lets one listener bind the same port after it.
+fn bound(shared: bool) -> OwnedFd {
+    // SAFETY: a stream socket of this process's own, taken into a descriptor
+    // that closes it; setsockopt and bind only read what they are given.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(socket >= 0, "{}", Error::last_os_error());
+        let held = OwnedFd::from_raw_fd(socket);
+        libc::fcntl(socket, libc::F_SETFD, libc::FD_CLOEXEC);
+
+        let on = libc::c_int::from(shared);
+        let size = size_of::<libc::c_int>() as libc::socklen_t;
+        let option = (&raw const on).cast();
+        let set = libc::setsockopt(socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, option, size);
+        assert_eq!(set, 0, "{}", Error::last_os_error());
+
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as _;
+        address.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
+        let length = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let bound = libc::bind(socket, (&raw const address).cast(), length);
+        assert_eq!(bound, 0, "{}", Error::last_os_error());
+
+        held
+    }
+}
+/// The port `socket` is bound to.
+fn port_of(socket: &OwnedFd) -> u16 {
+    // SAFETY: getsockname writes only the address and length it is given.
+    unsafe {
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        let mut length = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        let pointed = (&raw mut address).cast();
+        let named = libc::getsockname(socket.as_raw_fd(), pointed, &mut length);
+        assert_eq!(named, 0, "{}", Error::last_os_error());
+
+        u16::from_be(address.sin_port)
     }
 }
 pub fn accept(listener: &TcpListener) -> TcpStream {
@@ -916,23 +964,6 @@ pub fn collect(mut child: Child) -> Output {
     };
     assert!(status.is_some(), "child timeout: {output:?}");
     output
-}
-
-/// The bash the tests that need one run: `LH_TEST_SHELL` names it, or `PATH`
-/// finds it. A machine without one has `None`, and those tests skip with the
-/// reason; no other test needs bash.
-pub fn bash() -> Option<&'static Path> {
-    static BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let found = BASH.get_or_init(|| {
-        let named = std::env::var_os("LH_TEST_SHELL").map(PathBuf::from);
-        named.or_else(|| {
-            let path = std::env::var_os("PATH")?;
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("bash"))
-                .find(|program| program.is_file())
-        })
-    });
-    found.as_deref()
 }
 
 include!("process.rs");

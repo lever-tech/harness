@@ -11,7 +11,6 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::PoisonError,
     thread,
     time::Duration,
 };
@@ -428,14 +427,9 @@ fn a_completed_turn_whose_reader_left_keeps_its_code() {
     let mut command = run(root.path(), None);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
 
-    // The reader of the answer leaves before the turn ends, and no fork of
-    // this test holds a copy of it.
-    let forking = crate::FORKING
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
+    // The reader of the answer leaves before the turn ends.
     let mut client = command.spawn().unwrap();
-    drop(client.stdout.take().unwrap());
-    drop(forking);
+    lh_testkit::close(client.stdout.take().unwrap());
 
     provider.arrived(0);
     provider.reply();
@@ -511,17 +505,12 @@ fn a_json_reader_that_left_is_no_failure() {
     command.args(["--json"]);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    // The messages of the session's making reach a reader that is there, and
-    // no fork of this test holds a copy of it.
-    let forking = crate::FORKING
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
+    // The messages of the session's making reach a reader that is there.
     let mut client = command.spawn().unwrap();
-    drop(forking);
     provider.arrived(0);
 
     // The reader goes while the turn runs: this run has no one left to tell.
-    drop(client.stdout.take().unwrap());
+    lh_testkit::close(client.stdout.take().unwrap());
     provider.reply();
 
     // A reader that left is no failure, and no I/O error either: the run says

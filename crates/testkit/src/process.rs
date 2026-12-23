@@ -25,6 +25,9 @@
 /// program is done. macOS has no such signal, and there the guard alone ends
 /// a child a test dropped: a helper that must end itself when it is told its
 /// parent is gone uses [`die_with_parent`].
+///
+/// Every start holds [`FORKING`] until the program runs, so [`close`] can
+/// shut a descriptor that no start in flight has a copy of.
 pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(target_os = "linux")]
     {
@@ -48,7 +51,29 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
         // SAFETY: the hook does only what may run between fork and exec.
         unsafe { command.pre_exec(hook) };
     }
+
+    let _forking = FORKING
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     command.spawn().map(|child| Child(Some(child)))
+}
+
+/// The starts in flight. A `pre_exec` hook makes a start fork this process,
+/// and between the fork and the exec the child holds a copy of every
+/// descriptor here, even a close-on-exec one.
+static FORKING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Closes `end`, the only end this process holds of a pipe, while no start is
+/// in flight: whoever is at the other end finds it gone at the next write,
+/// where a plain drop leaves it open for as long as another test's fork takes
+/// to run its program.
+pub fn close<T>(end: T) {
+    let _forking = FORKING
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    drop(end);
 }
 /// The parent-death signal, as `linux/prctl.h` numbers it.
 #[cfg(target_os = "linux")]

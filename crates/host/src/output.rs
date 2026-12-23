@@ -67,8 +67,14 @@ impl Write for Stdout {
                 if error.kind() != io::ErrorKind::Interrupted {
                     return Err(error);
                 }
-            } else if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return Err(io::Error::last_os_error());
+            } else if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+                // The signal says nothing of the reader: look again, and give
+                // up only on one that is not taking the write.
+                continue;
             }
             // Do not use Interrupted here: Write::write_all would retry forever.
             cancel::check(&cancel::CANCELLED)?;

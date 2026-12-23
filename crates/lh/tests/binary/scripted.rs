@@ -83,8 +83,7 @@ impl Script {
     /// Close the only reader of stdout: no forking spawn holds a copy past
     /// this, so the script's next write finds its output gone.
     pub(super) fn lose(&mut self) {
-        let _forking = (crate::FORKING.write()).unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(self.stdout.take());
+        lh_testkit::close(self.stdout.take());
     }
     fn drain(&mut self) {
         let Some(stdout) = self.stdout.as_mut() else {
