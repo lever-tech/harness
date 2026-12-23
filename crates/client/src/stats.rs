@@ -1058,6 +1058,18 @@ fn percentile(sorted: &[u64], pct: u64) -> Option<u64> {
     Some(sorted[idx])
 }
 
+/// The purpose an attempt is filtered by, as it is written.
+pub fn parse_purpose(text: &str) -> std::result::Result<Purpose, String> {
+    match text {
+        "reply" => Ok(Purpose::Reply),
+        "summary" => Ok(Purpose::Summary),
+        "warm" => Ok(Purpose::Warm),
+        other => Err(format!(
+            "unknown purpose {other:?}; expected reply, summary, or warm"
+        )),
+    }
+}
+
 /// Parses `--since` / `--until` values: `YYYY-MM-DD`, `<N>d`, `<N>h`, or `all`.
 /// `end_of_day` shifts bare `YYYY-MM-DD` dates to `23:59:59.999` UTC for `--until`.
 pub fn parse_time_bound(text: &str, now: Wall, end_of_day: bool) -> Result<Option<Wall>, String> {

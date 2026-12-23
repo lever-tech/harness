@@ -611,7 +611,7 @@ fn parse_single_file_uri(list: &str) -> Option<PathBuf> {
     if !rest.starts_with('/') {
         return None;
     }
-    super::serve::percent(rest).map(PathBuf::from)
+    lh_core::percent::decode(rest).map(PathBuf::from)
 }
 
 fn over_limit(actual: Option<usize>, max_bytes: usize) -> String {

@@ -12,164 +12,164 @@ pub(super) const BUNDLED: &[Asset] = &[
     (
         "/",
         "text/html; charset=utf-8",
-        include_bytes!("../../../../web/site/index.html"),
+        include_bytes!("../../web/site/index.html"),
     ),
     (
         "/tokens.css",
         "text/css; charset=utf-8",
-        include_bytes!("../../../../web/site/tokens.css"),
+        include_bytes!("../../web/site/tokens.css"),
     ),
     (
         // The shell's frame, and the one app drawn on it: two sheets over the
         // tokens, in the order index.html links them.
         "/shell.css",
         "text/css; charset=utf-8",
-        include_bytes!("../../../../web/site/shell.css"),
+        include_bytes!("../../web/site/shell.css"),
     ),
     (
         "/app.css",
         "text/css; charset=utf-8",
-        include_bytes!("../../../../web/site/app.css"),
+        include_bytes!("../../web/site/app.css"),
     ),
     (
         // The saved theme, applied before the first paint by a blocking script.
         "/theme.js",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/theme.js"),
+        include_bytes!("../../web/site/theme.js"),
     ),
     (
         "/web.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/web.mjs"),
+        include_bytes!("../../web/site/web.mjs"),
     ),
     (
         // Which server the page talks to, and with what: its own, by cookie,
         // or an app's, by the bearer it paired for.
         "/link.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/link.mjs"),
+        include_bytes!("../../web/site/link.mjs"),
     ),
     (
         // A session's stored files as addresses the page's elements use.
         "/objects.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/objects.mjs"),
+        include_bytes!("../../web/site/objects.mjs"),
     ),
     (
         "/transport.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/transport.mjs"),
+        include_bytes!("../../web/site/transport.mjs"),
     ),
     (
         "/bridge.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/bridge.mjs"),
+        include_bytes!("../../web/site/bridge.mjs"),
     ),
     (
         "/icons.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/icons.mjs"),
+        include_bytes!("../../web/site/icons.mjs"),
     ),
     (
         "/drafts.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/drafts.mjs"),
+        include_bytes!("../../web/site/drafts.mjs"),
     ),
     (
         "/markdown.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/markdown.mjs"),
+        include_bytes!("../../web/site/markdown.mjs"),
     ),
     (
         "/reveal.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/reveal.mjs"),
+        include_bytes!("../../web/site/reveal.mjs"),
     ),
     (
         // What the status slot says for a moment, and what stands once it is
         // up.
         "/notice.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/notice.mjs"),
+        include_bytes!("../../web/site/notice.mjs"),
     ),
     (
         "/views/sidebar.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/sidebar.mjs"),
+        include_bytes!("../../web/site/views/sidebar.mjs"),
     ),
     (
         "/views/transcript.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/transcript.mjs"),
+        include_bytes!("../../web/site/views/transcript.mjs"),
     ),
     (
         "/views/composer.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/composer.mjs"),
+        include_bytes!("../../web/site/views/composer.mjs"),
     ),
     (
         // What a query marks in the words of a row: the palette's and the
         // mentions' one matcher.
         "/views/marks.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/marks.mjs"),
+        include_bytes!("../../web/site/views/marks.mjs"),
     ),
     (
         "/views/palette.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/palette.mjs"),
+        include_bytes!("../../web/site/views/palette.mjs"),
     ),
     (
         "/views/stats.mjs",
         "text/javascript; charset=utf-8",
-        include_bytes!("../../../../web/site/views/stats.mjs"),
+        include_bytes!("../../web/site/views/stats.mjs"),
     ),
     (
         "/fonts/Inter.woff2",
         "font/woff2",
-        include_bytes!("../../../../web/site/fonts/Inter.woff2"),
+        include_bytes!("../../web/site/fonts/Inter.woff2"),
     ),
     (
         "/fonts/Inter-Italic.woff2",
         "font/woff2",
-        include_bytes!("../../../../web/site/fonts/Inter-Italic.woff2"),
+        include_bytes!("../../web/site/fonts/Inter-Italic.woff2"),
     ),
     (
         "/fonts/JetBrainsMono.woff2",
         "font/woff2",
-        include_bytes!("../../../../web/site/fonts/JetBrainsMono.woff2"),
+        include_bytes!("../../web/site/fonts/JetBrainsMono.woff2"),
     ),
     (
         "/fonts/Abstruct.woff2",
         "font/woff2",
-        include_bytes!("../../../../web/site/fonts/Abstruct.woff2"),
+        include_bytes!("../../web/site/fonts/Abstruct.woff2"),
     ),
     (
         // What a home screen installs: the name, the icons, and the page it
         // opens (a new session).
         "/manifest.webmanifest",
         "application/manifest+json",
-        include_bytes!("../../../../web/site/manifest.webmanifest"),
+        include_bytes!("../../web/site/manifest.webmanifest"),
     ),
     (
         "/icons/icon-192.png",
         "image/png",
-        include_bytes!("../../../../web/site/icons/icon-192.png"),
+        include_bytes!("../../web/site/icons/icon-192.png"),
     ),
     (
         "/icons/icon-512.png",
         "image/png",
-        include_bytes!("../../../../web/site/icons/icon-512.png"),
+        include_bytes!("../../web/site/icons/icon-512.png"),
     ),
     (
         "/icons/maskable-512.png",
         "image/png",
-        include_bytes!("../../../../web/site/icons/maskable-512.png"),
+        include_bytes!("../../web/site/icons/maskable-512.png"),
     ),
     (
         "/icons/apple-touch-icon.png",
         "image/png",
-        include_bytes!("../../../../web/site/icons/apple-touch-icon.png"),
+        include_bytes!("../../web/site/icons/apple-touch-icon.png"),
     ),
     (
         "/web.wasm",

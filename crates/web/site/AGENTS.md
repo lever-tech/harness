@@ -9,7 +9,7 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
 ## Architecture
 
 1. **No framework, no build step.** Plain ES modules, bundled into `lh` by
-   `crates/lh/src/cli/serve/assets.rs`. A new file under `site/` is served
+   `crates/serve/src/assets.rs`. A new file under `site/` is served
    only once it is added to `BUNDLED` there, and a stylesheet is also linked in
    `index.html`, in the layer it belongs to. A JS or CSS change reaches a
    running page only through a rebuild of `lh` with the `web` feature.
@@ -88,7 +88,7 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
      since an `<img src>` carries no bearer. No DOM. Node tests it.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
-     `crates/lh/src/cli/serve/prefs.rs`: title, theme, ground, layout. Not one
+     `crates/serve/src/prefs.rs`: title, theme, ground, layout. Not one
      of them says how much of a session shows when it opens: prefs never reach
      the wasm coordinator, so every page opens at the level its code defaults
      to and the person moves from there.

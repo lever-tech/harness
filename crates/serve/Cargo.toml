@@ -1,0 +1,30 @@
+[package]
+name = "lh-serve"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition = "2024"
+publish = false
+description = "The owner's lines over plain HTTP, and the bundled browser client beside them"
+
+[lib]
+doctest = false
+
+[features]
+# The release build embeds a Wasm file built by the separate web target.
+web = []
+
+[dependencies]
+libc = "0.2"
+lh-client = { path = "../client" }
+lh-core = { path = "../core" }
+lh-daemon = { path = "../daemon" }
+lh-host = { path = "../host" }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+lh-testkit = { path = "../testkit" }
+
+[lints]
+workspace = true

@@ -1168,7 +1168,7 @@ fn run_tui_stats(
     for token in query.split_whitespace() {
         if let Ok(group) = lh_client::stats::GroupBy::parse(token) {
             filter.group_by = group;
-        } else if let Ok(purpose) = super::stats::parse_purpose(token) {
+        } else if let Ok(purpose) = lh_client::stats::parse_purpose(token) {
             filter.purpose = Some(purpose);
         } else if let Ok(bound) = lh_client::stats::parse_time_bound(token, now, false) {
             // The word the person typed is what the title says the range is.
@@ -1178,7 +1178,7 @@ fn run_tui_stats(
             filter.model = Some(token.to_owned());
         }
     }
-    super::stats::collect(state, filter, billings, true, now, &mut |_| {})
+    lh_daemon::stats::collect(state, filter, billings, true, now, &mut |_| {})
         .map_err(|err| err.report(false))
 }
 

@@ -15,6 +15,7 @@ pub mod limits;
 pub mod media;
 pub mod model;
 pub mod path;
+pub mod percent;
 pub mod policy;
 pub mod record;
 pub mod status;

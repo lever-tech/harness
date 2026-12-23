@@ -86,6 +86,7 @@ dependencies = [
  "lh-front",
  "lh-host",
  "lh-looks",
+ "lh-serve",
  "lh-terminal",
  "lh-testkit",
  "lh-tui",
@@ -176,6 +177,19 @@ dependencies = [
  "lh-config",
  "lh-core",
  "lh-front",
+]
+
+[[package]]
+name = "lh-serve"
+version = "0.0.0"
+dependencies = [
+ "lh-client",
+ "lh-core",
+ "lh-daemon",
+ "lh-host",
+ "lh-testkit",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

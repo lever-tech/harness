@@ -170,30 +170,6 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, what.to_owned())
 }
 
-/// `text` with its percent-encoded bytes undone, as UTF-8: `None` for an
-/// escape that is cut, is not hex, or leaves no text.
-pub(crate) fn percent(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-
-    while at < bytes.len() {
-        if bytes[at] != b'%' {
-            out.push(bytes[at]);
-            at += 1;
-            continue;
-        }
-
-        let escape = bytes.get(at + 1..at + 3)?;
-        let digit = |byte: u8| (byte as char).to_digit(16);
-
-        out.push((digit(escape[0])? * 16 + digit(escape[1])?) as u8);
-        at += 3;
-    }
-
-    String::from_utf8(out).ok()
-}
-
 /// RFC 9110 §5.6.2 token character for HTTP field names.
 fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
@@ -682,12 +658,18 @@ mod tests {
 
     #[test]
     fn a_percent_escape_is_undone_and_nothing_else() {
-        assert_eq!(percent("shot.png").as_deref(), Some("shot.png"));
-        assert_eq!(percent("a%20b%E6%97%A5.png").as_deref(), Some("a b日.png"));
-        assert_eq!(percent("%41").as_deref(), Some("A"));
+        assert_eq!(
+            lh_core::percent::decode("shot.png").as_deref(),
+            Some("shot.png")
+        );
+        assert_eq!(
+            lh_core::percent::decode("a%20b%E6%97%A5.png").as_deref(),
+            Some("a b日.png")
+        );
+        assert_eq!(lh_core::percent::decode("%41").as_deref(), Some("A"));
 
         for cut in ["%", "%4", "%zz", "%4g", "%ff", "a%"] {
-            assert_eq!(percent(cut), None, "{cut}");
+            assert_eq!(lh_core::percent::decode(cut), None, "{cut}");
         }
     }
 

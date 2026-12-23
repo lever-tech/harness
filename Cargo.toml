@@ -8,6 +8,7 @@ members = [
     "crates/host",
     "crates/lh",
     "crates/looks",
+    "crates/serve",
     "crates/session",
     "crates/testkit",
     "crates/terminal",

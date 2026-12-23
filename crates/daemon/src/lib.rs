@@ -33,6 +33,9 @@ pub mod workers;
 #[cfg(feature = "server")]
 pub mod sessions;
 
+#[cfg(feature = "server")]
+pub mod stats;
+
 pub mod client;
 mod transport;
 
