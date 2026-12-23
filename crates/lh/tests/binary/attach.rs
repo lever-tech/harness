@@ -124,12 +124,14 @@ impl Screen {
                     break;
                 };
 
-                // Titles and notifications are terminal metadata, never cells in the history.
+                // Titles, statuses and notifications are terminal metadata, never cells in the history.
                 if rest.get(1) == Some(&b']') {
                     let body = &rest[2..length];
                     assert!(
                         body.starts_with(b"2;")
                             || body.starts_with(b"9;")
+                            || body.starts_with(b"7501;state=")
+                            || body.starts_with(b"7577;pid=")
                             || body.starts_with(b"52;c;"),
                         "unexpected OSC: {rest:?}"
                     );
@@ -587,6 +589,60 @@ fn attach_prompt_quit_and_reattach_keep_history_and_owner() {
     second.shown("finished");
     second.quit();
     assert!(owner.alive());
+    assert_eq!(provider.finish().len(), 1);
+}
+
+/// A terminal that asks what would bring the client back is told, once the
+/// session holds something, and told there is nothing as the person quits.
+/// What it gave to be told by is no program's that lh starts.
+#[test]
+fn a_terminal_that_asks_is_told_the_command_that_reopens_the_session() {
+    let provider = Peer::start(vec![response(&chat(None))]);
+    let root = fixture(&provider);
+    let (owner, connection) = Owner::start(root.path());
+    drop(connection);
+    let editor = root.path().join("editor.sh");
+    let script = "#!/bin/sh\nprintf 'token <%s>' \"$OSC7577_TOKEN\" > \"$1\"\n";
+    fs::write(&editor, script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    fs::set_permissions(&editor, mode).unwrap();
+
+    let env = [
+        ("OSC7577_TOKEN", "a-token-of-twenty-two-or-more"),
+        ("VISUAL", ""),
+        ("EDITOR", editor.to_str().unwrap()),
+    ];
+    let mut tty = Pty::with_env(root.path(), &owner.state, None, &env);
+    let session = tty.session(&owner.state);
+    assert!(!String::from_utf8_lossy(&tty.output).contains("7577;"));
+
+    tty.send(b"hello\r");
+    tty.finished(&owner.state, &session, 1);
+    tty.until("the command", |pty| {
+        String::from_utf8_lossy(&pty.output).contains(":argv=")
+    });
+    let output = String::from_utf8_lossy(&tty.output).into_owned();
+    let argv = output
+        .split_once(":argv=")
+        .and_then(|(_, rest)| rest.split_once(':'))
+        .unwrap()
+        .0;
+    let words: Vec<String> = argv
+        .split(',')
+        .map(|word| {
+            let bytes = lh_core::base64::unstandard(word).expect("base64");
+            String::from_utf8(bytes).expect("a word")
+        })
+        .collect();
+    assert_eq!(words[words.len() - 2..], ["--session", session.as_str()]);
+    assert!(Path::new(&words[0]).is_absolute(), "{words:?}");
+
+    tty.send(b"\x07");
+    tty.shown("token <>");
+    tty.quit();
+    let output = String::from_utf8_lossy(&tty.output);
+    assert!(output.contains(":clear=1:mac="), "{output:?}");
+    assert_eq!(output.matches(":argv=").count(), 1);
     assert_eq!(provider.finish().len(), 1);
 }
 

@@ -13,7 +13,7 @@ use crate::{
     blocks::{BLOCKS_MOST, name, project},
     state::{
         Answer, AttachmentOut, BlockOut, FileOut, LimitsOut, PendingOut, PhaseOut, QuestionOut,
-        RetryOut, Row, SettingOut, SettingsOut, ShellOut, State,
+        RetryOut, RingOut, Row, SettingOut, SettingsOut, ShellOut, State,
     },
 };
 use lh_client::{
@@ -587,7 +587,8 @@ impl Coordinator {
 
         // When the page is to look again, on its own clock, because a word it
         // says changes then: a countdown turning its minute, the end of the
-        // countdown a miss was measured at, or a plan's window resetting. The
+        // countdown a miss was measured at, a plan's window resetting, or a
+        // need that has stood long enough to ring. The
         // sooner of them, and nothing where nothing is to change by itself.
         let due = hot
             .filter(|hot| hot.mirror.head().is_some())
@@ -602,7 +603,10 @@ impl Coordinator {
                     .chain(reset)
                     .min()
                     .map(|left| now.saturating_add(left))
-            });
+            })
+            .into_iter()
+            .chain(self.alerts.due())
+            .min();
 
         let reading = hot.is_some_and(|hot| hot.mirror.reading());
         let trimmed = hot.is_some_and(|hot| hot.mirror.trimmed());
@@ -692,7 +696,11 @@ impl Coordinator {
         let up = self.drain();
         let submitted = std::mem::take(&mut self.submitted);
         let refused = self.refused.take();
-        let notify = self.notify.take();
+        let notify = self.ring.take().map(|ring| RingOut {
+            session: ring.session,
+            title: ring.title,
+            body: ring.body,
+        });
         let returned = self.returned.take();
         let ask = self.ask.take();
         let insert = self.insert.take();

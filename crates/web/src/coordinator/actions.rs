@@ -6,14 +6,19 @@
 //! should hear.
 
 use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, commands::point_at};
-use crate::{action::ReviewWay, blocks, state::Refused};
+use crate::{
+    action::{ReviewWay, Rings},
+    blocks,
+    state::Refused,
+};
 use lh_client::{
     history::Part,
     protocol::{Loadable, Up, WireError},
     record::Seq,
 };
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
-use lh_view::error_words;
+use lh_front::notify::{Need, Notify};
+use lh_view::{error_words, roster::label};
 
 impl Coordinator {
     /// Follows `session`, or nothing.
@@ -547,6 +552,25 @@ impl Coordinator {
         if let Some(up) = up {
             self.send(up);
         }
+    }
+
+    /// What rings at this look, if anything does.
+    pub(super) fn alert(&mut self, now_ms: u64, away: bool, rings: Rings) {
+        let notify = Notify {
+            on: match rings {
+                Rings::All => vec![Need::Asks, Need::Failed, Need::Done],
+                Rings::Needed => vec![Need::Asks, Need::Failed],
+                Rings::Off => Vec::new(),
+            },
+            ..Notify::default()
+        };
+        let shown = self.selected.as_deref().unwrap_or_default();
+
+        self.ring = self
+            .alerts
+            .ring(now_ms, away, shown, &self.briefs, &notify, |id| {
+                label(&self.briefs, id)
+            });
     }
 
     /// The session did not take a prompt this page sent: the person has it

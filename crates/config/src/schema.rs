@@ -168,6 +168,15 @@ fields!(LOOK {
     reverse: "boolean" => "The two colors swapped; default false.",
 });
 
+fields!(NOTIFY {
+    on: "[asks | failed | done...]" => "Which needs ring; default all three.",
+    when: "away | always" => "Whether a need rings only while you are not at the client; default away.",
+    sessions: "all | shown" => "Every session in the list, or the one on screen and its agents; default all.",
+    how: "[desktop | bell...]" => "How the terminal is asked to ring; default both.",
+    command: "[PROGRAM, ARG...]" => "Run for each ring with its title and body added; unset runs none.",
+    report: "[status | resume...]" => "What the terminal is told of the client: what it does (OSC 7501), and the command that reopens it (OSC 7577); default both.",
+});
+
 fields!(ROOT {
     profiles: "map of NAME: Profile" => "The entries a person starts; `default` names one, a short name leaves `profiles` out.",
     models: "map of NAME: Model" => "The model axis: provider, id, window, efforts and the effort it carries when a role asks for none.",
@@ -178,7 +187,7 @@ fields!(ROOT {
     theme: "LOOK name or Theme" => "How the terminal client looks.",
     themes: "map of NAME: Theme" => "Where a theme record waits to be named.",
     status: "{left: [PART...], right: [PART...]}" => "What each side of the status bar under the draft says; a side left out keeps its default. A part is a name the manual lists, or a variable of a shell: `$cwd`, `$NAME`, or `$SHELL.NAME`.",
-    notify: "boolean" => "Whether the terminal client tells you when a session you are not looking at needs you; default true.",
+    notify: "boolean or Notify" => "What the terminal client tells you when a session you are not looking at needs you, and how; default true.",
     zoom: "story | steps | everything" => "How much of a session the terminal client shows when it opens: the story is prompts and answers, steps a line for each call, everything every output and thought; default story.",
     keys: "text map" => "Key sequences of one key or two, each bound to a command of the terminal client; a command name of nothing unbinds the sequence.",
     default: "PROFILE name or {profile, model}" => "What a command starts when it names no profile: the profile, and the model it runs on.",
@@ -202,6 +211,7 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Shell selection", SHELL_SELECTION),
     ("Agent selection", AGENT_SELECTION),
     ("Theme", THEME),
+    ("Notify", NOTIFY),
     ("Look", LOOK),
 ];
 

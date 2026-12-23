@@ -25,7 +25,8 @@ use lh_client::{
     roster::Brief,
 };
 use lh_core::time::Wall;
-use lh_view::{command::Command, page::Zoom, settings::Picks};
+use lh_front::notify::Ring;
+use lh_view::{alert::Alerts, command::Command, page::Zoom, settings::Picks};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod actions;
@@ -203,8 +204,10 @@ pub struct Coordinator {
     notice: Option<notice::Notice>,
     /// The notices said, oldest first: what is read again on demand.
     notices: notice::Log,
-    /// One-shot attention transition notification for the next answer.
-    notify: Option<String>,
+    /// The needs that have begun and not rung.
+    alerts: Alerts,
+    /// The ring the next answer says.
+    ring: Option<Ring>,
     /// A prompt whose session departed while [`Self::recovered`] was already
     /// occupied: stays pending/uncertain until the person clears `recovered`.
     stranded: Option<(String, Pending)>,
@@ -291,7 +294,8 @@ impl Default for Coordinator {
             notice: None,
             notices: notice::Log::default(),
             notices_dirty: false,
-            notify: None,
+            alerts: Alerts::default(),
+            ring: None,
             stranded: None,
             recovered: None,
             stopping: false,
@@ -401,6 +405,8 @@ impl Coordinator {
                 session,
                 seq,
                 wall_ms,
+                away,
+                notify,
                 ..
             } => {
                 if let Some(wall_ms) = wall_ms {
@@ -410,6 +416,7 @@ impl Coordinator {
                     Some(now_ms) => {
                         self.now_ms = Some(now_ms);
                         self.sight(session, seq, now_ms);
+                        self.alert(now_ms, away, notify);
                     }
                     None => self.tell_problem("the page sent a time that is not one"),
                 }

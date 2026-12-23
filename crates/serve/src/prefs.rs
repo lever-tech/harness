@@ -15,7 +15,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-/// The most the file is read as: four settings, and a person's own edit.
+/// The most the file is read as: five settings, and a person's own edit.
 pub(super) const LIMIT: usize = 4 * 1024;
 
 /// The most a request changing them is.
@@ -55,6 +55,12 @@ pub(super) const SCHEMA: &[Setting] = &[
         about: "whether the panes are bento or one ground",
         values: &["compact", "bento"],
         default: "compact",
+    },
+    Setting {
+        key: "notify",
+        about: "what rings while you are elsewhere",
+        values: &["all", "needed", "off"],
+        default: "all",
     },
 ];
 
@@ -489,7 +495,7 @@ mod tests {
         assert_eq!(status, "400 Bad Request");
         assert_eq!(
             why,
-            "unknown field `theme_x`; allowed fields: title, theme, ground, layout"
+            "unknown field `theme_x`; allowed fields: title, theme, ground, layout, notify"
         );
 
         let (status, why) = refused(prefs.change(br#"{"set":{"theme":"sepia"}}"#));
@@ -501,7 +507,7 @@ mod tests {
 
         assert_eq!(status, "400 Bad Request");
         assert!(
-            why.contains("allowed fields: title, theme, ground, layout"),
+            why.contains("allowed fields: title, theme, ground, layout, notify"),
             "{why}"
         );
 

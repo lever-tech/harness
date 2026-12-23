@@ -21,9 +21,9 @@ pub struct Answer<'a> {
     pub refused: Option<Refused>,
     /// No connection is up and one should be made.
     pub reconnect: bool,
-    /// One-line notification when a session transitions to needing attention.
+    /// What to tell the person who is elsewhere.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub notify: Option<String>,
+    pub notify: Option<RingOut>,
     /// A prompt of this page's given back to the draft: something of it was
     /// asked for again, and it is not lost by leaving it unsaid.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +47,15 @@ pub struct Answer<'a> {
     /// sends the bytes under it, and the owner answers them by it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_tag: Option<u64>,
+}
+
+/// One ring. `session` is the one it is about: absent where it is several.
+#[derive(Clone, Serialize)]
+pub struct RingOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub title: String,
+    pub body: String,
 }
 
 /// A plan's rate windows as the header says them: `5h 37% · 7d 12%`, and the

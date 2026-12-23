@@ -109,6 +109,14 @@ pub enum Action {
         /// Optional wall clock milliseconds for cache-warmth display.
         #[serde(default)]
         wall_ms: Option<Wall>,
+        /// The person is not at the page: it is hidden, or another window
+        /// has the keyboard.
+        #[serde(default)]
+        away: bool,
+        /// What may ring now, as the page's own setting says; absent is
+        /// everything.
+        #[serde(default)]
+        notify: Rings,
     },
     /// Run the palette's command `name`. One that needs an argument and
     /// is given none asks for it.
@@ -117,6 +125,17 @@ pub enum Action {
         #[serde(default)]
         arg: Option<String>,
     },
+}
+
+/// Which needs ring at the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rings {
+    #[default]
+    All,
+    /// What waits for the person: a question, and a failure.
+    Needed,
+    Off,
 }
 
 impl Action {

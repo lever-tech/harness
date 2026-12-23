@@ -824,9 +824,49 @@ the way you read, and says nothing while you are on it.
 
 ## Notifications and keys
 
-At the root of the file, `notify` says whether the terminal client tells you
-when a session you are not looking at needs you. It is true unless the file
-says `notify: false`.
+At the root of the file, `notify` says what the terminal client tells you when
+a session needs you and you are not at the client. `true`, the default, tells
+you everything; `false` nothing; a record says which:
+
+```yaml
+notify:
+  on: [asks, failed, done]    # which needs ring
+  when: away                  # or always, while you look too
+  sessions: all               # or shown: the one on screen and its agents
+  how: [desktop, bell]        # a notification of the terminal's, the bell
+  command: [notify-send]      # run with the title and the body added
+  report: [status, resume]    # what the terminal itself is told
+```
+
+A field left out keeps its default, which is the one above, with no `command`.
+A program that is run finds the session's id in `LH_SESSION`, empty where the
+ring is about several.
+
+- A need rings after it has stood a second and a half, so one you answer at
+  another client does not. Those that come together are one ring, and rings
+  stand four seconds apart.
+- What is already waiting when a client starts does not ring. What began while
+  it was disconnected does.
+- With several clients open on one machine, one of them rings.
+- You are away when the terminal has lost the focus. Inside tmux or screen,
+  which may never say, you are also away after a minute with no key pressed;
+  `set -g focus-events on` in tmux makes it exact.
+- `desktop` inside tmux needs `set -g allow-passthrough all` to reach the
+  terminal outside; the bell needs nothing.
+
+`report` is for a terminal or a multiplexer that shows many programs. `status`
+says what the session on screen and each agent beneath it is doing (idle,
+working, waiting for you, failed, done) by the
+[Program Status Protocol](https://mitchellh.com/writing/program-status-osc7501),
+OSC 7501. `resume` names the command that opens the session again, by the
+Program Resume Protocol, OSC 7577, and only to a terminal that gave lh an
+`OSC7577_TOKEN`. lh takes that token out of its environment as it starts, so
+nothing it runs has it. `notify: false` leaves both on; `report: []` is none.
+
+The web page asks your browser first: `notifications` in its palette turns them
+on, and afterwards chooses `all`, `needed` (a question or a failure) or `off`
+for every device of the server. A browser rings only while the page is open,
+and only on an `https` address or on this machine.
 
 `keys` binds a key sequence to a command of the terminal client, both text:
 

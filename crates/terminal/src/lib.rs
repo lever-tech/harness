@@ -4,12 +4,14 @@
 mod decoder;
 mod painter;
 mod palette;
+mod report;
 mod signals;
 
 use decoder::Decoder;
 use lh_core::error::{Error, Result};
 use lh_front::Line;
 use lh_front::keys::{Key, Mouse};
+use lh_front::notify::{How, Record, Ring};
 use lh_front::theme::Theme;
 use painter::Frame;
 use palette::Env;
@@ -70,6 +72,8 @@ pub struct Terminal {
     frame: Option<Frame>,
     /// The last title written during this entry into the terminal.
     title: Option<String>,
+    /// What the terminal was told this client is doing, during this entry.
+    reported: report::Reported,
     theme: Theme,
     signals: Option<Signals>,
     /// The signal that ended the loop, if one did: the terminal is given
@@ -132,6 +136,7 @@ impl Terminal {
             escape_at: None,
             frame: None,
             title: None,
+            reported: report::Reported::default(),
             theme: Env::from_env().theme(&Theme::default()),
             signals,
             ended: None,
@@ -284,7 +289,7 @@ impl Terminal {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
-        let text = osc_text(text);
+        let text = report::plain(text);
         if self.title.as_ref() == Some(&text) {
             return Ok(());
         }
@@ -294,14 +299,38 @@ impl Terminal {
         Ok(())
     }
 
-    /// Rings the bell and sends a desktop notification with bounded, control-free text.
-    pub fn notify(&mut self, text: &str) -> Result<()> {
+    /// Tells the person what `ring` says, in the ways asked for.
+    pub fn ring(&mut self, ring: &Ring, how: &[How]) -> Result<()> {
         if !self.active {
             return Err(Error::new("TerminalClosed"));
         }
-        let text = osc_text(text);
+        let tmux = std::env::var_os("TMUX").is_some_and(|tmux| !tmux.is_empty());
 
-        self.write(format!("\x07\x1b]9;{text}\x1b\\").as_bytes())
+        self.write(report::ring(ring, how, tmux).as_bytes())
+    }
+
+    /// Tells the terminal what each of `records` is doing, where it has not
+    /// been told that already, and that the others are no more.
+    pub fn report(&mut self, records: &[Record]) -> Result<()> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        let bytes = self.reported.change(records);
+
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.write(bytes.as_bytes())
+    }
+
+    /// Says one operating system command the caller wrote whole.
+    pub fn command(&mut self, body: &str) -> Result<()> {
+        if !self.active {
+            return Err(Error::new("TerminalClosed"));
+        }
+        debug_assert!(!body.contains(char::is_control));
+
+        self.write(format!("\x1b]{body}\x1b\\").as_bytes())
     }
 
     /// Lends the terminal to a program of the person's while `run` runs it:
@@ -495,7 +524,11 @@ impl Terminal {
             libc::tcsetattr(self.fd(), libc::TCSANOW, &self.cooked);
         }
         if std::mem::take(&mut self.screen) {
-            let _ = self.send(LEAVE, Some(Instant::now() + LEAVE_WAIT));
+            // A shell or an editor has the terminal next, and what lh was
+            // doing is not what they do.
+            let mut bytes = std::mem::take(&mut self.reported).clear().into_bytes();
+            bytes.extend_from_slice(LEAVE);
+            let _ = self.send(&bytes, Some(Instant::now() + LEAVE_WAIT));
         }
         // SAFETY: restore the descriptor's original file status flags.
         unsafe {
@@ -538,14 +571,6 @@ impl Drop for Terminal {
         // a signal is never swallowed by the terminal being given back.
         self.end();
     }
-}
-
-/// Keeps OSC payloads within 200 characters and removes terminal control characters.
-fn osc_text(text: &str) -> String {
-    text.chars()
-        .filter(|ch| !ch.is_control())
-        .take(200)
-        .collect()
 }
 
 fn check(value: i32) -> Result<i32> {

@@ -30,7 +30,7 @@ use lh_client::{
     history::Called,
     protocol::{Down, Event, Offer, Up},
     record::{Entry, Seq, Source},
-    roster::{Attention, Brief, in_shown_tree},
+    roster::{Attention, Brief},
 };
 use lh_core::time::Wall;
 use lh_core::{
@@ -40,8 +40,15 @@ use lh_core::{
     value::Load,
 };
 use lh_front::keys::{Key, MouseKind};
-use lh_front::{Line, border::Status, line::Style, width::columns};
+use lh_front::{
+    Line,
+    border::Status,
+    line::Style,
+    notify::{Notify, Record, Ring, State},
+    width::columns,
+};
 use lh_view::{
+    alert,
     command::{Action, COMMANDS, Focus, Way},
     outline::Shape,
     page::{
@@ -111,6 +118,8 @@ pub enum Occurrence {
     /// The surface is where the person looks, or no longer is: a terminal
     /// that got or lost the focus, a page shown or hidden.
     Focused(bool),
+    /// Something the client was asked to do did not happen.
+    Problem(String),
     /// A time `due` named has come.
     Due,
     /// A message from the owner of the sessions.
@@ -186,6 +195,14 @@ pub enum ContextEdit {
     Failed(String),
 }
 
+/// How long a terminal that never speaks of focus stands untouched before the
+/// person is taken to have left it.
+const UNTOUCHED_MS: u64 = 60_000;
+
+/// The most sessions beneath the one on screen a terminal is told of: well
+/// inside the 64 records it has to keep.
+const RECORDS: usize = 48;
+
 /// What the surface is to do.
 #[derive(Debug, PartialEq)]
 pub enum Intent {
@@ -193,8 +210,8 @@ pub enum Intent {
     /// A question has just come up. Forget what was typed before it is
     /// shown: no key pressed earlier may answer it.
     DiscardInput,
-    /// Tell the person that a session began to need them while they looked away.
-    Notify(String),
+    /// Tell the person who is elsewhere what began to need them.
+    Ring(Ring),
     /// Put text the person selected on the clipboard: a block's fully opened
     /// text, or what a drag across the history crossed.
     Copy(String),
@@ -353,8 +370,15 @@ pub struct App {
     applying_edit: Option<(u64, String)>,
     /// The person can see the surface.
     focused: bool,
-    /// Whether a session that begins to need them may ring.
-    notify: bool,
+    /// Whether this terminal says when it gains and loses the person's focus
+    /// is not known: until it has, only what they do tells they are there.
+    unsure: bool,
+    /// When they last did something here.
+    touched_ms: u64,
+    /// What rings, and when.
+    notify: Notify,
+    /// The needs that have begun and not rung.
+    alerts: alert::Alerts,
     /// The first draft row on the last screen, below the border if any.
     editor_top: usize,
     /// The rows under the history on the last screen: what waits on the
@@ -450,7 +474,10 @@ impl App {
             fetching_context: None,
             applying_edit: None,
             focused: true,
-            notify: true,
+            unsure: false,
+            touched_ms: 0,
+            notify: Notify::default(),
+            alerts: alert::Alerts::default(),
             editor_top: 0,
             below: selection::Below::default(),
             below_top: 0,
@@ -488,9 +515,63 @@ impl App {
         self.last_ctrl_c = None;
     }
 
-    /// Say whether a session that begins to need the person may ring.
-    pub fn set_notify(&mut self, enabled: bool) {
-        self.notify = enabled;
+    /// Say what rings, and when.
+    pub fn set_notify(&mut self, notify: Notify) {
+        self.notify = notify;
+    }
+
+    /// Say that the terminal may never speak of focus, as tmux does not
+    /// without `focus-events`.
+    pub fn set_focus_unsure(&mut self) {
+        self.unsure = true;
+    }
+
+    /// The session on screen has a log: one nothing was sent to has nothing
+    /// to come back to.
+    pub fn saved(&self) -> bool {
+        self.briefs
+            .get(self.session())
+            .is_some_and(|brief| brief.saved)
+    }
+
+    /// The person is not at this client. A terminal that never says so is
+    /// left once nothing has been done in it for [`UNTOUCHED_MS`].
+    fn away(&self) -> bool {
+        !self.focused
+            || (self.unsure && self.now_ms.saturating_sub(self.touched_ms) >= UNTOUCHED_MS)
+    }
+
+    /// What a terminal that keeps it is told of this client now: the session
+    /// on screen, and each beneath it that runs or needs the person.
+    pub fn records(&self) -> Vec<Record> {
+        let shown = self.session();
+        let record = |id: Option<String>, session: &str| {
+            let brief = self.briefs.get(session);
+
+            Record {
+                id,
+                state: match brief.map(Brief::attention) {
+                    Some(Attention::Asking) => State::Blocked,
+                    Some(Attention::Failed) => State::Error,
+                    Some(Attention::Unseen) => State::Done,
+                    Some(Attention::Running) => State::Working,
+                    Some(Attention::Idle) | None => State::Idle,
+                },
+                title: self.label(session),
+                message: brief.and_then(roster::detail).map(str::to_owned),
+            }
+        };
+        let beneath = self
+            .briefs
+            .range(format!("{shown}/")..)
+            .map_while(|(id, brief)| Some((id.strip_prefix(shown)?.strip_prefix('/')?, brief)))
+            .filter(|(_, brief)| brief.attention() != Attention::Idle)
+            .take(RECORDS)
+            .map(|(id, brief)| record(Some(id.to_owned()), &brief.id));
+
+        std::iter::once(record(None, shown))
+            .chain(beneath)
+            .collect()
     }
 
     /// Show at `zoom`, and remember it as the way this client opens: the
@@ -559,6 +640,7 @@ impl App {
             Occurrence::Key(_) | Occurrence::Paste(_) | Occurrence::Mouse { .. }
         ) {
             self.view.fetch = view::Fetch::None;
+            self.touched_ms = now_ms;
         }
 
         match occurrence {
@@ -609,6 +691,7 @@ impl App {
 
             Occurrence::Focused(focused) => {
                 self.focused = focused;
+                self.unsure = false;
                 // A window that lost focus sends no press, drag or release:
                 // the gesture under the button ended with it.
                 if !focused {
@@ -619,7 +702,7 @@ impl App {
             Occurrence::Stats(Ok(report)) => {
                 self.menus.push(self.stats_menu(&report));
             }
-            Occurrence::Stats(Err(error)) => {
+            Occurrence::Problem(error) | Occurrence::Stats(Err(error)) => {
                 self.tell_problem(error);
             }
             Occurrence::Due => {}
@@ -771,6 +854,14 @@ impl App {
 
         self.regard(now_ms, &mut intents);
         self.want(&mut intents);
+
+        let (away, shown) = (self.away(), self.session().to_owned());
+        let mut alerts = std::mem::take(&mut self.alerts);
+        let ring = alerts.ring(now_ms, away, &shown, &self.briefs, &self.notify, |id| {
+            self.label(id)
+        });
+        self.alerts = alerts;
+        intents.extend(ring.map(Intent::Ring));
         intents
     }
 
@@ -1089,6 +1180,7 @@ impl App {
             .chain(self.view.mirror.seen_due())
             .chain(self.border_due(now_ms))
             .chain(self.pointer.due)
+            .chain(self.alerts.due())
             .chain(self.draft_due())
             .min()
     }
@@ -1681,8 +1773,9 @@ impl App {
                 // A watch is answered with the whole list: what it leaves
                 // out is gone, and nothing of it is added back here. What
                 // comes without a watch is a change, and is merged.
+                let mut before = BTreeMap::new();
                 if std::mem::take(&mut self.watching) {
-                    self.briefs.clear();
+                    before = std::mem::take(&mut self.briefs);
                     self.approvals.clear();
                     for view in self.views() {
                         let own_call = view.mirror.question.as_ref().map(|q| q.call.clone());
@@ -1696,26 +1789,16 @@ impl App {
                 let mut put_away = false;
                 for brief in briefs {
                     let id = brief.id.clone();
-                    let needs = matches!(
-                        brief.attention(),
-                        Attention::Asking | Attention::Failed | Attention::Unseen
-                    );
+                    // What happened while the connection was down is news too.
                     let old = self.briefs.insert(id.clone(), brief);
+                    let old = old.or_else(|| before.remove(&id));
                     let archived_before = old.as_ref().map(|old| old.archived);
-                    let began = old.is_some_and(|old| {
-                        matches!(old.attention(), Attention::Running | Attention::Idle)
-                    });
                     let brief = &self.briefs[&id];
                     if id == self.session() && archived_before == Some(false) && brief.archived {
                         put_away = true;
                     }
-                    let shown = in_shown_tree(brief, Some(self.session()));
-                    if self.notify && !self.focused && began && needs && shown {
-                        intents.push(Intent::Notify(format!(
-                            "{}: {}",
-                            self.label(&id),
-                            roster::news(brief)
-                        )));
+                    if alert::began(old.as_ref(), brief, Some(self.session())).is_some() {
+                        self.alerts.begin(&id);
                     }
                 }
                 if put_away

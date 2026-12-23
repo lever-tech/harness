@@ -9,13 +9,10 @@ use crate::state::Recovered;
 use lh_client::{
     mirror::Pending,
     protocol::{Up, Uploaded, VERSION, WireError, valid_client},
-    roster::{Attention, Brief, in_shown_tree},
+    roster::Brief,
 };
 use lh_core::time::Wall;
-use lh_view::{
-    error_words,
-    roster::{label, news},
-};
+use lh_view::{alert, error_words};
 use std::collections::BTreeMap;
 
 impl Coordinator {
@@ -176,6 +173,12 @@ impl Coordinator {
                 .filter(|id| !listed.contains_key(*id))
                 .cloned()
                 .collect();
+            // What happened while the connection was down is news too.
+            for (id, brief) in &listed {
+                if alert::began(self.briefs.get(id), brief, self.selected.as_deref()).is_some() {
+                    self.alerts.begin(id);
+                }
+            }
             self.briefs = listed;
             self.approvals.clear();
             self.watched = true;
@@ -189,18 +192,11 @@ impl Coordinator {
 
         for brief in briefs {
             let id = brief.id.clone();
-            let needs = matches!(
-                brief.attention(),
-                Attention::Asking | Attention::Failed | Attention::Unseen
-            );
             let old = self.briefs.insert(id.clone(), brief);
-            let began = old
-                .is_some_and(|old| matches!(old.attention(), Attention::Running | Attention::Idle));
+            let selected = self.selected.as_deref();
 
-            let brief = &self.briefs[&id];
-            let shown = in_shown_tree(brief, self.selected.as_deref());
-            if began && needs && shown {
-                self.notify = Some(format!("{}: {}", label(&self.briefs, &id), news(brief)));
+            if alert::began(old.as_ref(), &self.briefs[&id], selected).is_some() {
+                self.alerts.begin(&id);
             }
         }
         self.watched = true;

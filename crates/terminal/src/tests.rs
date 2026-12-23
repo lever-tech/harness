@@ -1,6 +1,7 @@
 use super::*;
 use lh_front::keys::Code;
 use lh_front::line::{Span, Style};
+use lh_front::notify::State;
 use lh_front::theme::{Color, Look};
 use std::{
     io::{Read, Write},
@@ -829,22 +830,88 @@ fn resumed_terminal_modes_are_balanced_after_leaving() {
     modes_balanced(&pty, 2);
 }
 
-/// A notification rings once and cannot inject terminal controls or exceed 200 characters.
+fn ring(title: &str, body: &str) -> Ring {
+    Ring {
+        session: None,
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
+/// A ring cannot inject terminal controls, exceed 200 characters or be read
+/// as another command, and goes through tmux to the terminal outside.
 #[test]
-fn notifications_emit_a_bell_and_a_bounded_control_free_osc_message() {
+fn a_ring_is_a_bell_and_a_bounded_control_free_osc_message() {
+    let both = [How::Desktop, How::Bell];
+    let text = format!("x\x07\x1b\r\n\u{009b}\u{202e}-{}tail", "界".repeat(194));
+
+    assert_eq!(
+        report::ring(&ring("fix", &text), &both, false),
+        format!("\x07\x1b]9;fix: x-{}\x1b\\", "界".repeat(193))
+    );
+    assert_eq!(report::ring(&ring("a", "b"), &[How::Bell], true), "\x07");
+    assert_eq!(
+        report::ring(&ring("a", "b"), &[How::Desktop], true),
+        "\x1bPtmux;\x1b\x1b]9;a: b\x07\x1b\\"
+    );
+    assert_eq!(
+        report::ring(&ring("4;1;50", "b"), &[How::Desktop], false),
+        "\x1b]9; 4;1;50: b\x1b\\"
+    );
+    assert_eq!(report::ring(&ring("a", "b"), &[], false), "");
+}
+
+fn record(id: Option<&str>, state: State) -> Record {
+    Record {
+        id: id.map(str::to_owned),
+        state,
+        title: "t".into(),
+        message: None,
+    }
+}
+
+/// Status is said once for each change, and leaving takes all of it back.
+#[test]
+fn a_status_is_reported_when_it_changes_and_cleared_on_the_way_out() {
     let pty = Pty::new();
     let mut terminal = pty.terminal();
     pty.output();
-    let text = format!("fix\x07\x1b\r\n\t\u{009b}\u{009c}-{}tail", "界".repeat(196));
 
-    terminal.notify(&text).unwrap();
+    terminal.report(&[record(None, State::Working)]).unwrap();
+    let said = "\x1b]7501;state=working:app=lh:title=dA==\x1b\\";
+    assert_eq!(pty.output(), said);
+    terminal.report(&[record(None, State::Working)]).unwrap();
+    assert!(pty.output().is_empty());
 
+    terminal
+        .report(&[
+            record(None, State::Working),
+            record(Some("a b"), State::Blocked),
+        ])
+        .unwrap();
     assert_eq!(
         pty.output(),
-        format!("\x07\x1b]9;fix-{}\x1b\\", "界".repeat(196))
+        "\x1b]7501;state=blocked:kind=permission:app=lh:title=dA==:id=a-b\x1b\\"
     );
-    terminal.notify("next").unwrap();
-    assert_eq!(pty.output(), "\x07\x1b]9;next\x1b\\");
+
+    drop(terminal);
+    assert!(pty.output().contains("\x1b]7501;state=clear\x1b\\"));
+}
+
+/// Clearing a record clears what is beneath it, so what stays is said again.
+#[test]
+fn a_record_that_outlives_the_one_above_it_is_said_again() {
+    let mut told = report::Reported::default();
+    let (a, b) = (
+        record(Some("a"), State::Done),
+        record(Some("a/b"), State::Working),
+    );
+    told.change(&[a, b.clone()]);
+
+    assert_eq!(
+        told.change(&[b]),
+        "\x1b]7501;state=clear:id=a\x1b\\\x1b]7501;state=working:app=lh:title=dA==:id=a/b\x1b\\"
+    );
 }
 
 /// Window titles use OSC 2, cannot inject controls, and count Unicode characters, not bytes.

@@ -86,9 +86,12 @@ styling is three sheets over one another, `tokens.css` -> `shell.css` ->
    - `objects.mjs`: a session's stored files (`object/<session>/<sha256>`)
      fetched through the link and held as a bounded set of `blob:` addresses,
      since an `<img src>` carries no bearer. No DOM. Node tests it.
+   - `notify.mjs`: a ring of the coordinator's as the device shows it, and
+     `sw.js`, the worker a phone needs to show one and the page to come back
+     from it. Neither decides what rings. Node tests the first.
    - `web.mjs`: boot and wiring of the bridge, the transport, the timers and
      the views, plus history, the settings the server keeps — declared in
-     `crates/serve/src/prefs.rs`: title, theme, ground, layout. Not one
+     `crates/serve/src/prefs.rs`: title, theme, ground, layout, notify. Not one
      of them says how much of a session shows when it opens: prefs never reach
      the wasm coordinator, so every page opens at the level its code defaults
      to and the person moves from there.

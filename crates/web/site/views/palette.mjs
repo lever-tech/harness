@@ -560,7 +560,8 @@ export class PaletteView {
     const values = preferences.values ?? {};
 
     return schema
-      .filter((setting) => offered(setting, values).length > 1)
+      // What rings is no look of the page: `notifications` is where it is set.
+      .filter((setting) => setting.key !== 'notify' && offered(setting, values).length > 1)
       .map((setting) =>
         item(setting.key, () => this.openSetting(setting.key), {
           now: values[setting.key] ?? setting.default ?? '',
@@ -680,6 +681,18 @@ export class PaletteView {
 
     if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
       own.push(item('notifications', () => this.handlers.onNotifications(), { now: 'off', about: 'tell me when a session asks' }));
+    } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      const preferences = this.handlers.preferences();
+      const setting = preferences?.schema?.find((row) => row.key === 'notify');
+
+      if (setting) {
+        const act = () => {
+          this.open(null, 'appearance');
+          this.openSetting('notify');
+        };
+
+        own.push(item('notifications', act, { now: preferences.values?.notify ?? setting.default, about: setting.about ?? '' }));
+      }
     }
 
     const all = [...rows, ...own.filter((row) => !named.has(row.name) && !inert.has(row.name))];

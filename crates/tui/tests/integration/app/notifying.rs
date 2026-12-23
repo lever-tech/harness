@@ -1,227 +1,260 @@
-//! New attention is announced once, only beyond the focused screen.
+//! What needs the person rings when they are away, once, and only if it lasts.
 use super::sessions::{at, brief, done, known};
 use super::*;
+use lh_front::notify::{Need, Notify, Ring, Sessions, State, When};
+use lh_view::alert::{APART_MS, STANDS_MS};
 
-/// Each newly urgent state announces itself from either quiet state, once per transition.
+fn away() -> App {
+    let mut app = following();
+    app.handle(Occurrence::Focused(false), 0);
+    app
+}
+
+fn asking(id: &str) -> Brief {
+    at(brief(id, 1), Phase::Approval)
+}
+
+/// What the client is asked to ring as time comes to `now_ms`.
+fn rings(app: &mut App, now_ms: u64) -> Vec<Ring> {
+    app.handle(Occurrence::Due, now_ms)
+        .into_iter()
+        .filter_map(|intent| match intent {
+            Intent::Ring(ring) => Some(ring),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What `briefs`, told at `now_ms`, ring once they have stood.
+fn stood(app: &mut App, briefs: Vec<Brief>, now_ms: u64) -> Vec<String> {
+    known(app, briefs, now_ms);
+    rings(app, now_ms + STANDS_MS)
+        .into_iter()
+        .map(|ring| format!("{}: {}", ring.title, ring.body))
+        .collect()
+}
+
 #[test]
-fn an_unfocused_session_notifies_once_when_work_or_idleness_becomes_a_need() {
+fn a_session_that_begins_to_need_the_person_rings_once_from_either_quiet_state() {
     let idle = brief("other", 1);
-    let running = at(idle.clone(), Phase::Tool);
-    let asking = at(idle.clone(), Phase::Approval);
-    let unseen = done(idle.clone(), 4);
+    let mut asks = asking("other");
+    asks.call = Some("git push\n--force".into());
     let failed = Brief {
         fault: Some("broken".into()),
         ..idle.clone()
     };
+    let mut ended = done(idle.clone(), 4);
+    ended.ended.as_mut().unwrap().said = Some("Pushed to main.\nNext".into());
 
-    for old in [idle, running] {
-        for (new, state) in [
-            (&asking, "asks you"),
-            (&failed, "failed · broken"),
-            (&unseen, "done"),
+    for old in [idle.clone(), at(idle, Phase::Tool)] {
+        for (new, said) in [
+            (&asks, "other: asks you · git push"),
+            (&failed, "other: failed · broken"),
+            (&ended, "other: done · Pushed to main."),
         ] {
-            let mut app = following();
-            app.handle(Occurrence::Focused(false), 0);
-            assert!(known(&mut app, vec![old.clone()], 0).is_empty());
-
-            assert_eq!(
-                known(&mut app, vec![new.clone()], 1),
-                [Intent::Notify(format!("other: {state}"))]
-            );
-            assert!(known(&mut app, vec![new.clone()], 2).is_empty());
+            let mut app = away();
+            known(&mut app, vec![old.clone()], 0);
+            assert_eq!(stood(&mut app, vec![new.clone()], 1), [said]);
+            assert!(stood(&mut app, vec![new.clone()], 10_000).is_empty());
         }
     }
 }
 
-/// The word that rings says of what, so it can be judged from where it is read.
+/// Answered at another client within the moment, it is no news to anyone.
 #[test]
-fn a_notification_says_what_is_asked_and_how_an_answer_begins() {
-    let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
+fn a_need_that_does_not_last_does_not_ring() {
+    let mut app = away();
     known(&mut app, vec![brief("other", 1)], 0);
+    known(&mut app, vec![asking("other")], 0);
+    assert!(rings(&mut app, STANDS_MS - 1).is_empty());
 
-    let mut asking = at(brief("other", 1), Phase::Approval);
-    asking.call = Some("git push\n--force".into());
-    assert_eq!(
-        known(&mut app, vec![asking], 1),
-        [Intent::Notify("other: asks you · git push".into())]
+    known(
+        &mut app,
+        vec![at(brief("other", 1), Phase::Tool)],
+        STANDS_MS - 1,
     );
-
-    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 2);
-    let mut ended = done(brief("other", 1), 4);
-    ended.ended.as_mut().unwrap().said = Some("Pushed to main.\nNext".into());
-    assert_eq!(
-        known(&mut app, vec![ended], 3),
-        [Intent::Notify("other: done · Pushed to main.".into())]
-    );
+    assert!(rings(&mut app, 60_000).is_empty());
 }
 
-/// Attaching out of focus does not ring for questions, failures or results already waiting.
+/// The client says when it is to look again, so a ring waits for no key.
 #[test]
-fn first_sight_of_a_session_never_notifies() {
-    let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
+fn the_moment_a_need_has_stood_is_one_the_client_wakes_at() {
+    let mut app = away();
+    known(&mut app, vec![brief("other", 1)], 0);
+    known(&mut app, vec![asking("other")], 100);
+
+    assert_eq!(app.due(100), Some(100 + STANDS_MS));
+}
+
+#[test]
+fn what_was_waiting_when_the_client_came_does_not_ring() {
+    let mut app = away();
     let failed = Brief {
         fault: Some("broken".into()),
         ..brief("failed", 1)
     };
+    let waiting = vec![asking("asks"), failed, done(brief("ended", 1), 4)];
 
-    assert!(
-        known(
-            &mut app,
-            vec![
-                at(brief("asks", 1), Phase::Approval),
-                failed,
-                done(brief("ended", 1), 4),
-            ],
-            1,
-        )
-        .is_empty()
-    );
+    assert!(stood(&mut app, waiting, 1).is_empty());
     assert!(text(&mut app).contains("3 asks"));
 }
 
-/// A focused screen uses its border, both by default and after focus returns.
+/// A person at the client sees it there, unless the file says to ring anyway.
 #[test]
-fn focused_transitions_update_the_border_without_notifying() {
-    let mut app = following();
-    assert!(known(&mut app, vec![brief("other", 1)], 0).is_empty());
-    assert!(known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 1).is_empty());
-    assert!(text(&mut app).contains("1 asks"));
-
-    app.handle(Occurrence::Focused(false), 2);
-    assert!(known(&mut app, vec![brief("other", 1)], 2).is_empty());
-    app.handle(Occurrence::Focused(true), 3);
-    assert!(known(&mut app, vec![done(brief("other", 1), 4)], 3).is_empty());
-    assert!(text(&mut app).contains("1 asks"));
-}
-
-/// Already needing the person is not another arrival, even when the kind of need changes.
-#[test]
-fn changes_between_needs_and_changes_back_to_work_do_not_notify() {
-    let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
-    known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 0);
-    let failed = Brief {
-        fault: Some("broken".into()),
-        ..brief("other", 1)
-    };
-
-    for update in [
-        failed,
-        done(brief("other", 1), 4),
-        at(brief("other", 1), Phase::Tool),
-    ] {
-        assert!(known(&mut app, vec![update], 1).is_empty());
+fn a_person_who_is_here_is_not_rung_unless_they_ask_to_be() {
+    for (when, expected) in [(When::Away, 0), (When::Always, 1)] {
+        let mut app = following();
+        app.set_notify(Notify {
+            when,
+            ..Notify::default()
+        });
+        known(&mut app, vec![brief("other", 1)], 0);
+        assert_eq!(stood(&mut app, vec![asking("other")], 1).len(), expected);
+        assert!(text(&mut app).contains("1 asks"));
     }
-    assert!(!text(&mut app).contains("waiting"));
-    assert_eq!(
-        known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 2),
-        [Intent::Notify("other: asks you".into())]
-    );
 }
 
-/// A batch announces each new need under its updated label, including the shown session.
+/// tmux may never speak of focus: a client left untouched is one left, and
+/// one word of focus settles it.
 #[test]
-fn each_new_need_in_a_batch_notifies_with_the_sessions_current_name() {
+fn a_terminal_that_never_says_so_is_left_once_nothing_is_done_in_it() {
     let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
-    known(&mut app, vec![brief("root", 1), brief("other", 1)], 0);
+    app.set_focus_unsure();
+    app.handle(Occurrence::Key(key("a")), 100_000);
+    known(&mut app, vec![brief("other", 1)], 100_000);
+    assert!(stood(&mut app, vec![asking("other")], 110_000).is_empty());
+
+    known(&mut app, vec![brief("other", 1)], 120_000);
+    assert_eq!(stood(&mut app, vec![asking("other")], 170_000).len(), 1);
+
+    app.handle(Occurrence::Focused(true), 180_000);
+    known(&mut app, vec![brief("other", 1)], 180_000);
+    assert!(stood(&mut app, vec![asking("other")], 900_000).is_empty());
+}
+
+#[test]
+fn a_need_that_turns_into_another_does_not_ring_again() {
+    let mut app = away();
+    known(&mut app, vec![brief("other", 1)], 0);
+    assert_eq!(stood(&mut app, vec![asking("other")], 1).len(), 1);
+    assert!(stood(&mut app, vec![done(brief("other", 1), 4)], 10_000).is_empty());
+}
+
+/// Many at once are one ring, and what follows close waits for its turn.
+#[test]
+fn needs_that_come_together_are_one_ring() {
+    let mut app = away();
+    known(
+        &mut app,
+        vec![brief("root", 1), brief("other", 1), brief("late", 1)],
+        0,
+    );
     let renamed = Brief {
         name: Some("fix-login".into()),
-        ..at(brief("other", 1), Phase::Approval)
+        ..asking("other")
     };
+    known(&mut app, vec![done(brief("root", 1), 4), renamed], 0);
 
+    let one = rings(&mut app, STANDS_MS);
     assert_eq!(
-        known(&mut app, vec![done(brief("root", 1), 4), renamed], 1),
-        [
-            Intent::Notify("root: done".into()),
-            Intent::Notify("fix-login: asks you".into()),
-        ]
+        one,
+        [Ring {
+            session: None,
+            title: "2 sessions need you".into(),
+            body: "fix-login: asks you · root: done".into(),
+        }]
     );
+
+    known(&mut app, vec![asking("late")], STANDS_MS);
+    assert!(rings(&mut app, 2 * STANDS_MS).is_empty());
+    assert_eq!(rings(&mut app, STANDS_MS + APART_MS).len(), 1);
 }
 
-/// A list that answers a watch is not news, however its rows stand, and
-/// never is a session this client has not seen before.
+/// What began while the connection was down is news when it is back; a
+/// session nobody here has seen is not.
 #[test]
-fn a_list_that_answers_a_watch_is_not_news_but_a_change_after_it_is() {
-    let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
+fn a_need_that_began_while_the_connection_was_down_rings() {
+    let mut app = away();
     known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 0);
 
-    // The whole list again, now asking: what is already known is no arrival.
     app.handle(Occurrence::Found, 1);
-    assert!(known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 2).is_empty());
-
-    // Nor is a row no one here has seen, whatever it needs.
-    app.handle(Occurrence::Found, 3);
-    let fresh = [
-        at(brief("other", 1), Phase::Approval),
-        at(brief("fresh", 1), Phase::Approval),
-    ];
-    assert!(known(&mut app, fresh.into(), 4).is_empty());
-
-    // A change after the list is news, as it was before it.
-    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 5);
-    assert_eq!(
-        known(&mut app, vec![at(brief("other", 1), Phase::Approval)], 6),
-        [Intent::Notify("other: asks you".into())]
-    );
+    let list = vec![asking("other"), asking("fresh")];
+    assert_eq!(stood(&mut app, list, 2), ["other: asks you"]);
 }
 
-/// A client asked not to notify says nothing, and says it again once told
-/// to: the need is still shown by the border.
 #[test]
-fn notification_can_be_turned_off_and_on() {
-    let mut app = following();
-    app.set_notify(false);
-    app.handle(Occurrence::Focused(false), 0);
-    known(&mut app, vec![brief("other", 1)], 0);
+fn the_file_says_which_needs_ring_and_whose() {
+    let only = |notify: Notify| {
+        let mut app = away();
+        app.set_notify(notify);
+        known(&mut app, vec![brief("root", 1), brief("other", 1)], 0);
+        stood(
+            &mut app,
+            vec![asking("root"), done(brief("other", 1), 4)],
+            1,
+        )
+    };
 
-    let asking = at(brief("other", 1), Phase::Approval);
-    assert!(known(&mut app, vec![asking.clone()], 1).is_empty());
-
-    // The need is not news once said, so let it work again before it asks.
-    known(&mut app, vec![at(brief("other", 1), Phase::Tool)], 2);
-    app.set_notify(true);
+    assert!(only(Notify::silent()).is_empty());
     assert_eq!(
-        known(&mut app, vec![asking], 3),
-        [Intent::Notify("other: asks you".into())]
+        only(Notify {
+            on: vec![Need::Done],
+            ..Notify::default()
+        }),
+        ["other: done"]
+    );
+    assert_eq!(
+        only(Notify {
+            sessions: Sessions::Shown,
+            ..Notify::default()
+        }),
+        ["root: asks you"]
     );
 }
 
-/// A session put away makes no sound from outside the tree the person is
-/// shown: a run that is not listed does not ring the screen, but one in the
-/// shown session's tree does.
+/// A run that is in no list does not ring from outside the tree on screen.
 #[test]
 fn a_put_away_session_rings_only_inside_the_shown_tree() {
-    let put_away = |id: &str, at_ms: u64| Brief {
-        archived: true,
-        ..brief(id, at_ms)
-    };
-    let asking_later = |id: &str| Brief {
-        archived: true,
-        ..at(brief(id, 1), Phase::Approval)
-    };
+    for (id, expected) in [("other", 0), ("root/child", 1)] {
+        let put_away = |brief: Brief| Brief {
+            archived: true,
+            ..brief
+        };
+        let mut app = away();
+        known(&mut app, vec![put_away(brief(id, 1))], 0);
+        assert_eq!(
+            stood(&mut app, vec![put_away(asking(id))], 1).len(),
+            expected
+        );
+    }
+}
 
-    // `following()` shows `root`: its children are in its tree, `other/` is not.
+/// The terminal is told of the session on screen and of the agents beneath it
+/// that do something, and of nobody else's.
+#[test]
+fn a_terminal_is_told_of_the_session_on_screen_and_what_works_beneath_it() {
     let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
-    assert!(known(&mut app, vec![put_away("other", 1)], 0).is_empty());
-    assert!(known(&mut app, vec![asking_later("other")], 1).is_empty());
+    known(
+        &mut app,
+        vec![
+            at(brief("root", 1), Phase::Tool),
+            asking("root/child"),
+            brief("root/quiet", 1),
+            asking("other"),
+        ],
+        0,
+    );
+    let told: Vec<_> = app
+        .records()
+        .into_iter()
+        .map(|record| (record.id, record.state))
+        .collect();
 
-    let mut app = following();
-    app.handle(Occurrence::Focused(false), 0);
-    assert!(known(&mut app, vec![put_away("root/child", 1)], 0).is_empty());
     assert_eq!(
-        known(
-            &mut app,
-            vec![Brief {
-                archived: true,
-                ..at(brief("root/child", 1), Phase::Approval)
-            }],
-            1
-        ),
-        [Intent::Notify("child: asks you".into())]
+        told,
+        [
+            (None, State::Working),
+            (Some("child".into()), State::Blocked)
+        ]
     );
 }

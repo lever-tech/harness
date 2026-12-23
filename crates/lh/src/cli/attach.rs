@@ -7,7 +7,7 @@
 use super::{
     Invocation, config_path,
     resolve::{self, Wanted},
-    setup,
+    setup, tell,
 };
 use lh_client::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_core::time::Wall;
@@ -16,6 +16,7 @@ use lh_core::{
     text::shell_word,
 };
 use lh_daemon::client::Connection;
+use lh_front::notify::{Notify, Report};
 use lh_host::{
     clock::Clock,
     config::{Config, Paths},
@@ -245,7 +246,14 @@ fn open(
     let name: String = connection.identity().into();
     let mut app = App::new(session, name.clone(), origin, env, width, height)
         .map_err(|fault| Error::new("Keymap").with(Fact::Reason(format!("{fault:?}"))))?;
-    app.set_notify(notify);
+    app.set_notify(notify.clone());
+    // tmux says it only where `focus-events` is on, and screen never does.
+    if ["TMUX", "STY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some())
+    {
+        app.set_focus_unsure();
+    }
     app.set_zoom(zoom);
 
     if let Some(keymap) = keymap {
@@ -261,6 +269,12 @@ fn open(
         // The drafts sent and not heard kept yet: what a client going waits
         // for, a bounded while.
         sent: Sent::default(),
+        resume: notify
+            .report
+            .contains(&Report::Resume)
+            .then(tell::Resume::here)
+            .flatten(),
+        notify,
     };
 
     // However the loop ends — the key that quits, a hangup, a fault of the
@@ -282,6 +296,9 @@ struct Client {
     clock: Clock,
     connection: Option<Connection>,
     sent: Sent,
+    notify: Notify,
+    /// How the terminal is told what brings this client back, where it asks.
+    resume: Option<tell::Resume>,
 }
 
 impl Client {
@@ -298,7 +315,8 @@ impl Client {
             connection,
             name,
             sent,
-            ..
+            notify,
+            resume,
         } = self;
         let client: &str = name;
         let stats_state = super::state_dir(invocation).ok();
@@ -415,7 +433,18 @@ impl Client {
 
                         Intent::DiscardInput => terminal.discard_input()?,
 
-                        Intent::Notify(text) => terminal.notify(&text)?,
+                        Intent::Ring(ring) => {
+                            let first = stats_state
+                                .as_deref()
+                                .is_none_or(|state| tell::first(state, &ring, clock.wall()));
+
+                            if first {
+                                terminal.ring(&ring, &notify.how)?;
+                                if let Err(error) = tell::run(&notify.command, &ring) {
+                                    happened.push_back(Occurrence::Problem(error));
+                                }
+                            }
+                        }
 
                         Intent::Copy(text) => {
                             terminal.copy(&text)?;
@@ -584,7 +613,15 @@ impl Client {
 
                         // What is typed goes before the client does, and the
                         // owner says whether it kept it.
-                        Intent::Quit => return Ok(0),
+                        Intent::Quit => {
+                            if let Some(gone) = resume
+                                .as_mut()
+                                .and_then(|resume| resume.clear(clock.wall()))
+                            {
+                                terminal.command(&gone)?;
+                            }
+                            return Ok(0);
+                        }
                     }
                 }
 
@@ -598,6 +635,18 @@ impl Client {
             let screen = app.screen(at);
             terminal.title(&screen.title)?;
             terminal.paint(&screen.lines, screen.caret)?;
+            if notify.report.contains(&Report::Status) {
+                terminal.report(&app.records())?;
+            }
+            if let Some(resume) = resume {
+                let session = app.saved().then(|| app.session());
+                let argv =
+                    session.and_then(|session| tell::argv(invocation, reach(invocation), session));
+
+                if let Some(said) = resume.change(argv, clock.wall()) {
+                    terminal.command(&said)?;
+                }
+            }
 
             // A draw is the shortest wait worth having. A reply being shown out
             // asks to be drawn as often as its front moves, which on a long answer
@@ -680,7 +729,14 @@ impl Client {
                     // The terminal paints anew after a stop; nothing was missed
                     // that the connection does not still hold. Its size may be
                     // another by now.
-                    Input::Resumed => happened.push_back(resized(terminal)),
+                    Input::Resumed => {
+                        // Another program had the terminal, and may have left
+                        // it with its own way back.
+                        if let Some(resume) = resume {
+                            resume.again();
+                        }
+                        happened.push_back(resized(terminal));
+                    }
                 }
             }
         }
@@ -747,13 +803,27 @@ pub(super) fn reopen(invocation: &Invocation<'_>, session: &str) -> Option<Strin
     }
 
     let mut words = vec!["lh".to_owned()];
-    words.extend(config_flag(invocation));
-    words.extend(state_flag(invocation));
-    words.extend(host_flag(invocation));
-    words.push("--session".to_owned());
-    words.push(shell_word(session));
+    words.extend(reach(invocation));
+    words.extend(["--session".to_owned(), session.to_owned()]);
 
+    let words: Vec<String> = words.iter().map(|word| shell_word(word)).collect();
     Some(words.join(" "))
+}
+
+/// The flags that reach this client's owner where lh would not find it by
+/// itself.
+fn reach(invocation: &Invocation<'_>) -> Vec<String> {
+    [
+        config_flag(invocation),
+        state_flag(invocation),
+        invocation
+            .get("host")
+            .map(|command| ["--host".to_owned(), command.to_owned()]),
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .collect()
 }
 
 /// `--config FILE` for the file this client read, where that is not the one lh
@@ -761,13 +831,13 @@ pub(super) fn reopen(invocation: &Invocation<'_>, session: &str) -> Option<Strin
 /// The path is named whole, so the line works from whatever directory the
 /// person runs it in; one whose place cannot be named is said as it was given
 /// rather than dropped.
-fn config_flag(invocation: &Invocation<'_>) -> Option<String> {
+fn config_flag(invocation: &Invocation<'_>) -> Option<[String; 2]> {
     let given = invocation.get("config")?;
     let path = super::config_path(invocation).unwrap_or_else(|_| PathBuf::from(given));
 
     match Paths::discover().ok().map(|paths| paths.config) {
         Some(found) if found == path => None,
-        _ => Some(format!("--config {}", shell_word(&path.to_string_lossy()))),
+        _ => Some(["--config".to_owned(), path.to_string_lossy().into_owned()]),
     }
 }
 
@@ -776,7 +846,7 @@ fn config_flag(invocation: &Invocation<'_>) -> Option<String> {
 /// default, or one named another way that comes to the same place, says
 /// nothing a command needs. The path is named whole, so the line works from
 /// whatever directory the person runs it in.
-fn state_flag(invocation: &Invocation<'_>) -> Option<String> {
+fn state_flag(invocation: &Invocation<'_>) -> Option<[String; 2]> {
     let given = invocation.get("state-dir")?;
     let dir = super::state_dir(invocation)
         .ok()
@@ -785,19 +855,8 @@ fn state_flag(invocation: &Invocation<'_>) -> Option<String> {
 
     match lh_host::config::state_root().ok() {
         Some(found) if found == dir => None,
-        _ => Some(format!(
-            "--state-dir {}",
-            shell_word(&dir.to_string_lossy())
-        )),
+        _ => Some(["--state-dir".to_owned(), dir.to_string_lossy().into_owned()]),
     }
-}
-
-/// `--host COMMAND` for the owner a far client reached, quoted whole: it is
-/// one word of this line, however many of a shell's it is.
-fn host_flag(invocation: &Invocation<'_>) -> Option<String> {
-    let command = invocation.get("host")?;
-
-    Some(format!("--host {}", shell_word(command)))
 }
 
 /// What became of the drafts a client sent on its way out.

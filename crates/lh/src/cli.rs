@@ -14,6 +14,7 @@ mod serve;
 mod sessions;
 mod setup;
 mod stats;
+mod tell;
 use grammar::*;
 use help::*;
 use lh_config::roff;
@@ -38,6 +39,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+pub use tell::take_token;
 
 /// Each command's words, usage, one-line purpose, and handler.
 /// The usage is also the grammar: `--name` is an option taking the value named

@@ -93,6 +93,17 @@ pub(super) const BUNDLED: &[Asset] = &[
         include_bytes!("../../web/site/notice.mjs"),
     ),
     (
+        // A ring as the device shows it, and the worker a phone shows it by.
+        "/notify.mjs",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../web/site/notify.mjs"),
+    ),
+    (
+        "/sw.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../web/site/sw.js"),
+    ),
+    (
         "/views/sidebar.mjs",
         "text/javascript; charset=utf-8",
         include_bytes!("../../web/site/views/sidebar.mjs"),

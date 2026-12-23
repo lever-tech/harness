@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -53,7 +54,13 @@ fn main() {
                 // is never the window manager's decision alone.
                 .min_inner_size(360.0, 360.0)
                 .decorations(ricing.decorations)
-                .transparent(ricing.is_clear());
+                .transparent(ricing.is_clear())
+                // The page asks only when the person turns its notifications
+                // on: that is the answer, and a second prompt adds nothing.
+                .on_permission_request(|_, kind| match kind {
+                    PermissionKind::Notifications => PermissionResponse::Allow,
+                    _ => PermissionResponse::Default,
+                });
 
             // The one word the host writes into the page, and only for the
             // clear ground: before any of the page's own scripts run, so the

@@ -11,6 +11,7 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod acts;
+pub mod alert;
 pub mod attachments;
 pub mod command;
 pub mod outline;

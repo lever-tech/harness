@@ -17,31 +17,19 @@ mod zoom;
 
 use lh_config::tree::Tree;
 use lh_core::error::{Error, Result};
-use lh_front::{border::Status, theme::Theme, zoom::Zoom};
+use lh_front::{border::Status, notify::Notify, theme::Theme, zoom::Zoom};
 use std::collections::BTreeMap;
 
 /// What a file says of a client. A field the file leaves out has the value
 /// of `Looks::default()`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Looks {
     pub theme: Theme,
     pub status: Status,
-    pub notify: bool,
+    pub notify: Notify,
     /// Each key sequence as the client reads it, and the command it runs.
     pub keys: BTreeMap<String, String>,
     pub zoom: Zoom,
-}
-
-impl Default for Looks {
-    fn default() -> Self {
-        Self {
-            theme: Theme::default(),
-            status: Status::default(),
-            notify: true,
-            keys: BTreeMap::new(),
-            zoom: Zoom::default(),
-        }
-    }
 }
 
 impl Looks {

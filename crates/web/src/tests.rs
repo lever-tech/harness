@@ -3616,34 +3616,73 @@ fn a_withdrawn_prompt_comes_back_to_the_draft() {
     }
 }
 
+/// The page looks again, away or not, with its setting.
+fn look(page: &mut Page, now_ms: u64, away: bool, notify: &str) -> Value {
+    page.act(json!({"type": "sight", "now_ms": now_ms, "away": away, "notify": notify}))
+}
+
+/// What rings by the time a need that begins now has stood long enough.
+fn rung(page: &mut Page, now_ms: u64, away: bool, notify: &str) -> Value {
+    assert_eq!(look(page, now_ms, away, notify)["notify"], Value::Null);
+    look(page, now_ms + 1_500, away, notify)["notify"].clone()
+}
+
 #[test]
-fn notify_fires_only_on_attention_transition_from_running_or_idle() {
+fn a_need_rings_once_it_stood_and_only_as_the_page_says() {
     let mut page = Page::new();
     page.act(json!({"type": "connect", "client": CLIENT}));
     page.down(&hello());
-    let with = |id: &str, phase: Phase| Brief {
+    let with = |phase: Phase| Brief {
         phase: Some(phase),
-        ..brief(id)
+        ..brief("s1")
     };
 
-    // The first list of a connection is no news, even of one asking.
-    let snapshot = page.down(&briefs(vec![
-        with("s1", Phase::Tool),
-        with("s2", Phase::Approval),
-    ]));
-    assert!(snapshot.get("notify").is_none());
+    // The first list of a page is no news, even of one asking.
+    page.down(&briefs(vec![with(Phase::Approval)]));
+    assert_eq!(rung(&mut page, 0, true, "all"), Value::Null);
 
-    let asking = page.down(&briefs(vec![with("s1", Phase::Approval)]));
-    let text = asking["notify"].as_str().expect("running to asking");
-    assert!(text.contains("s1"), "notify names session: {text}");
+    let mut now = 10_000;
+    for (away, notify, rings) in [
+        (true, "all", true),
+        (true, "needed", true),
+        (false, "all", false),
+        (true, "off", false),
+    ] {
+        page.down(&briefs(vec![with(Phase::Tool)]));
+        page.down(&briefs(vec![with(Phase::Approval)]));
 
-    let again = page.down(&briefs(vec![with("s1", Phase::Approval)]));
-    assert!(again.get("notify").is_none());
-    assert!(
-        page.down(&briefs(vec![brief("s1")]))
-            .get("notify")
-            .is_none()
-    );
+        let said = rung(&mut page, now, away, notify);
+        match rings {
+            true => assert_eq!(
+                said,
+                json!({"session": "s1", "title": "s1", "body": "asks you"})
+            ),
+            false => assert_eq!(said, Value::Null, "{away} {notify}"),
+        }
+        assert_eq!(
+            look(&mut page, now + 1_501, true, "all")["notify"],
+            Value::Null
+        );
+        now += 10_000;
+    }
+}
+
+#[test]
+fn what_happened_while_the_page_was_offline_rings_when_it_is_back() {
+    let mut page = Page::new();
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    let with = |phase: Phase| Brief {
+        phase: Some(phase),
+        ..brief("s1")
+    };
+    page.down(&briefs(vec![with(Phase::Tool)]));
+
+    page.act(json!({"type": "lost"}));
+    page.act(json!({"type": "connect", "client": CLIENT}));
+    page.down(&hello());
+    page.down(&briefs(vec![with(Phase::Approval)]));
+    assert_eq!(rung(&mut page, 0, true, "all")["session"], "s1");
 }
 
 #[test]
@@ -6771,11 +6810,10 @@ fn a_put_away_session_rings_only_inside_the_selected_tree() {
     page.act(json!({"type": "select", "session": "s1"}));
 
     // A put-away session outside the selected tree stays silent.
-    let silent = page.down(&briefs(vec![with("other/x", Phase::Approval, true)]));
-    assert!(silent.get("notify").is_none(), "{silent}");
+    page.down(&briefs(vec![with("other/x", Phase::Approval, true)]));
+    assert_eq!(rung(&mut page, 0, true, "all"), Value::Null);
 
     // One inside the selected session's tree rings.
-    let rings = page.down(&briefs(vec![with("s1/child", Phase::Approval, true)]));
-    let text = rings["notify"].as_str().expect("the shown tree rings");
-    assert!(text.contains("child"), "{text}");
+    page.down(&briefs(vec![with("s1/child", Phase::Approval, true)]));
+    assert_eq!(rung(&mut page, 10_000, true, "all")["title"], "child");
 }

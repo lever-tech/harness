@@ -10,6 +10,7 @@ import { SidebarView, NARROW, neighbor, setText, PANE_MIN, RAIL_DEFAULT, RAIL_MA
 import { TranscriptView } from './views/transcript.mjs';
 import { ComposerView } from './views/composer.mjs';
 import { PaletteView } from './views/palette.mjs';
+import { Notifier } from './notify.mjs';
 import { StatsView, statsAnswer } from './views/stats.mjs';
 
 const THEME_KEY = 'lh.theme.v1';
@@ -646,7 +647,7 @@ async function requestPreferences(init = {}) {
   }
 }
 
-const PREF_DEFAULTS = { theme: 'system', ground: 'solid', layout: 'compact', title: 'name' };
+const PREF_DEFAULTS = { theme: 'system', ground: 'solid', layout: 'compact', title: 'name', notify: 'all' };
 
 function syncPreferences(values, persist) {
   for (const [key, fallback] of Object.entries(PREF_DEFAULTS)) {
@@ -867,6 +868,10 @@ const statsView = new StatsView(async (query) => {
     headers: { accept: 'application/json' },
   });
   return statsAnswer(response);
+});
+
+const notifier = new Notifier((session) => {
+  if (session && session !== state?.selected) selectSession(session);
 });
 
 const paletteView = new PaletteView(dom, {
@@ -1441,13 +1446,7 @@ function apply(answer, sent) {
     paletteView.open(answer.ask);
   }
 
-  if (answer.notify && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-    try {
-      new Notification('lever harness', { body: answer.notify });
-    } catch {
-      // Ignore restricted notification context.
-    }
-  }
+  if (answer.notify) void notifier.show(answer.notify);
 
   if (Array.isArray(answer.up) && answer.up.length > 0) {
     transport?.sendUp(answer.up);
@@ -1553,6 +1552,12 @@ function scheduleNoticeTick() {
   }, Math.max(0, due - now));
 }
 
+/** The person is not at the page: it is hidden, or something else has the
+ *  keyboard, as a window under another one is no sight of anything. */
+function away() {
+  return document.hidden || !document.hasFocus();
+}
+
 function syncSight(force) {
   clearTimeout(seenTimer);
   seenTimer = 0;
@@ -1560,7 +1565,7 @@ function syncSight(force) {
   if (!bridge || fatal !== '' || state?.connection !== 'online') return;
 
   const eligible =
-    !document.hidden &&
+    !away() &&
     Boolean(state.selected) &&
     Boolean(state.seen_seq) &&
     transcriptView.atTail();
@@ -1585,6 +1590,8 @@ function syncSight(force) {
     seq,
     now_ms: performance.now(),
     wall_ms: Date.now(),
+    away: away(),
+    notify: preferences?.values?.notify ?? PREF_DEFAULTS.notify,
   });
 }
 
@@ -1681,6 +1688,8 @@ document.addEventListener('visibilitychange', () => {
   // frame that reads the slot again is what puts it away.
   schedule();
 });
+window.addEventListener('focus', () => syncSight(false));
+window.addEventListener('blur', () => syncSight(false));
 window.addEventListener('online', () => transport?.resume());
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) transport?.resume();
