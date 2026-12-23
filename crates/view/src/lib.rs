@@ -37,7 +37,10 @@ use lh_core::{
     model::Effort,
     usage::dollars,
 };
-use lh_front::line::{token_window, tokens};
+use lh_front::{
+    border::Variable,
+    line::{token_window, tokens},
+};
 use std::{collections::BTreeSet, path::Path};
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -328,6 +331,45 @@ pub fn shell_vars(shell: &Shell, home: Option<&Path>) -> Vec<String> {
     }
 
     vars
+}
+
+/// The most columns a variable takes in a status line.
+const VARIABLE_COLUMNS: usize = 40;
+
+/// What `variable` is in the session, with a change staged for its next
+/// request (`now → next`). A long directory keeps its end, which tells one
+/// from another. Nothing where the session has no such shell, or the shell no
+/// such variable.
+pub fn shell_variable(mirror: &Mirror, variable: &Variable) -> Option<String> {
+    let home = mirror.glance.home.as_deref();
+    let of = |shells: &[Shell]| {
+        let shell = match &variable.shell {
+            Some(name) => shells.iter().find(|shell| shell.name == *name)?,
+            None => shells.first()?,
+        };
+
+        match variable.name.as_str() {
+            Variable::CWD => {
+                let cwd = shell.cwd.as_ref()?;
+                Some(lh_front::width::keep_end(
+                    &lh_core::path::shown(cwd, home),
+                    VARIABLE_COLUMNS,
+                ))
+            }
+            name => {
+                let value = shell.env.get(name).filter(|value| !value.is_empty())?;
+                Some(lh_front::width::keep_start(value, VARIABLE_COLUMNS))
+            }
+        }
+    };
+    let now = of(&mirror.glance.shells);
+    let next = of(effective_shells(mirror));
+
+    match (now, next) {
+        (Some(now), Some(next)) if now != next => Some(format!("{now} → {next}")),
+        (None, Some(next)) => Some(format!("→ {next}")),
+        (now, _) => now,
+    }
 }
 
 /// The shells a session runs with, including any a mid-turn change staged

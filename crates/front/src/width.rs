@@ -10,6 +10,44 @@ pub fn columns(text: &str) -> usize {
     text.width()
 }
 
+/// `text` in `width` columns by its beginning, `…` standing for what is cut.
+pub fn keep_start(text: &str, width: usize) -> String {
+    if columns(text) <= width {
+        return text.to_owned();
+    }
+
+    let mut room = width.saturating_sub(1);
+    let mut kept = String::new();
+    for cluster in clusters(text) {
+        let Some(left) = room.checked_sub(columns(cluster)) else {
+            break;
+        };
+        room = left;
+        kept.push_str(cluster);
+    }
+
+    kept + "…"
+}
+
+/// `text` in `width` columns by its end, `…` standing for what is cut.
+pub fn keep_end(text: &str, width: usize) -> String {
+    let mut over = columns(text);
+    if over <= width {
+        return text.to_owned();
+    }
+
+    let mut from = 0;
+    for cluster in clusters(text) {
+        if over < width {
+            break;
+        }
+        over = over.saturating_sub(columns(cluster));
+        from += cluster.len();
+    }
+
+    format!("…{}", &text[from..])
+}
+
 /// Display clusters borrowed from `text`, with no per-character strings. A
 /// width-zero mark attaches to its base, and pinned sequence widths decide
 /// which parts join.

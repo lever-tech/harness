@@ -30,13 +30,13 @@ pub(crate) fn status(tree: &Tree) -> Result<Status> {
 
             match part.filter(|part| !seen.contains(part)) {
                 Some(part) => {
-                    seen.push(part);
+                    seen.push(part.clone());
                     side.push(part);
                 }
                 None => {
                     let names: Vec<_> = Part::ALL.iter().map(|(_, name)| *name).collect();
                     let reason = format!(
-                        "a part of the status bar is one of {}, once",
+                        "a part of the status bar is one of {}, or a shell's variable, as `$cwd` or `$SHELL.NAME`, once",
                         names.join(", ")
                     );
 

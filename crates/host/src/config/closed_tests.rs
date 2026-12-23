@@ -211,6 +211,7 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     let mut entries = String::new();
     let mut count = 0;
     let mut merge = String::new();
+    let mut shells = String::new();
     for line in footer.lines() {
         let Some(example) = line.strip_prefix("#   ") else {
             continue;
@@ -228,6 +229,8 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
         let record = matches!(key, "crew" | "servers") || value.starts_with('{');
         if matches!(key, "base" | "profiles") {
             merge += &format!("{example}\n");
+        } else if key == "box" {
+            shells += &format!("  {example}\n");
         } else if record {
             entries += &format!("{example}\n");
         } else {
@@ -237,9 +240,10 @@ fn all_starter_footer_examples_load_together_without_running_anything() {
     }
     assert_eq!(count, 10);
     let source = DEFAULT.replace(
-        "  claude: {model: models/claude}\n",
+        "  claude: {model: models/claude, shells: [shells/shell]}\n",
         &format!("  claude:\n    model: models/claude\n{profile}"),
-    ) + &entries;
+    );
+    let source = source.replace("shells:\n", &format!("shells:\n{shells}")) + &entries;
     std::fs::write(root.join("lh/config.yaml"), source).unwrap();
     let cfg = Config::load(&root.join("lh/config.yaml"), None, None).unwrap();
     assert_eq!(cfg.prompts.instructions, "Example instructions.");

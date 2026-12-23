@@ -1114,3 +1114,55 @@ fn a_sessions_first_request_says_what_the_countdown_says() {
         format!("{spent}{} fake gpt warm 43m root ─", rule(13))
     );
 }
+
+#[test]
+fn the_bar_says_a_shells_variables_and_a_long_directory_by_its_end() {
+    use lh_front::border::Variable;
+
+    let variable = |shell: Option<&str>, name: &str| {
+        Part::Variable(Variable {
+            shell: shell.map(str::to_owned),
+            name: name.into(),
+        })
+    };
+    let bar = |cwd: &str| {
+        let mut origin = origin();
+        origin.status.left = vec![
+            variable(None, "cwd"),
+            variable(Some("db"), "PGDATABASE"),
+            variable(Some("gone"), "cwd"),
+            variable(None, "UNSET"),
+        ];
+        origin.status.right = Vec::new();
+
+        let mut app = App::new("root".into(), ME.into(), origin, Env::default(), 90, 8).unwrap();
+        let mut main = shell("shell", &["/bin/sh", "-c"]);
+        main.cwd = Some(cwd.into());
+        let mut db = shell("db", &["psql"]);
+        db.env = [("PGDATABASE".to_owned(), "orders".to_owned())].into();
+        let glance = Glance {
+            home: Some("/home/user".into()),
+            shells: vec![main, db],
+            ..Glance::default()
+        };
+
+        app.open();
+        app.handle(
+            event(Event::Head {
+                next: 0,
+                glance: Box::new(glance),
+                status: None,
+                runtime: Default::default(),
+                catchup: Vec::new(),
+            }),
+            0,
+        );
+        border(&mut app)
+    };
+
+    assert!(bar("/home/user/work").starts_with("─ ~/work orders ──"));
+
+    let long = bar("/srv/one/two/three/four/five/six/seven/eight/nine/project");
+    assert!(long.contains("…"), "{long}");
+    assert!(long.contains("/nine/project orders"), "{long}");
+}

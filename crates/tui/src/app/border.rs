@@ -172,7 +172,7 @@ impl App {
         let mut said = Vec::new();
 
         for part in parts {
-            if let Some((style, text)) = self.piece(*part, waiting) {
+            if let Some((style, text)) = self.piece(part, waiting) {
                 said.push((style, format!("{text} ")));
             }
             if left && *part == Part::Phase {
@@ -212,7 +212,7 @@ impl App {
     }
 
     /// What one part says, and nothing where it has nothing to say.
-    fn piece(&self, part: Part, waiting: usize) -> Option<(Style, String)> {
+    fn piece(&self, part: &Part, waiting: usize) -> Option<(Style, String)> {
         let muted = |text: Option<String>| text.map(|text| (Style::Muted, text));
         let mirror = &self.view.mirror;
         let tally = || self.tally();
@@ -254,6 +254,7 @@ impl App {
             }
             Part::Cache => muted(lh_view::cache_warmth(mirror, self.wall())),
             Part::Zoom => muted((self.zoom != self.usual).then(|| self.zoom.name().to_owned())),
+            Part::Variable(variable) => muted(lh_view::shell_variable(mirror, variable)),
         }
     }
 
@@ -311,13 +312,13 @@ impl App {
     /// Whether the border says the profile: wherever the file lists the
     /// part, showing both the profile and the model is always worth a word.
     pub(super) fn shows_profile(&self) -> bool {
-        self.origin.status.has(Part::Profile)
+        self.origin.status.has(&Part::Profile)
     }
 
     /// Whether the border says the effort: only where the session offers
     /// another to run at.
     pub(super) fn shows_effort(&self) -> bool {
-        let listed = self.origin.status.has(Part::Effort);
+        let listed = self.origin.status.has(&Part::Effort);
         let efforts = self.view.mirror.runtime.efforts.as_ref();
         let many = efforts.is_none_or(|efforts| efforts.len() > 1);
 

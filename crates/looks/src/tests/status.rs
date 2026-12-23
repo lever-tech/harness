@@ -4,7 +4,7 @@ use super::files;
 use crate::status::status;
 use lh_config::layer::DEFAULT;
 use lh_core::error::Result;
-use lh_front::border::{Part, Status};
+use lh_front::border::{Part, Status, Variable};
 
 fn read(body: &str) -> Result<Status> {
     status(&files(&[("/home/config.yaml", body)])?)
@@ -24,6 +24,28 @@ fn a_file_lists_the_parts_of_each_side_in_its_order() {
 
     let tree = files(&[("/home/config.yaml", DEFAULT)]).unwrap();
     assert_eq!(status(&tree).unwrap(), Status::default());
+}
+
+#[test]
+fn a_part_may_be_a_variable_of_a_shell() {
+    let listed = read("status: {left: [$cwd, $db.PGDATABASE]}\n").unwrap();
+    let variable = |shell: Option<&str>, name: &str| {
+        Part::Variable(Variable {
+            shell: shell.map(str::to_owned),
+            name: name.into(),
+        })
+    };
+
+    assert_eq!(
+        listed.left,
+        [variable(None, "cwd"), variable(Some("db"), "PGDATABASE")]
+    );
+    for body in ["$", "$.cwd", "$a-b", "$cwd, $cwd"] {
+        assert!(
+            read(&format!("status: {{left: [{body}]}}\n")).is_err(),
+            "{body}"
+        );
+    }
 }
 
 #[test]

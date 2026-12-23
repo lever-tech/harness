@@ -4,7 +4,7 @@
 //! what stands at the left, and what stands at the right before the action.
 
 /// One thing the status bar says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     /// What the session is doing, or when it retries.
     Phase,
@@ -29,10 +29,42 @@ pub enum Part {
     Cache,
     /// How the history is shown, when not the level this client opens at.
     Zoom,
+    /// A variable of one of the session's shells.
+    Variable(Variable),
+}
+
+/// A variable a file writes `$NAME`, or `$SHELL.NAME` for one of the shell so
+/// named: `cwd`, where the shell runs, or one of the shell's own `env`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variable {
+    /// The shell it is of: the session's first where none is named.
+    pub shell: Option<String>,
+    pub name: String,
+}
+
+impl Variable {
+    /// Where a shell runs.
+    pub const CWD: &'static str = "cwd";
+
+    /// The variable `text` writes, where it writes one.
+    pub fn read(text: &str) -> Option<Self> {
+        let text = text.strip_prefix('$')?;
+        let (shell, name) = match text.rsplit_once('.') {
+            Some((shell, name)) => (Some(shell), name),
+            None => (None, text),
+        };
+        let plain = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let named = !name.is_empty() && name.chars().all(plain);
+
+        (named && shell != Some("")).then(|| Self {
+            shell: shell.map(str::to_owned),
+            name: name.to_owned(),
+        })
+    }
 }
 
 impl Part {
-    /// Every part by its name.
+    /// Every part a word names; a variable is written `$NAME`.
     pub const ALL: [(Self, &'static str); 12] = [
         (Self::Phase, "phase"),
         (Self::Model, "model"),
@@ -51,7 +83,10 @@ impl Part {
     pub fn named(name: &str) -> Option<Self> {
         let found = Self::ALL.iter().find(|(_, known)| *known == name);
 
-        found.map(|(part, _)| *part)
+        match found {
+            Some((part, _)) => Some(part.clone()),
+            None => Variable::read(name).map(Self::Variable),
+        }
     }
 }
 
@@ -63,19 +98,32 @@ pub struct Status {
 }
 
 impl Default for Status {
-    /// Left: phase, profile, model, effort, context, cost, agents. Right: asks, running, plan.
+    /// Left: phase, profile, model, effort, context, cost,
+    /// agents, and where the first shell runs. Right: asks, running, plan.
     fn default() -> Self {
         use Part::*;
 
         Self {
-            left: vec![Phase, Profile, Model, Effort, Context, Cost, Agents],
+            left: vec![
+                Phase,
+                Profile,
+                Model,
+                Effort,
+                Context,
+                Cost,
+                Agents,
+                Variable(self::Variable {
+                    shell: None,
+                    name: self::Variable::CWD.into(),
+                }),
+            ],
             right: vec![Asks, Running, Plan],
         }
     }
 }
 
 impl Status {
-    pub fn has(&self, part: Part) -> bool {
-        self.left.contains(&part) || self.right.contains(&part)
+    pub fn has(&self, part: &Part) -> bool {
+        self.left.contains(part) || self.right.contains(part)
     }
 }

@@ -50,14 +50,18 @@ models:
   #   # How long the provider keeps a prompt: it says when a session is cold.
   #   cache_ttl: 1h
   #   media: [image/png, image/jpeg, image/webp, image/gif, application/pdf]
+# What a profile's commands run through: the unix shell, in the directory lh
+# was started from. `target` is what `lh --shell DIR` and `/shell DIR` change.
+shells:
+  shell: {command: [/bin/sh, -c], cwd: $target, target: $PWD}
 # A profile is a role; it names the model it runs on, or leaves it out and
 # takes the one `default` names: `default: {profile: claude, model: models/claude}`.
 # `efforts` and `compact_threshold` are the model's, and a profile's `effort`
 # is a preference, in order: [high, low] takes the first the model offers.
 profiles:
-  claude: {model: models/claude}
-  openrouter: {model: models/openrouter}
-  # chatgpt: {model: models/chatgpt}
+  claude: {model: models/claude, shells: [shells/shell]}
+  openrouter: {model: models/openrouter, shells: [shells/shell]}
+  # chatgpt: {model: models/chatgpt, shells: [shells/shell]}
 # More that a profile may set; `lh config help` has the rest:
 #   rules: [instructions.md]      the system prompt, in place of the built-in
 #   mcp: [servers/slack]          MCP servers it may use, defined under any key:
@@ -65,8 +69,8 @@ profiles:
 #   agents: [openrouter]          profiles it may start as children
 #   hidden: true                  leaves it out of the listing; a name still reaches it
 #   policy: {shell: {'rm .*': ask}}   what needs your approval
-#   shells: [shells/box]          its shell tools, each a record, under any key:
-#                                 shells: {box: {command: [ssh, -T, box], input: stdin}}
+#   shells: [shells/box]          its shell tools, each a record above, as
+#                                 box: {command: [ssh, -T, box], input: stdin}
 # Share a setup between files or people with an include:
 #   crew: {include: ../crew, with: {strong: models/claude}}
 # A record holds what is written in it: nothing is inherited. To write shared
@@ -75,9 +79,11 @@ profiles:
 # What the status bar under the draft says, each side in its order. The
 # session's name stands at the right end, after the right's parts and the
 # answers: phase, profile, model, effort, context, cost, agents, asks,
-# running, plan, cache, zoom. A part with nothing to say is left out.
+# running, plan, cache, zoom. `$cwd` is where the first shell runs, `$NAME` a
+# variable of its `env`, and `$SHELL.NAME` one of another shell. A part with
+# nothing to say is left out.
 status:
-  left: [phase, profile, model, effort, context, cost, agents]
+  left: [phase, profile, model, effort, context, cost, agents, $cwd]
   right: [asks, running, plan]
 # How the terminal client looks: a look per role. A look is a color, or
 # {fg, bg, bold, dim, italic, underline, reverse}; a color is `default`, a

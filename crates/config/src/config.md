@@ -343,6 +343,28 @@ stderr is captured and bounded, and reaches no surface at all: not the
 border, not the model. It runs no earlier than a request: loading, checking
 and showing a configuration run no command.
 
+### The status bar
+
+`status` lists what the bar under the draft says at its `left` and at its
+`right`, each in its order. A part is one of `phase`, `profile`, `model`,
+`effort`, `context`, `cost`, `agents`, `asks`, `running`, `plan`, `cache` and
+`zoom`, or a variable of one of the session's shells:
+
+- `$cwd`: where the first shell runs, `~` for home, cut to its end where long;
+- `$NAME`: a variable of the first shell's own `env`;
+- `$SHELL.cwd`, `$SHELL.NAME`: the same of the shell `SHELL`.
+
+```text
+status:
+  left: [phase, model, context, $cwd]
+  right: [asks, $db.cwd, $db.PGDATABASE]
+```
+
+A change waiting for the next request reads `~/a → ~/b`. A session with no
+such shell, or a shell with no such variable, says nothing there. Only what a
+shell is started with is known: an `export` or a `cd` inside a command ends
+with that command.
+
 The status bar of the terminal client and the header of the web page say
 what the last reading was. In the terminal it is the `plan` part, which the
 default `status` puts at the right after the other sessions waiting and
