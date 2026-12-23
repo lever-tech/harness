@@ -11,6 +11,7 @@ exec cargo check --offline --locked \
   -p lh-front \
   -p lh-session \
   -p lh-view \
+  -p lh-tui \
   -p lh-web \
   --target wasm32-unknown-unknown \
   "$@"

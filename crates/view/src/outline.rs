@@ -229,7 +229,7 @@ impl<K: Copy, L> Clone for Row<K, L> {
 /// less the column its depth and its mark stand in, and less the two columns
 /// an unfolded list keeps clear at the right. A caller outside the layout
 /// needs the same bound to know where a row's words end.
-pub(crate) fn room<K>(width: usize, block: &Block<K>) -> usize {
+pub fn room<K>(width: usize, block: &Block<K>) -> usize {
     let marked = block.depth > 0 || block.shape != Shape::Plain;
     // A narrow screen still keeps a column for the text.
     let gutter = gutter(block.depth, marked).min(width.saturating_sub(1));
@@ -323,7 +323,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
 
     /// Retire a provisional block. Its successor, if any, takes its place
     /// and fold. Lines draw afresh.
-    pub(crate) fn finish(&mut self, from: K, to: Option<K>) {
+    pub fn finish(&mut self, from: K, to: Option<K>) {
         self.rows.retain_mut(|row| {
             if row.key != Some(from) {
                 return true;
@@ -702,7 +702,7 @@ impl<K: Copy + Ord, L> Outline<K, L> {
     }
 
     /// The screen slot `index` in `rows` stands on, where it is on screen.
-    pub(crate) fn screen_row(&self, index: usize) -> Option<usize> {
+    pub fn screen_row(&self, index: usize) -> Option<usize> {
         self.screen_of.iter().position(|slot| *slot == Some(index))
     }
 

@@ -264,7 +264,7 @@ impl<'a> Live<'a> {
     /// formatted for reading, why it is asked, and every input it would be
     /// given. A call whose record is not here yet says so rather than nothing:
     /// what is not read is not what was asked.
-    pub(crate) fn review(waiting: &Waiting<'_>, width: usize) -> Vec<Line> {
+    pub fn review(waiting: &Waiting<'_>, width: usize) -> Vec<Line> {
         let mut next = 0;
         Self::review_parts(waiting)
             .into_iter()
@@ -274,7 +274,7 @@ impl<'a> Live<'a> {
 
     /// The whole of what waits on the person as plain text, for reading in an
     /// external editor.
-    pub(crate) fn review_text(waiting: &Waiting<'_>) -> String {
+    pub fn review_text(waiting: &Waiting<'_>) -> String {
         let lines: Vec<String> = Self::review_parts(waiting)
             .into_iter()
             .map(|(_, text)| text)

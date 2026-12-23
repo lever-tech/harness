@@ -471,7 +471,7 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 
 fn check_config(path: &Path) -> Result<lh_config::check::Check> {
     Config::check_with(path, |keys| {
-        lh_view::keys::Keymap::with_overrides(keys).map(|_| ())
+        lh_tui::keys::Keymap::with_overrides(keys).map(|_| ())
     })
 }
 

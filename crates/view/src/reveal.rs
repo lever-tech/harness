@@ -41,7 +41,7 @@ struct Run {
 /// One run of text that is arriving: how much has arrived, when the client
 /// learned of each part of it, and how far the client has shown.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Pace {
+pub struct Pace {
     /// How much has arrived.
     arrived: usize,
     /// When the newest observation arrived.
@@ -57,7 +57,7 @@ impl Pace {
     /// Text that got shorter was replaced — the stream was dropped, or the
     /// session went back — so the pace begins again and shows what comes of it
     /// whole until a gap can be measured.
-    pub(crate) fn observe(&mut self, now_ms: u64, arrived: usize) {
+    pub fn observe(&mut self, now_ms: u64, arrived: usize) {
         if arrived < self.arrived {
             *self = Self::default();
         }
@@ -94,7 +94,7 @@ impl Pace {
     }
 
     /// How much of what has arrived is shown at `now_ms`.
-    pub(crate) fn shown(&self, now_ms: u64) -> usize {
+    pub fn shown(&self, now_ms: u64) -> usize {
         let Some(run) = self.run else {
             return self.arrived;
         };
@@ -113,7 +113,7 @@ impl Pace {
     /// that the client draws then: a client that cannot draw that often draws
     /// later and shows more of the front when it does, since the front is a
     /// reading of the clock and not a tally of frames.
-    pub(crate) fn due(&self, now_ms: u64) -> Option<u64> {
+    pub fn due(&self, now_ms: u64) -> Option<u64> {
         let run = self.run?;
         let shown = self.shown(now_ms);
 
@@ -170,20 +170,20 @@ impl Gaps {
 
 /// The two runs of text a session can be in the middle of saying.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Reveal {
+pub struct Reveal {
     text: Pace,
     reasoning: Pace,
 }
 
 impl Reveal {
     /// Records what the client now knows of each part that is arriving.
-    pub(crate) fn observe(&mut self, now_ms: u64, stream: &Stream) {
+    pub fn observe(&mut self, now_ms: u64, stream: &Stream) {
         self.text.observe(now_ms, stream.text.len());
         self.reasoning.observe(now_ms, stream.reasoning.len());
     }
 
     /// How much of each a surface shows at `now_ms`.
-    pub(crate) fn shown(&self, now_ms: u64) -> crate::page::Shown {
+    pub fn shown(&self, now_ms: u64) -> crate::page::Shown {
         crate::page::Shown {
             text: self.text.shown(now_ms),
             reasoning: self.reasoning.shown(now_ms),
@@ -191,7 +191,7 @@ impl Reveal {
     }
 
     /// When the shown text next grows, if it is going to.
-    pub(crate) fn due(&self, now_ms: u64) -> Option<u64> {
+    pub fn due(&self, now_ms: u64) -> Option<u64> {
         [self.text.due(now_ms), self.reasoning.due(now_ms)]
             .into_iter()
             .flatten()

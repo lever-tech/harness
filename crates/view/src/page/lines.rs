@@ -1,5 +1,5 @@
 //! The words of each session block, borrowed from the owner's mirror.
-pub(crate) mod calendar;
+pub mod calendar;
 pub mod calls;
 mod format;
 mod index;
@@ -128,7 +128,7 @@ impl<'a> Lines<'a> {
 
     /// The same lines on the phases the client has seen their lights keep: a
     /// block whose words are whole carries on from the cell it was held on.
-    pub(crate) fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
+    pub fn phases(mut self, phases: &'a crate::page::Shine) -> Self {
         self.phases = Some(phases);
         self
     }
@@ -491,7 +491,7 @@ impl<'a> Lines<'a> {
     /// The cells of `key`'s own row the reveal has shown, while the words it
     /// is drawn from are still being written inside the `room` the row has:
     /// where a crown is held, and `None` where the light is the row's own.
-    pub(crate) fn front(&self, key: &Key, room: usize) -> Option<usize> {
+    pub fn front(&self, key: &Key, room: usize) -> Option<usize> {
         if !self.writing(key) {
             return None;
         }
@@ -509,7 +509,7 @@ impl<'a> Lines<'a> {
     /// Where the mark of work still going stands on `key`'s row: held at the
     /// front of words still being written inside the row, or let go of it once
     /// they are whole or have filled the row.
-    pub(crate) fn crown(&self, key: &Key, room: usize) -> Option<Crown> {
+    pub fn crown(&self, key: &Key, room: usize) -> Option<Crown> {
         if !self.active(key) {
             return None;
         }

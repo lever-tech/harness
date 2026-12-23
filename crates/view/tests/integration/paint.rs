@@ -4,10 +4,8 @@ use lh_front::{
     line::{Span, Style},
     width::columns,
 };
-use lh_view::{
-    outline::{Block, Content, Outline, Shape},
-    paint::paint,
-};
+use lh_view::outline::{Block, Content, Outline, Shape};
+use lh_view::paint::paint;
 
 struct Words;
 

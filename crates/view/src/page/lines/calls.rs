@@ -452,7 +452,7 @@ fn row(called: &Called, width: usize, next: Option<&mut u32>) -> Line {
 }
 
 /// Whether `called` hands its task to a child session rather than a process.
-pub(crate) fn is_agent(called: &Called) -> bool {
+pub fn is_agent(called: &Called) -> bool {
     matches!(called.call().tool(true), Ok(Tool::Agent(_)))
 }
 

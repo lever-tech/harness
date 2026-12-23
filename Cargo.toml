@@ -10,6 +10,7 @@ members = [
     "crates/session",
     "crates/testkit",
     "crates/terminal",
+    "crates/tui",
     "crates/view",
     "crates/web",
     "crates/wire",

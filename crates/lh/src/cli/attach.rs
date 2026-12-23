@@ -1,7 +1,7 @@
 //! A person at a terminal, in one session the daemon holds.
 //!
 //! Nothing here decides what a key means or what a screen shows: that is
-//! `lh_view::app`, the same for every surface. This carries what happened
+//! `lh_tui::app`, the same for every surface. This carries what happened
 //! to it and does what it asks, so leaving ends the client, never the
 //! session.
 use super::{
@@ -21,10 +21,8 @@ use lh_host::{
     config::{Config, Looks, Paths},
 };
 use lh_terminal::{Input, Terminal};
-use lh_view::{
-    app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin},
-    page::lines::Env,
-};
+use lh_tui::app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin};
+use lh_view::page::lines::Env;
 use std::{
     collections::{BTreeMap, VecDeque},
     io::{IsTerminal, Read as _, Seek as _, Write},
@@ -204,11 +202,11 @@ fn require_tty() -> Result<()> {
 
 /// Validates configured key overrides before connecting to the daemon or
 /// entering raw mode.
-fn keymap(looks: &Looks) -> Result<Option<lh_view::keys::Keymap>> {
+fn keymap(looks: &Looks) -> Result<Option<lh_tui::keys::Keymap>> {
     if looks.keys.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(lh_view::keys::Keymap::with_overrides(&looks.keys)?))
+        Ok(Some(lh_tui::keys::Keymap::with_overrides(&looks.keys)?))
     }
 }
 
@@ -218,7 +216,7 @@ fn open(
     connection: Connection,
     session: String,
     looks: Looks,
-    keymap: Option<lh_view::keys::Keymap>,
+    keymap: Option<lh_tui::keys::Keymap>,
     prompt: Option<String>,
 ) -> Result<u8> {
     require_tty()?;

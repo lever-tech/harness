@@ -44,6 +44,7 @@ lh-front = { path = "../front" }
 lh-host = { path = "../host" }
 lh-daemon = { path = "../daemon" }
 lh-terminal = { path = "../terminal" }
+lh-tui = { path = "../tui" }
 lh-view = { path = "../view" }
 
 [dev-dependencies]

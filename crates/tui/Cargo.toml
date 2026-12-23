@@ -1,0 +1,22 @@
+[package]
+name = "lh-tui"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition = "2024"
+publish = false
+description = "The terminal client as values: what a key does, and the screen that comes out"
+
+[lib]
+doctest = false
+
+[dependencies]
+lh-client = { path = "../client" }
+lh-core = { path = "../core" }
+lh-front = { path = "../front" }
+lh-view = { path = "../view" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

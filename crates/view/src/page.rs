@@ -53,7 +53,7 @@ use std::{
 /// It never goes back to the front: the words are whole, and a row that
 /// widened under them is still the row the light crosses.
 #[derive(Default)]
-pub(crate) struct Shine {
+pub struct Shine {
     light: BTreeMap<Key, Light>,
 }
 
@@ -70,7 +70,7 @@ enum Light {
 impl Shine {
     /// How far the light of `key` stands off the frame's own phase: nothing at
     /// all for a block that has never held a front.
-    pub(crate) fn phase(&self, key: &Key) -> u64 {
+    pub fn phase(&self, key: &Key) -> u64 {
         match self.light.get(key) {
             Some(Light::Phase(phase)) => *phase,
             _ => 0,
@@ -83,13 +83,7 @@ impl Shine {
     /// `lines` is the same lines the page is about to be laid out from, and
     /// `width` the screen it is laid out on, so that a light lets go of a
     /// front on the frame the words of that front are whole and on no other.
-    pub(crate) fn let_go(
-        &mut self,
-        blocks: &[Block<Key>],
-        width: usize,
-        now_ms: u64,
-        lines: &Lines<'_>,
-    ) {
+    pub fn let_go(&mut self, blocks: &[Block<Key>], width: usize, now_ms: u64, lines: &Lines<'_>) {
         let drawn: BTreeSet<&Key> = blocks.iter().map(|block| &block.key).collect();
 
         self.light.retain(|key, _| drawn.contains(key));
@@ -179,7 +173,7 @@ pub fn recorded(mirror: &Mirror, event: &Event) -> Vec<(Key, Key)> {
 }
 
 /// A number of things in words: `1 call`, `3 calls`.
-pub(crate) fn count(number: usize, what: &str) -> String {
+pub fn count(number: usize, what: &str) -> String {
     match number {
         1 => format!("1 {what}"),
         _ => format!("{number} {what}s"),
@@ -189,13 +183,13 @@ pub(crate) fn count(number: usize, what: &str) -> String {
 /// What a turn told the person: a prompt of theirs, and every message the
 /// model stood behind. The rest is what it did in between, and that is what
 /// a list folds.
-pub(crate) fn told(kind: &Kind) -> bool {
+pub fn told(kind: &Kind) -> bool {
     matches!(kind, Kind::User(_) | Kind::Text(_))
 }
 
 /// A turn's children in runs: `true` with what it told, `false` with what
 /// it did in between.
-pub(crate) fn story(children: &[Node]) -> Vec<(bool, &[Node])> {
+pub fn story(children: &[Node]) -> Vec<(bool, &[Node])> {
     children
         .chunk_by(|a, b| told(&a.kind) == told(&b.kind))
         .map(|run| (told(&run[0].kind), run))
@@ -204,7 +198,7 @@ pub(crate) fn story(children: &[Node]) -> Vec<(bool, &[Node])> {
 
 /// What is no record yet: a part of the reply that is arriving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Arriving {
+pub enum Arriving {
     /// Its reasoning.
     Thought,
     /// Its text.
@@ -223,7 +217,7 @@ impl Arriving {
     }
 
     /// Whether the record will put it among the steps of the turn's work.
-    pub(crate) fn work(self) -> bool {
+    pub fn work(self) -> bool {
         matches!(self, Self::Thought | Self::Call)
     }
 }
@@ -231,7 +225,7 @@ impl Arriving {
 /// The parts of the reply that are arriving, in the order its record will
 /// put them: the reasoning it began with, then its text, then the calls it
 /// wrote after it.
-pub(crate) fn arriving(mirror: &Mirror) -> Vec<Arriving> {
+pub fn arriving(mirror: &Mirror) -> Vec<Arriving> {
     let stream = &mirror.stream;
     let mut arriving = Vec::new();
 
@@ -354,7 +348,7 @@ pub fn blocks_at(mirror: &Mirror, zoom: Zoom, now_ms: u64, shown: &Shown) -> Vec
 }
 
 /// Is there still active work rather than waiting on consent, retry, or queue?
-pub(crate) fn actions_active(mirror: &Mirror) -> bool {
+pub fn actions_active(mirror: &Mirror) -> bool {
     mirror
         .status
         .as_ref()
@@ -363,7 +357,7 @@ pub(crate) fn actions_active(mirror: &Mirror) -> bool {
 }
 
 /// Reasoning stops spinning as soon as the owner starts the message or call.
-pub(crate) fn thought_active(mirror: &Mirror) -> bool {
+pub fn thought_active(mirror: &Mirror) -> bool {
     !mirror.stream.reasoning.is_empty()
         && mirror
             .status

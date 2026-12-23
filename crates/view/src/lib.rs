@@ -11,22 +11,14 @@
 #![deny(unreachable_pub, clippy::pub_use)]
 
 pub mod acts;
-pub mod app;
 pub mod attachments;
 pub mod command;
-pub mod composer;
-pub mod composer_paint;
-pub mod keys;
-pub mod menu;
 pub mod outline;
 pub mod page;
 pub mod paint;
 pub mod reveal;
 pub mod roster;
 pub mod settings;
-
-/// What a drag over the history selects, and the text it copies.
-mod selection;
 
 mod limits;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
@@ -229,7 +221,7 @@ pub fn cache_due_in(mirror: &Mirror, wall: Wall) -> Option<u64> {
 /// the border says, kept inside ten columns. Nothing, where that request found
 /// the cache, said nothing of it, or wrote the prefix anew — a cache written
 /// is one the next request finds.
-pub(crate) fn cache_miss(mirror: &Mirror) -> Option<&'static str> {
+pub fn cache_miss(mirror: &Mirror) -> Option<&'static str> {
     Some(match mirror.glance.cache_outcome? {
         // The context was made anew since the request that measured it.
         CacheOutcome::Rebuilt => "miss:new",
@@ -323,7 +315,7 @@ pub fn shell_about(shell: &Shell, home: Option<&Path>) -> String {
 
 /// The variables a shell runs with: its directory, its own environment, and
 /// stdin where it reads its commands from there.
-pub(crate) fn shell_vars(shell: &Shell, home: Option<&Path>) -> Vec<String> {
+pub fn shell_vars(shell: &Shell, home: Option<&Path>) -> Vec<String> {
     let mut vars = Vec::new();
     if let Some(cwd) = &shell.cwd {
         vars.push(format!("cwd={}", lh_core::path::shown(cwd, home)));
@@ -421,7 +413,7 @@ pub fn has_unshown_pending_settings(
 
 // The mark of work still going, and the clock it moves by. A paint-only clock;
 // it never changes the owner's phase or history.
-mod motion {
+pub mod motion {
     use lh_front::{Line, line::Style, width::columns};
 
     /// The cells a light travels in a second: it moves one cell a frame, which
@@ -435,14 +427,14 @@ mod motion {
     const EDGE: usize = 2;
 
     /// Which frame `now_ms` is in: every motion is cut into them.
-    pub(crate) fn frame(now_ms: u64) -> u64 {
+    pub fn frame(now_ms: u64) -> u64 {
         now_ms / FRAME_MS
     }
 
     /// Where the light of a row stands: the two ways the mark of work still
     /// going can be at one moment.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum Crown {
+    pub enum Crown {
         /// The words are still being written inside the row: the crown stands
         /// on the last cell the reveal has shown, and moves when they do.
         /// `next` is the moment the reveal shows more, and `None` where it has
@@ -462,7 +454,7 @@ mod motion {
     ///
     /// The offset is kept whole rather than reduced to a period: a row's
     /// period is its own width, so `swept` reduces it on the row it paints.
-    pub(crate) fn phase(cells: usize, now_ms: u64) -> u64 {
+    pub fn phase(cells: usize, now_ms: u64) -> u64 {
         (cells as u64).wrapping_sub(frame(now_ms))
     }
 
@@ -473,7 +465,7 @@ mod motion {
 
     /// `row` with the mark of work still going on it, at the frame `now_ms` is
     /// in, on the phase the row's own light keeps.
-    pub(crate) fn across(row: &Line, crown: Crown, now_ms: u64, phase: u64) -> Line {
+    pub fn across(row: &Line, crown: Crown, now_ms: u64, phase: u64) -> Line {
         let cells = columns(&row.text());
 
         match crown {
@@ -493,7 +485,7 @@ mod motion {
     /// it there: a row too short to hold a whole light is lit for the frames
     /// the light crosses it in, and rests for the rest of its period — frames
     /// a client has no reason to be woken for.
-    pub(crate) fn turning(row: &Line, crown: Crown, now_ms: u64, phase: u64) -> Option<u64> {
+    pub fn turning(row: &Line, crown: Crown, now_ms: u64, phase: u64) -> Option<u64> {
         match crown {
             // A clock at its end has no frame past it, and names none.
             Crown::Held { next, .. } => next.filter(|next| *next > now_ms),

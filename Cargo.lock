@@ -87,6 +87,7 @@ dependencies = [
  "lh-host",
  "lh-terminal",
  "lh-testkit",
+ "lh-tui",
  "lh-view",
  "lh-wire",
  "libc",
@@ -194,6 +195,17 @@ name = "lh-testkit"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "lh-tui"
+version = "0.0.0"
+dependencies = [
+ "lh-client",
+ "lh-core",
+ "lh-front",
+ "lh-view",
  "serde_json",
 ]
 

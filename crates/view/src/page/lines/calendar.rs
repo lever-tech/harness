@@ -9,7 +9,7 @@ pub(super) fn time(at: Wall, offset_seconds: i32) -> String {
 }
 
 /// Show a local hour, minute and second: two of the same minute tell apart.
-pub(crate) fn second(at: Wall, offset_seconds: i32) -> String {
+pub fn second(at: Wall, offset_seconds: i32) -> String {
     let civil = at.civil(offset_seconds);
 
     format!("{:02}:{:02}:{:02}", civil.hour, civil.minute, civil.second)
