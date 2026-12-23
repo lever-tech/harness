@@ -1,5 +1,5 @@
 //! The `theme` of a file: a look for each role the client draws.
-use crate::{
+use lh_config::{
     schema::{self, Record},
     tree::{At, Tree, scalar},
 };
@@ -12,7 +12,7 @@ use lh_front::{
 /// The theme the file states under `theme`, as a record or the name of
 /// one. A role it leaves out, and every role of a file with no theme, looks
 /// as the terminal's own colors make it.
-pub fn theme(tree: &Tree) -> Result<Theme> {
+pub(crate) fn theme(tree: &Tree) -> Result<Theme> {
     let mut theme = Theme::default();
     let Some(found) = tree.find("theme")? else {
         return Ok(theme);

@@ -9,6 +9,7 @@ exec cargo check --offline --locked \
   -p lh-yaml \
   -p lh-config \
   -p lh-front \
+  -p lh-looks \
   -p lh-session \
   -p lh-view \
   -p lh-tui \

@@ -626,20 +626,14 @@ fn a_sessions_shells_keep_what_it_has_and_an_override_names_one() {
 }
 
 #[test]
-fn a_files_notify_and_keys_are_read_with_their_defaults() {
-    let (_tmp, path) = dir(&json!({"notify": false, "keys": {"ctrl+n": "new"}}));
-    let looks = Config::looks(&path).unwrap();
-    assert!(!looks.notify);
-    assert_eq!(
-        looks.keys,
-        BTreeMap::from([("ctrl+n".to_owned(), "new".to_owned())])
-    );
+fn a_client_reads_its_own_fields_and_an_error_of_its_names_the_file() {
+    let (_tmp, path) = dir(&json!({"notify": false}));
+    let read = |tree: &Tree| Ok(tree.find("notify")?.is_some());
+    assert!(Config::read(&path, read).unwrap());
 
-    // A file that says nothing notifies and binds none.
-    put(&path, json!({}));
-    let looks = Config::looks(&path).unwrap();
-    assert!(looks.notify);
-    assert!(looks.keys.is_empty());
+    let refused = Config::read(&path, |_| Err::<(), _>(Error::new("InvalidKey")));
+    let report = refused.unwrap_err().report(false);
+    assert!(report.contains("config.yaml"), "{report}");
 }
 
 #[test]

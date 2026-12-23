@@ -4,13 +4,13 @@
 //! A sequence is one key or two, `ctrl+p` or `alt+g t`, and it is a row like
 //! any other: a file rebinds it by naming another command, and unbinds it by
 //! naming none, as `keys: {ctrl+s: ''}` does.
-use crate::tree::Tree;
+use lh_config::tree::Tree;
 use lh_core::error::Result;
 use std::collections::BTreeMap;
 
 /// The bindings the file states: each key sequence as the client reads it,
 /// and the command it runs. A file that says nothing binds none.
-pub fn keys(tree: &Tree) -> Result<BTreeMap<String, String>> {
+pub(crate) fn keys(tree: &Tree) -> Result<BTreeMap<String, String>> {
     let Some(found) = tree.find("keys")? else {
         return Ok(BTreeMap::new());
     };

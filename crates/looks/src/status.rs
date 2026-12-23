@@ -1,11 +1,11 @@
 //! The `status` of a file: what each side of the status bar says.
-use crate::tree::{Tree, scalar};
+use lh_config::tree::{Tree, scalar};
 use lh_core::error::Result;
 use lh_front::border::{Part, Status};
 
 /// The parts the file lists under `status.left` and `status.right`, in its
 /// order; a side it does not name keeps what it says by default.
-pub fn status(tree: &Tree) -> Result<Status> {
+pub(crate) fn status(tree: &Tree) -> Result<Status> {
     let mut status = Status::default();
     let Some(found) = tree.find("status")? else {
         return Ok(status);

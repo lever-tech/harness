@@ -18,8 +18,9 @@ use lh_core::{
 use lh_daemon::client::Connection;
 use lh_host::{
     clock::Clock,
-    config::{Config, Looks, Paths},
+    config::{Config, Paths},
 };
+use lh_looks::Looks;
 use lh_terminal::{Input, Terminal};
 use lh_tui::app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin};
 use lh_view::page::lines::Env;
@@ -170,14 +171,8 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
 /// no file there is no theme to read, and what is missing is the owner's
 /// to say.
 pub(super) fn looks(invocation: &Invocation<'_>) -> Result<Looks> {
-    match Config::looks(&config_path(invocation)?) {
-        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks {
-            theme: Default::default(),
-            status: lh_front::border::Status::default(),
-            notify: true,
-            keys: BTreeMap::new(),
-            zoom: lh_front::zoom::Zoom::default(),
-        }),
+    match Config::read(&config_path(invocation)?, Looks::read) {
+        Err(error) if error.name() == Error::FILE_NOT_FOUND => Ok(Looks::default()),
         read => read,
     }
 }

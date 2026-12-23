@@ -4,15 +4,15 @@ use lh_core::error::{Error, Fact, Result};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 
-pub(crate) struct Field {
-    pub(crate) name: &'static str,
-    pub(crate) takes: &'static str,
-    pub(crate) doc: &'static str,
+pub struct Field {
+    pub name: &'static str,
+    pub takes: &'static str,
+    pub doc: &'static str,
 }
 
 macro_rules! fields {
     ($name:ident { $($field:ident: $takes:literal => $doc:literal),* $(,)? }) => {
-        pub(crate) const $name: &[Field] = &[$(Field {
+        pub const $name: &[Field] = &[$(Field {
             name: stringify!($field), takes: $takes, doc: $doc,
         }),*];
     };
@@ -205,19 +205,19 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Look", LOOK),
 ];
 
-pub(crate) struct Record<'a> {
-    pub(crate) tree: &'a Tree,
-    pub(crate) at: At<'a>,
+pub struct Record<'a> {
+    pub tree: &'a Tree,
+    pub at: At<'a>,
     schema: &'static [Field],
     fields: BTreeMap<&'a str, At<'a>>,
 }
 impl<'a> Record<'a> {
-    pub(crate) fn read(tree: &'a Tree, at: At<'a>, fields: &'static [Field]) -> Result<Self> {
+    pub fn read(tree: &'a Tree, at: At<'a>, fields: &'static [Field]) -> Result<Self> {
         Self::open(tree, at, fields, fields, |_| false)
     }
     /// As `read`, of a record whose keys are also names the file gives:
     /// those `named` takes, which the first of `fields` stands for.
-    pub(crate) fn keyed(
+    pub fn keyed(
         tree: &'a Tree,
         at: At<'a>,
         fields: &'static [Field],
@@ -280,14 +280,14 @@ impl<'a> Record<'a> {
             fields: values,
         })
     }
-    pub(crate) fn get(&self, name: &str) -> Option<At<'a>> {
+    pub fn get(&self, name: &str) -> Option<At<'a>> {
         self.fields.get(name).copied()
     }
     /// The keys it was written with, by name.
-    pub(crate) fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
+    pub fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
         self.fields.keys().copied()
     }
-    pub(crate) fn need(&self, name: &str) -> Result<At<'a>> {
+    pub fn need(&self, name: &str) -> Result<At<'a>> {
         self.get(name).ok_or_else(|| {
             self.tree.fail(
                 self.at,
@@ -296,19 +296,19 @@ impl<'a> Record<'a> {
             )
         })
     }
-    pub(crate) fn typed<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>> {
+    pub fn typed<T: DeserializeOwned>(&self, name: &'static str) -> Result<Option<T>> {
         self.get(name).map(|at| self.tree.typed(at)).transpose()
     }
-    pub(crate) fn owns(&self, error: &Error) -> bool {
+    pub fn owns(&self, error: &Error) -> bool {
         error_field(error).is_some_and(|name| self.schema.iter().any(|field| field.name == name))
     }
     /// Whether this record wrote the field `error` names, rather than merely
     /// taking a field of that name: `billing` is a provider's and a model's
     /// both, and the record that wrote it is the one an error is about.
-    pub(crate) fn wrote(&self, error: &Error) -> bool {
+    pub fn wrote(&self, error: &Error) -> bool {
         self.owns(error) && error_field(error).is_some_and(|name| self.get(name).is_some())
     }
-    pub(crate) fn locate(&self, error: Error) -> Error {
+    pub fn locate(&self, error: Error) -> Error {
         let name = error_field(&error).unwrap_or("");
         let at = self
             .get(name)
@@ -334,7 +334,7 @@ fn error_field(error: &Error) -> Option<&'static str> {
 
 /// Resolves a record target through `inputs`/`with:` and named references into
 /// its defining scope.
-pub(crate) fn resolve<'a>(tree: &'a Tree, at: At<'a>) -> Result<At<'a>> {
+pub fn resolve<'a>(tree: &'a Tree, at: At<'a>) -> Result<At<'a>> {
     let at = tree.input(at)?;
     if scalar(at.node).is_some() {
         tree.input(tree.name(at)?.at)

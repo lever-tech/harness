@@ -424,49 +424,12 @@ fn the_manual_says_nothing_warms_a_session_on_its_own() {
 }
 
 #[test]
-fn notify_and_keys_are_root_fields_and_are_checked() {
-    let file = |extra: &str| {
-        format!(
-            "profiles:\n  a: {{model: {{id: m, provider: {{endpoint: https://provider.invalid/x}}}}}}\n{extra}"
-        )
-    };
-    let checked = |extra: &str| {
-        let tree = closed::files(&[("/home/config.yaml", &file(extra))]).unwrap();
-
-        crate::check::check(Path::new("/home/config.yaml"), &tree, |_| {
-            Ok(Prompts {
-                ..Default::default()
-            })
-        })
-    };
-
-    let clean = checked("notify: false\nkeys: {ctrl+n: new}\n").unwrap();
-    assert_eq!(clean.errors.len(), 0, "{}", clean.report(false));
-
-    // They are the file's root keys, not fields of a profile.
-    for name in ["notify", "keys"] {
+fn what_a_client_reads_is_a_root_field_and_none_of_a_profile() {
+    for name in ["theme", "status", "notify", "zoom", "keys"] {
         let mut fields = serde_json::Map::new();
         fields.insert(name.into(), json!(null));
+
         refused(profile(Value::Object(fields)), "InvalidConfig", name);
-    }
-
-    // A value of the wrong type names the root field it was written under.
-    for (extra, field, reason) in [
-        ("notify: yes\n", "notify", "expected a boolean"),
-        ("notify: [true]\n", "notify", "expected a boolean"),
-        ("keys: [ctrl+n]\n", "keys", "expected a map"),
-        ("keys: {ctrl+n: [next]}\n", "keys", "expected a string"),
-    ] {
-        let check = checked(extra).unwrap();
-        let report = check.report(false);
-
-        assert_eq!(check.errors.len(), 1, "{extra}");
-        assert!(
-            report.contains("InvalidConfig")
-                && report.contains(reason)
-                && report.contains(&format!("field `{field}`")),
-            "{report}"
-        );
     }
 }
 
@@ -1191,20 +1154,10 @@ fn provider_dialect_auto_detects_accepts_explicit_and_rejects_mismatched_wires()
 mod agents;
 #[path = "tests/billing.rs"]
 mod billing;
-#[path = "tests/border.rs"]
-mod border;
 #[path = "tests/closed.rs"]
 mod closed;
 mod inputs;
-#[path = "tests/keys.rs"]
-mod keys;
 #[path = "tests/limits.rs"]
 mod limits;
-#[path = "tests/notify.rs"]
-mod notify;
 #[path = "tests/shells.rs"]
 mod shells;
-#[path = "tests/theme.rs"]
-mod theme;
-#[path = "tests/zoom.rs"]
-mod zoom;

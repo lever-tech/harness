@@ -1,0 +1,20 @@
+[package]
+name = "lh-looks"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition = "2024"
+publish = false
+description = "What a configuration file says of a client, which the owner of the sessions never reads"
+
+[lib]
+doctest = false
+
+[dependencies]
+lh-config = { path = "../config" }
+lh-core = { path = "../core" }
+lh-front = { path = "../front" }
+
+[lints]
+workspace = true

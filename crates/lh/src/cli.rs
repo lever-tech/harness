@@ -470,8 +470,10 @@ fn check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
 }
 
 fn check_config(path: &Path) -> Result<lh_config::check::Check> {
-    Config::check_with(path, |keys| {
-        lh_tui::keys::Keymap::with_overrides(keys).map(|_| ())
+    Config::check_with(path, |tree| {
+        lh_looks::check(tree, |keys| {
+            lh_tui::keys::Keymap::with_overrides(keys).map(|_| ())
+        })
     })
 }
 

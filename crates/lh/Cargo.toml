@@ -42,6 +42,7 @@ lh-client = { path = "../client" }
 lh-core = { path = "../core" }
 lh-front = { path = "../front" }
 lh-host = { path = "../host" }
+lh-looks = { path = "../looks" }
 lh-daemon = { path = "../daemon" }
 lh-terminal = { path = "../terminal" }
 lh-tui = { path = "../tui" }

@@ -1,7 +1,9 @@
 //! A file's `status` lists what each side of the status bar says, in its
 //! order.
-use super::{closed::files, *};
-use crate::border::status;
+use super::files;
+use crate::status::status;
+use lh_config::layer::DEFAULT;
+use lh_core::error::Result;
 use lh_front::border::{Part, Status};
 
 fn read(body: &str) -> Result<Status> {

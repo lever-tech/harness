@@ -1,6 +1,8 @@
 //! A file's `theme` is read as written: a look per role, nothing derived.
-use super::{closed::files, *};
-use crate::{schema, theme::theme};
+use super::files;
+use crate::theme::theme;
+use lh_config::{layer::DEFAULT, schema};
+use lh_core::error::Result;
 use lh_front::{
     line::Style,
     theme::{Color, Look, Theme},

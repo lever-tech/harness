@@ -14,7 +14,6 @@ use std::{
 
 pub struct Check {
     pub errors: Vec<Error>,
-    pub keys: BTreeMap<String, String>,
     checked: usize,
     listed: usize,
 }
@@ -23,7 +22,6 @@ impl Check {
     pub fn failed(error: Error) -> Self {
         Self {
             errors: vec![error],
-            keys: BTreeMap::new(),
             checked: 0,
             listed: 0,
         }
@@ -175,26 +173,6 @@ pub fn check(
         record(Error::new("MissingProfile"));
     }
 
-    if let Err(error) = crate::theme::theme(tree) {
-        record(error);
-    }
-    if let Err(error) = crate::border::status(tree) {
-        record(error);
-    }
-    if let Err(error) = crate::notify::notify(tree) {
-        record(error);
-    }
-    if let Err(error) = crate::zoom::zoom(tree) {
-        record(error);
-    }
-    let keys = match crate::keys::keys(tree) {
-        Ok(keys) => keys,
-        Err(error) => {
-            record(error);
-            BTreeMap::new()
-        }
-    };
-
     if tree.find("default")?.is_some()
         && let Err(error) = read::select(tree, None)
     {
@@ -205,7 +183,6 @@ pub fn check(
 
     Ok(Check {
         errors,
-        keys,
         checked: visited.len(),
         listed: shown,
     })

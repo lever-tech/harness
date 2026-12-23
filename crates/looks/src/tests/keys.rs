@@ -1,5 +1,5 @@
 //! A file's `keys` binds key sequences of the client to its commands.
-use super::closed::files;
+use super::files;
 use crate::keys::keys;
 use lh_core::error::Result;
 use std::collections::BTreeMap;

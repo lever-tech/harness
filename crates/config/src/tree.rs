@@ -649,7 +649,7 @@ fn located(label: &str, mark: Mark, name: &'static str, reason: &str) -> Error {
         .with(Fact::Path(label.to_owned()))
 }
 
-pub(crate) fn scalar(node: &Node) -> Option<&str> {
+pub fn scalar(node: &Node) -> Option<&str> {
     match &node.value {
         Value::Scalar { text, .. } => Some(text),
         _ => None,

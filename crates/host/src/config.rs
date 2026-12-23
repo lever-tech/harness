@@ -28,17 +28,6 @@ use std::{
     sync::Arc,
 };
 
-/// What a file says of a client: how it looks, how much of a session it
-/// shows, whether it notifies, the keys it binds, and what the status bar
-/// says of a session.
-pub struct Looks {
-    pub theme: lh_front::theme::Theme,
-    pub status: lh_front::border::Status,
-    pub notify: bool,
-    pub keys: BTreeMap<String, String>,
-    pub zoom: lh_front::zoom::Zoom,
-}
-
 /// Maximum number of files and directories tracked for configuration freshness.
 /// When a configuration references more than this, `LoadedFiles::changed`
 /// conservatively reports changed so edits are never silently missed.
@@ -211,47 +200,36 @@ impl Config {
         settings::Config::model_names(&tree(&path)?.0)
     }
 
-    /// How the file at `path` says a client looks, how much of a session it
-    /// shows and whether it notifies, the keys it binds, and what the
-    /// status bar says of a session.
-    pub fn looks(path: &Path) -> Result<Looks> {
+    /// What `read` makes of the tree at `path`: how a client reads what the
+    /// file says of it, which nothing here knows.
+    pub fn read<T>(path: &Path, read: impl FnOnce(&Tree) -> Result<T>) -> Result<T> {
         let path = absolute(path)?;
-        let looks = tree(&path).and_then(|(tree, _)| {
-            let theme = lh_config::theme::theme(&tree)?;
-            let status = lh_config::border::status(&tree)?;
-            let notify = lh_config::notify::notify(&tree)?;
-            let keys = lh_config::keys::keys(&tree)?;
-            let zoom = lh_config::zoom::zoom(&tree)?;
 
-            Ok(Looks {
-                theme,
-                status,
-                notify,
-                keys,
-                zoom,
-            })
-        });
-
-        looks.map_err(|error| root_place(error, &path))
+        tree(&path)
+            .and_then(|(tree, _)| read(&tree))
+            .map_err(|error| root_place(error, &path))
     }
 
     /// Read all listed and reachable profiles and prompts, aggregating failures.
     /// Loading and checking never run a shell, key command or server.
     pub fn check(path: &Path) -> Result<lh_config::check::Check> {
-        Self::check_with(path, |_| Ok(()))
+        Self::check_with(path, |_| Vec::new())
     }
 
-    /// As [`Self::check`], also running `validate_keys` on any parsed `keys`
-    /// map in the same pass so its error shares the file and field context.
+    /// As [`Self::check`], with whatever `client` finds wrong in what the
+    /// file says of a client, so one pass names every mistake in it.
     pub fn check_with(
         path: &Path,
-        validate_keys: impl FnOnce(&BTreeMap<String, String>) -> Result<()>,
+        client: impl FnOnce(&Tree) -> Vec<Error>,
     ) -> Result<lh_config::check::Check> {
         let path = absolute(path)?;
         let checked = tree(&path).and_then(|(tree, _)| {
-            lh_config::check::check(&path, &tree, |file| {
+            let mut checked = lh_config::check::check(&path, &tree, |file| {
                 read_prompts(file, &mut LoadedFiles::default())
-            })
+            })?;
+            checked.errors.extend(client(&tree));
+
+            Ok(checked)
         });
         let mut checked = match checked {
             Ok(checked) => checked,
@@ -260,11 +238,6 @@ impl Config {
             }
             Err(error) => lh_config::check::Check::failed(error),
         };
-        if !checked.keys.is_empty()
-            && let Err(error) = validate_keys(&checked.keys)
-        {
-            checked.errors.push(error.field("keys"));
-        }
         for error in &mut checked.errors {
             *error = root_place(error.clone(), &path);
         }

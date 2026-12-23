@@ -1,11 +1,11 @@
 //! The `notify` of a file: whether the client tells the person when a
 //! session they are not looking at needs them.
-use crate::tree::Tree;
+use lh_config::tree::Tree;
 use lh_core::error::Result;
 
 /// Whether the client notifies: `notify` as written, and true where the
 /// file says nothing.
-pub fn notify(tree: &Tree) -> Result<bool> {
+pub(crate) fn notify(tree: &Tree) -> Result<bool> {
     let Some(found) = tree.find("notify")? else {
         return Ok(true);
     };

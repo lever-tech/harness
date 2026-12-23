@@ -1,6 +1,6 @@
 //! A file's `notify` says whether the client tells the person a session they
 //! are not looking at needs them.
-use super::closed::files;
+use super::files;
 use crate::notify::notify;
 use lh_core::error::Result;
 

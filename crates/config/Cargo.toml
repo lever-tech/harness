@@ -14,7 +14,6 @@ doctest = false
 [dependencies]
 lh-wire = { path = "../wire" }
 lh-core = { path = "../core" }
-lh-front = { path = "../front" }
 lh-yaml = { path = "../yaml" }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -85,6 +85,7 @@ dependencies = [
  "lh-daemon",
  "lh-front",
  "lh-host",
+ "lh-looks",
  "lh-terminal",
  "lh-testkit",
  "lh-tui",
@@ -109,7 +110,6 @@ name = "lh-config"
 version = "0.0.0"
 dependencies = [
  "lh-core",
- "lh-front",
  "lh-wire",
  "lh-yaml",
  "serde",
@@ -159,7 +159,6 @@ dependencies = [
  "httparse",
  "lh-config",
  "lh-core",
- "lh-front",
  "lh-testkit",
  "lh-wire",
  "libc",
@@ -168,6 +167,15 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lh-looks"
+version = "0.0.0"
+dependencies = [
+ "lh-config",
+ "lh-core",
+ "lh-front",
 ]
 
 [[package]]
