@@ -6,8 +6,8 @@ use super::*;
 fn recalling() -> App {
     let mut app = following();
     let prompts = vec![
-        lh_session::protocol::Recalled::sent("go on"),
-        lh_session::protocol::Recalled::sent("fix the\nlogin"),
+        lh_client::protocol::Recalled::sent("go on"),
+        lh_client::protocol::Recalled::sent("fix the\nlogin"),
     ];
 
     let recalled = Occurrence::Down(Down::Recall { tag: 1, prompts });
@@ -166,8 +166,8 @@ fn recall_from_the_palette_comes_back_to_the_draft() {
 fn the_list_says_which_prompt_nobody_sent() {
     let mut app = following();
     let prompts = vec![
-        lh_session::protocol::Recalled::sent("go on"),
-        lh_session::protocol::Recalled {
+        lh_client::protocol::Recalled::sent("go on"),
+        lh_client::protocol::Recalled {
             text: "half a thought".into(),
             unsent: true,
         },

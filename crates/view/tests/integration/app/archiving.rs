@@ -190,7 +190,7 @@ fn what_keeps_a_session_is_said_over_the_border() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "NotARootSession".into(),
                 summary: "not a root session".into(),
                 detail: None,

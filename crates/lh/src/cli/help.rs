@@ -79,7 +79,7 @@ pub(super) fn help(out: &mut dyn Write) -> Result<()> {
             writeln!(out, "{lead}{row}")?;
         }
     }
-    writeln!(out, "  Session format: {}.", lh_session::record::VERSION)?;
+    writeln!(out, "  Session format: {}.", lh_client::record::VERSION)?;
     writeln!(out)?;
     for row in wrap(DETAILS, HELP_WIDTH) {
         writeln!(out, "{row}")?;
@@ -192,7 +192,7 @@ pub(super) fn man_page(out: &mut dyn Write) -> Result<()> {
         writeln!(out, ".IP \\[bu] 2")?;
         writeln!(out, "{}", roff::inline(note))?;
     }
-    writeln!(out, "Session format: {}.", lh_session::record::VERSION)?;
+    writeln!(out, "Session format: {}.", lh_client::record::VERSION)?;
     out.write_all(lh_config::manual::man().as_bytes())?;
     out.flush()?;
     Ok(())

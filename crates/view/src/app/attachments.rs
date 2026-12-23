@@ -5,9 +5,9 @@ use super::{
     menus::{self, Choice, Stage, StageKind},
 };
 use crate::{attachments::Staged, menu::Menu};
+use lh_client::protocol::{Up, Uploaded, WireError};
 use lh_core::media::FILES_LIMIT;
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::protocol::{Up, Uploaded, WireError};
 use std::collections::BTreeMap;
 
 /// Kind of in-flight client-local read awaiting a background worker result.
@@ -485,7 +485,7 @@ pub(crate) fn unescape_path(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_session::protocol::UploadedKind;
+    use lh_client::protocol::UploadedKind;
 
     fn staged(slot: u64, name: &str, bytes: usize) -> Staged {
         Staged {

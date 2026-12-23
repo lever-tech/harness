@@ -1,4 +1,8 @@
 //! Resolved profiles become durable carved grants at the daemon boundary.
+use lh_client::{
+    protocol::Event,
+    record::{Outcome, Record},
+};
 use lh_core::{grant::Grant, record::InputOrigin};
 use lh_daemon::{
     actor::Mail,
@@ -7,11 +11,7 @@ use lh_daemon::{
     sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
-use lh_session::{
-    machine::{Input, settings::SettingsChange},
-    protocol::Event,
-    record::{Outcome, Record},
-};
+use lh_session::machine::{Input, settings::SettingsChange};
 use lh_testkit::{Peer, chat, default_shell, profile, response, sh, tempdir, tool_call, write};
 use serde_json::json;
 use std::{

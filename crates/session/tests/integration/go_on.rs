@@ -1,5 +1,9 @@
 //! Going on with a turn that did not end well, with no new prompt.
 use super::common::*;
+use lh_client::{
+    protocol::Delta,
+    record::{Outcome, Record},
+};
 use lh_core::{
     conversation::{Assistant, End, Message},
     model::Wire,
@@ -8,8 +12,7 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    machine::{Delta, Effect, Input},
-    record::{Outcome, Record},
+    machine::{Effect, Input},
 };
 
 fn go_on(session: &mut Session) {
@@ -155,11 +158,11 @@ fn a_prompt_after_a_stopped_reply_follows_it_with_no_note() {
 
 #[test]
 fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
+    use lh_client::record::Done;
     use lh_core::{
         record::{Attempt, Failure, Purpose},
         status::Timing,
     };
-    use lh_session::record::Done;
 
     let mut session = gemini();
     session.prompt("p");

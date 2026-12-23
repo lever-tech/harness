@@ -11,10 +11,10 @@ use crate::{
     outline::Part,
     page::{self, lines::live::Live},
 };
+use lh_client::{history::Kind, protocol::Up};
 use lh_core::policy::Approval;
 use lh_core::tool::Builtin;
 use lh_front::keys::{Code, Key};
-use lh_session::{history::Kind, protocol::Up};
 
 impl App {
     /// Gives a key to the command map or the focused editor.
@@ -490,7 +490,7 @@ impl App {
     /// Whether any descendant session under the shown session is currently running.
     fn has_running_children(&self) -> bool {
         self.briefs.iter().any(|(id, brief)| {
-            lh_session::approvals::relative_child(&self.view.session, id).is_some()
+            lh_client::approvals::relative_child(&self.view.session, id).is_some()
                 && brief.phase.is_some()
         })
     }

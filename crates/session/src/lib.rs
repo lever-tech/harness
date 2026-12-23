@@ -12,17 +12,6 @@
 //! in order and feeds their results back as inputs.
 #![deny(unreachable_pub, clippy::pub_use)]
 
-mod input;
-
-pub mod approvals;
-pub mod client;
-pub mod dwell;
-pub mod edit;
 pub mod fold;
-pub mod history;
 pub mod machine;
-pub mod protocol;
-pub mod record;
 pub mod retry;
-pub mod roster;
-pub mod stats;

@@ -2,12 +2,12 @@
 //! socket: what the next request carries, what the next command runs
 //! through, and that both are still so under another owner.
 use super::daemon::{self, Owner};
-use lh_daemon::client::Connection;
-use lh_session::{
-    client::Mirror,
+use lh_client::{
+    mirror::Mirror,
     protocol::{Down, Event, Launch, Up},
     record::Outcome,
 };
+use lh_daemon::client::Connection;
 use lh_testkit::{
     Captured, Peer, body, call, chat, default_shell, profile, response, sh, shell_entry, tempdir,
     write,

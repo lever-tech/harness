@@ -79,18 +79,27 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 name = "lh"
 version = "0.0.0"
 dependencies = [
+ "lh-client",
  "lh-config",
  "lh-core",
  "lh-daemon",
  "lh-front",
  "lh-host",
- "lh-session",
  "lh-terminal",
  "lh-testkit",
  "lh-view",
  "lh-wire",
  "libc",
  "rustls",
+ "serde_json",
+]
+
+[[package]]
+name = "lh-client"
+version = "0.0.0"
+dependencies = [
+ "lh-core",
+ "serde",
  "serde_json",
 ]
 
@@ -120,6 +129,7 @@ dependencies = [
 name = "lh-daemon"
 version = "0.0.0"
 dependencies = [
+ "lh-client",
  "lh-config",
  "lh-core",
  "lh-host",
@@ -163,6 +173,7 @@ dependencies = [
 name = "lh-session"
 version = "0.0.0"
 dependencies = [
+ "lh-client",
  "lh-core",
  "serde",
  "serde_json",
@@ -190,9 +201,9 @@ dependencies = [
 name = "lh-view"
 version = "0.0.0"
 dependencies = [
+ "lh-client",
  "lh-core",
  "lh-front",
- "lh-session",
  "serde_json",
 ]
 
@@ -200,9 +211,9 @@ dependencies = [
 name = "lh-web"
 version = "0.0.0"
 dependencies = [
+ "lh-client",
  "lh-core",
  "lh-front",
- "lh-session",
  "lh-view",
  "pulldown-cmark",
  "serde",

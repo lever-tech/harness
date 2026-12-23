@@ -1,4 +1,5 @@
 //! Streaming cold reports share the owner's framing, and keep answers at Done.
+use lh_client::record::{Edit, EditKind, Entry, Record, VERSION};
 use lh_core::{conversation::Message, error::Error, record::InputOrigin};
 use lh_daemon::{
     actor::Report,
@@ -7,7 +8,6 @@ use lh_daemon::{
 use lh_session::{
     fold::State,
     machine::{Effect, Input, Machine},
-    record::{Edit, EditKind, Entry, Record, VERSION},
 };
 use std::{fs, io::Write};
 

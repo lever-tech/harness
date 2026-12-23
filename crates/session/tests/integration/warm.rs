@@ -1,6 +1,7 @@
 //! A warm request asks for the prefix the next turn would send, and changes
 //! nothing of the conversation.
 use super::common::*;
+use lh_client::record::Record;
 use lh_core::{
     conversation::{Assistant, Message},
     error::{Error, Fact},
@@ -9,10 +10,7 @@ use lh_core::{
     status::Phase,
     usage::{Speed, Usage},
 };
-use lh_session::{
-    machine::{Effect, Exchange, Input, settings::SettingsChange},
-    record::Record,
-};
+use lh_session::machine::{Effect, Exchange, Input, settings::SettingsChange};
 
 /// What a provider answers a warm with: an exchange that cost something.
 fn measured(result: Result<ModelResult, Error>, metered: Usage) -> Exchange {

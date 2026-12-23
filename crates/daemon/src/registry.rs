@@ -20,6 +20,11 @@ use crate::{
     log,
 };
 use agents::{Ask, Reply};
+use lh_client::{
+    protocol::{Asked, Down, Event, Loadable, Offer},
+    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, Seq},
+    roster::Brief,
+};
 use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
@@ -32,12 +37,7 @@ use lh_host::{
     objects::Objects,
     session::id,
 };
-use lh_session::{
-    machine::Input,
-    protocol::{Asked, Down, Event, Loadable, Offer},
-    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, Seq},
-    roster::Brief,
-};
+use lh_session::machine::Input;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
@@ -351,7 +351,7 @@ pub(super) fn respond(inbox: &Sender<Post>, send: impl FnOnce() + Send + 'static
 fn refuse(mail: Mail, error: &Error) {
     match mail {
         Mail::Subscribe { mut view, .. } => {
-            view.send(Event::Fault(lh_session::protocol::WireError::from(error)));
+            view.send(Event::Fault(lh_client::protocol::WireError::from(error)));
         }
         Mail::Read { mut reply, .. } => {
             reply.send(Err(error.clone()));
@@ -360,13 +360,13 @@ fn refuse(mail: Mail, error: &Error) {
             reply.send(Err(error.clone()));
         }
         Mail::Submit { mut taken, .. } => {
-            taken.send(Err(lh_session::protocol::WireError::from(error)));
+            taken.send(Err(lh_client::protocol::WireError::from(error)));
         }
         Mail::Warm { mut done, .. } => {
-            done.send(Err(lh_session::protocol::WireError::from(error)));
+            done.send(Err(lh_client::protocol::WireError::from(error)));
         }
         Mail::Upload { mut reply, .. } => {
-            reply.send(Err(lh_session::protocol::WireError::from(error)));
+            reply.send(Err(lh_client::protocol::WireError::from(error)));
         }
         // A draft no session took is the person's still: a client hears it was
         // not kept, and keeps it to save again.

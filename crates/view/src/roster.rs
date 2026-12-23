@@ -1,11 +1,11 @@
 //! How the sessions are told to a person: one order and one set of words,
 //! for the list in the app and for the one a command prints.
-use lh_core::status::Phase;
-use lh_core::time::Wall;
-use lh_session::{
+use lh_client::{
     record::Outcome,
     roster::{self, Attention, Brief},
 };
+use lh_core::status::Phase;
+use lh_core::time::Wall;
 use std::collections::BTreeMap;
 
 /// One session in the list, in words.

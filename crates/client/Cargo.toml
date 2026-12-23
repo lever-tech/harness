@@ -1,0 +1,20 @@
+[package]
+name = "lh-client"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition = "2024"
+publish = false
+description = "What a client and the owner of the sessions agree on: the protocol, the records, and a session mirrored from them"
+
+[lib]
+doctest = false
+
+[dependencies]
+lh-core = { path = "../core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,14 +1,13 @@
 //! One model call: a request, the reply that streams back, and the retries
 //! of a transient failure inside the budget.
 use super::{
-    Delta, Effect, Exchange, Interrupt, Live, Machine, Now, Request, Sent, Stage,
+    Effect, Exchange, Interrupt, Machine, Now, Request, Sent, Stage,
     compact::{After, overflow, paused},
     warm::{self, cut},
 };
-use crate::{
-    record::{Outcome, Record, Standing, Withheld},
-    retry::{self, Retries},
-};
+use crate::retry::{self, Retries};
+use lh_client::protocol::{Delta, Live};
+use lh_client::record::{Outcome, Record, Standing, Withheld};
 use lh_core::{
     compaction,
     conversation::{Assistant, Message, ReasoningField, Replay},

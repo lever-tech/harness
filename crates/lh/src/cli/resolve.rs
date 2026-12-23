@@ -1,16 +1,16 @@
 //! The session a command names, and what the command wants it to be,
 //! settled with the owner before any terminal modes change.
 use super::Invocation;
+use lh_client::{
+    protocol::{Down, Launch, Up},
+    roster::{self, Brief},
+};
 use lh_core::{
     error::{Error, Fact, Result},
     model::Effort,
 };
 use lh_daemon::client::{self, Connection};
 use lh_host::clock::Clock;
-use lh_session::{
-    protocol::{Down, Launch, Up},
-    roster::{self, Brief},
-};
 use std::{
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::Duration,

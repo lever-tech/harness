@@ -1,5 +1,6 @@
 //! All tools share durable policy, ordered execution and cancellation.
 use super::common::*;
+use lh_client::record::{Outcome, Record};
 use lh_core::tool::Timeout;
 use lh_core::{
     argv::{Argv, InputMode, Shell},
@@ -10,7 +11,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Ruling, ShellLimits, ToolRequest},
-    record::{Outcome, Record},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};

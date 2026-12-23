@@ -18,7 +18,7 @@ use std::cell::RefCell;
 
 /// The most one line of the owner's may be, byte for byte: the daemon's own
 /// bound, four records and the framing around them.
-pub const LINE_LIMIT: u32 = lh_session::protocol::LINE_LIMIT as u32;
+pub const LINE_LIMIT: u32 = lh_client::protocol::LINE_LIMIT as u32;
 
 /// The most an input may be: one line, and the room the adapter is given on
 /// top of it for what it frames with.

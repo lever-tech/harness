@@ -6,12 +6,12 @@
 
 use super::{Connection, Coordinator, Fresh, Hello};
 use crate::state::Recovered;
-use lh_core::time::Wall;
-use lh_session::{
-    client::Pending,
+use lh_client::{
+    mirror::Pending,
     protocol::{Up, Uploaded, VERSION, WireError, valid_client},
     roster::{Attention, Brief, in_shown_tree},
 };
+use lh_core::time::Wall;
 use lh_view::{
     error_words,
     roster::{label, news},

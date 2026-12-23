@@ -7,7 +7,7 @@
 //! since it was said. What a context says is what its notes told, so an
 //! edit or a rewind that drops a note leaves it to be said again.
 use super::State;
-use crate::record::Source;
+use lh_client::record::Source;
 use lh_core::{
     conversation::{Fact, told},
     tool::Builtin,

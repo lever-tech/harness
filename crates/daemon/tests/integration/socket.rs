@@ -1,3 +1,8 @@
+use lh_client::{
+    mirror::{Mirror, WantStep},
+    protocol::{Down, Event, Up, VERSION},
+    record::Record,
+};
 use lh_daemon::{
     client,
     journal::Journal,
@@ -6,11 +11,6 @@ use lh_daemon::{
     socket::{Client, Server},
 };
 use lh_host::clock::Clock;
-use lh_session::{
-    client::{Mirror, WantStep},
-    protocol::{Down, Event, Up, VERSION},
-    record::Record,
-};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

@@ -7,7 +7,6 @@
 //! a record is small and passing: the reply as it streams, a question, the
 //! phase.
 use crate::{
-    machine::{Delta, Live},
     record::{Accepted, Record, Seq},
     roster::{Brief, Ended},
 };
@@ -23,6 +22,7 @@ use lh_core::{
     status::Status,
     text,
     usage::{Usage, UsageTotal},
+    value::Load,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +31,33 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+
+/// More of a reply, as it arrives.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", content = "text", rename_all = "snake_case")]
+pub enum Delta {
+    Reasoning(String),
+    Text(String),
+    /// A call's arguments grew; carries the tool name when first observed.
+    Call(Option<String>),
+}
+
+/// What the owner tells its views and no record holds.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum Live {
+    Delta(Delta),
+    /// Output a broken reply showed is not kept: the retry starts over.
+    Dropped,
+    /// The user is asked about a call: which rule asks, and every input
+    /// the call would be given, frozen.
+    Asked {
+        call: String,
+        why: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loads: Vec<Load>,
+    },
+}
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.

@@ -1,14 +1,13 @@
 //! Text snapshots from handwritten records, independent of a live owner.
 use super::common::*;
+use lh_client::{
+    history::{Id, Part},
+    protocol::{Delta, Event, Live, Question},
+};
 use lh_front::{
     Line,
     line::{Span, Style},
     width::columns,
-};
-use lh_session::{
-    history::{Id, Part},
-    machine::{Delta, Live},
-    protocol::{Event, Question},
 };
 use lh_view::{
     outline::{Content, Outline, Part as Place},
@@ -2093,7 +2092,7 @@ fn shines(line: &Line) -> bool {
 
 /// A session thinking `reasoning` out: what the owner has said of it so far,
 /// and the phase that says it is still being written.
-fn thinking(reasoning: &str) -> lh_session::client::Mirror {
+fn thinking(reasoning: &str) -> lh_client::mirror::Mirror {
     let mut mirror = mirror(vec![started(1), user("go")]);
 
     mirror.apply(
@@ -2184,16 +2183,15 @@ fn a_header_whose_work_goes_shines_and_the_light_moves() {
 fn a_header_still_being_written_holds_the_light_at_the_front_of_its_words() {
     let mut mirror = thinking("hm");
     let env = Env::default();
-    let row =
-        |mirror: &lh_session::client::Mirror, at: u64, arriving: Option<u64>, width: usize| {
-            let mut head = Lines::new(mirror, &env).at(at).arriving(arriving).head(
-                &Key::Thinking,
-                width,
-                true,
-            );
+    let row = |mirror: &lh_client::mirror::Mirror, at: u64, arriving: Option<u64>, width: usize| {
+        let mut head =
+            Lines::new(mirror, &env)
+                .at(at)
+                .arriving(arriving)
+                .head(&Key::Thinking, width, true);
 
-            head.remove(0)
-        };
+        head.remove(0)
+    };
 
     // "thinking · hm" is thirteen cells, and the row holds forty of them: the
     // crown stands on the last cell the reveal has shown, from the first frame
@@ -2304,7 +2302,7 @@ fn moving(outline: &Outline<Key, Line>) -> Vec<Key> {
 }
 
 /// A layout of `mirror` at `zoom`, one screen wide enough for the whole turn.
-fn laid(mirror: &lh_session::client::Mirror, zoom: Zoom) -> Outline<Key, Line> {
+fn laid(mirror: &lh_client::mirror::Mirror, zoom: Zoom) -> Outline<Key, Line> {
     let env = Env::default();
     let shown = page::Shown::whole(mirror);
     let blocks = page::blocks_at(mirror, zoom, 0, &shown);

@@ -2,13 +2,13 @@
 //! name and version, shells, and MCP servers. It sits at the top of the
 //! scrollable history and stays there as the conversation grows.
 use super::App;
+use lh_client::protocol::Glance;
 use lh_core::tool::Builtin;
 use lh_front::{
     Line,
     line::{Span, Style},
     width::columns,
 };
-use lh_session::protocol::Glance;
 
 /// The program's mark, two levers, in three rows of half blocks:
 ///

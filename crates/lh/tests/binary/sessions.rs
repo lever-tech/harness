@@ -3,14 +3,14 @@ use super::{
     daemon::{self, Owner},
     scripted::Script,
 };
-use lh_daemon::client::{self, Connection};
-use lh_host::file::{self, Directory};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
+    mirror::Mirror,
     protocol::{Down, Up},
     record::Outcome,
     roster::{Attention, Brief},
 };
+use lh_daemon::client::{self, Connection};
+use lh_host::file::{self, Directory};
 use lh_testkit::{HANG, Peer, TempDir, chat, response, tempdir, tool_call};
 use serde_json::json;
 use std::{collections::BTreeSet, fs, io::Write, path::Path, process::Output, sync::mpsc};
@@ -1023,7 +1023,7 @@ fn fork_applies_profile_name_and_effort_to_the_copy() {
 
     let listed = lh(&["sessions", "--json"]);
     lh_testkit::succeeded(&listed);
-    let briefs: Vec<lh_session::roster::Brief> = String::from_utf8(listed.stdout)
+    let briefs: Vec<lh_client::roster::Brief> = String::from_utf8(listed.stdout)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

@@ -1,6 +1,7 @@
 //! A session's authority: the grant in the log, carving on a parent's
 //! prompt, and the own layer that decides every call.
 use super::common::*;
+use lh_client::record::Record;
 use lh_core::{
     conversation::{Assistant, Call, Skip, ToolResult},
     grant::{Grant, Layer, Tree},
@@ -10,7 +11,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Machine, Ruling},
-    record::Record,
 };
 use serde_json::{Value, json};
 
@@ -266,7 +266,7 @@ fn the_decision_names_the_sessions_own_layer_and_rule() {
     // child's own rule asks, and somebody can answer.
     assert!(policy(&session, "make").is_none(), "not decided yet");
     let asked = session.effects.iter().any(|effect| {
-        matches!(effect, Effect::Live(lh_session::machine::Live::Asked { call, why, .. })
+        matches!(effect, Effect::Live(lh_client::protocol::Live::Asked { call, why, .. })
             if call == "make" && why == "shell rule 3 \"make.*\": ask")
     });
     assert!(asked);
@@ -455,7 +455,7 @@ fn what_a_child_offers_reaches_no_further_than_its_own_layer() {
 
     assert!(policy(&session, "ls").is_none(), "not decided yet");
     let asked = session.effects.iter().any(|effect| {
-        matches!(effect, Effect::Live(lh_session::machine::Live::Asked { call, why, .. })
+        matches!(effect, Effect::Live(lh_client::protocol::Live::Asked { call, why, .. })
             if call == "ls" && why == "no shell rule matches: ask")
     });
     assert!(asked, "the lead's allow is not the child's");

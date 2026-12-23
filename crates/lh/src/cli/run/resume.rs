@@ -11,16 +11,15 @@
 //! when the log also holds the record that took this run's prompt, in the
 //! order the log keeps them.
 use super::{Invocation, Link, exit_code, finish, printed, uncertain};
+use lh_client::{
+    protocol::{Down, Event, Glance, Live, PAGE_RECORDS, Runtime, Up},
+    record::{Record, Seq},
+};
 use lh_core::{
     conversation::Role,
     error::{Error, Fact, Result},
 };
 use lh_host::{cancel, clock::Clock};
-use lh_session::{
-    machine::Live,
-    protocol::{Down, Event, Glance, PAGE_RECORDS, Runtime, Up},
-    record::{Record, Seq},
-};
 use std::{
     io::Write,
     sync::Arc,

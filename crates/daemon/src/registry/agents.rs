@@ -5,6 +5,10 @@
 //! prompt holds what it loads. The answer is the text of the call's result.
 use super::{Birth, Host, Registry, Stopping};
 use crate::actor::{Mail, Sink, Taken};
+use lh_client::{
+    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, PREVIEW_LIMIT, Seq},
+    roster::Brief,
+};
 use lh_core::{
     conversation::PROMPT_LIMIT,
     grant::Grant,
@@ -12,11 +16,7 @@ use lh_core::{
     record::{Dispatch, InputOrigin},
     text,
 };
-use lh_session::{
-    machine::Input,
-    record::{COMPLETION_TEXT_LIMIT, Completion, Outcome, PREVIEW_LIMIT, Seq},
-    roster::Brief,
-};
+use lh_session::machine::Input;
 use std::{path::PathBuf, sync::Arc};
 
 /// An `agent` call, as far as its parent's worker could take it alone.
@@ -117,7 +117,7 @@ impl<H: Host> Registry<H> {
                     own: None,
                     files: Vec::new(),
                     attended: false,
-                    client: lh_session::protocol::PARENT_CLIENT.into(),
+                    client: lh_client::protocol::PARENT_CLIENT.into(),
                     key: dispatch.parent_bytes,
                     text: prompt,
                     origin: InputOrigin::Parent { dispatch },

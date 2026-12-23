@@ -33,7 +33,7 @@ fn refused(app: &mut App, summary: &str, now_ms: u64) {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "Error".into(),
                 summary: summary.into(),
                 detail: None,

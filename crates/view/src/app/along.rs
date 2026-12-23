@@ -13,7 +13,7 @@ use super::{
     menus::{self, Choice, Stage, StageKind},
 };
 use crate::{command::Action, menu::Menu};
-use lh_session::protocol::{Loadable, Up};
+use lh_client::protocol::{Loadable, Up};
 
 /// What a mention begins with.
 pub(super) const SIGIL: char = Loadable::SIGIL;

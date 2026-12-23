@@ -1,3 +1,8 @@
+use lh_client::{
+    mirror::{Mirror, WantStep},
+    protocol::{Down, Event, Launch, PARENT_CLIENT, Up, VERSION},
+    record::Record,
+};
 use lh_core::{model::Effort, policy::Approval, record::InputOrigin, time::Moment};
 use lh_daemon::{
     actor::{Mail, Sink},
@@ -5,12 +10,7 @@ use lh_daemon::{
     journal::Journal,
     registry::{Post, Registry},
 };
-use lh_session::{
-    client::{Mirror, WantStep},
-    machine::Input,
-    protocol::{Down, Event, Launch, PARENT_CLIENT, Up, VERSION},
-    record::Record,
-};
+use lh_session::machine::Input;
 use std::{
     path::Path,
     sync::{
@@ -1003,7 +1003,7 @@ fn a_prompt_goes_with_its_files_and_the_files_of_a_profile_are_listed() {
 
 #[test]
 fn an_upload_goes_to_its_session_whole_and_comes_back_as_the_file_it_became() {
-    use lh_session::protocol::{Uploaded, UploadedKind};
+    use lh_client::protocol::{Uploaded, UploadedKind};
 
     let mut stage = Stage::new();
     stage.hello();
@@ -1050,7 +1050,7 @@ fn an_upload_goes_to_its_session_whole_and_comes_back_as_the_file_it_became() {
 
 #[test]
 fn an_upload_that_is_no_file_or_no_base64_is_refused_before_any_session_hears_of_it() {
-    use lh_session::protocol::UPLOAD_LIMIT;
+    use lh_client::protocol::UPLOAD_LIMIT;
 
     let mut stage = Stage::new();
     stage.hello();
@@ -1087,7 +1087,7 @@ fn a_prompt_naming_more_files_than_can_be_attached_is_refused_whole() {
     let mut stage = Stage::new();
     stage.hello();
     let session = stage.create();
-    let file = lh_session::protocol::Attached {
+    let file = lh_client::protocol::Attached {
         id: "a".repeat(64),
         name: "shot.png".into(),
     };
@@ -1125,7 +1125,7 @@ fn prompt_refusal_is_delivered_via_down_failed_with_structured_wire_error() {
     else {
         panic!("submit")
     };
-    let error = lh_session::protocol::WireError::from(
+    let error = lh_client::protocol::WireError::from(
         &lh_core::Error::new("InvalidPrompt")
             .with(lh_core::error::Fact::Told("empty or too large".into())),
     );

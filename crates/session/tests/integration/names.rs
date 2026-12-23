@@ -1,15 +1,13 @@
 //! What a name means at every point of the log: ordinals, bindings and
 //! attachments, through results, edits and rewinds.
+use lh_client::record::{Record, VERSION};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::{Message, User},
     media::{Kind as MediaKind, Media},
     value::Ref,
 };
-use lh_session::{
-    fold::{Meaning, State},
-    record::{Record, VERSION},
-};
+use lh_session::fold::{Meaning, State};
 use serde_json::{Value, json};
 
 fn record(value: Value) -> Record {
@@ -467,9 +465,9 @@ fn attachment_bindings_survive_compaction_edit_and_respect_rewind() {
 
     // Compaction / edit drops the old user message from active context, yet
     // the attachment binding remains reachable by `load` and listed in `/`.
-    let edit = Record::Edit(lh_session::record::Edit {
-        kind: lh_session::record::EditKind::Compaction,
-        entries: vec![lh_session::record::Entry::New(Box::new(Message::user(
+    let edit = Record::Edit(lh_client::record::Edit {
+        kind: lh_client::record::EditKind::Compaction,
+        entries: vec![lh_client::record::Entry::New(Box::new(Message::user(
             "fresh".into(),
         )))],
         frame: None,
@@ -508,7 +506,7 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
     );
 
     // Empty text with no files is still refused.
-    let empty = Record::Input(lh_session::record::Accepted {
+    let empty = Record::Input(lh_client::record::Accepted {
         id: 1,
         client: "0123456789abcdef".into(),
         key: 1,
@@ -530,7 +528,7 @@ fn media_only_input_is_accepted_and_gives_opening_fallback() {
     .unwrap()
     .named("diagram.png".into())
     .unwrap();
-    let with_file = Record::Input(lh_session::record::Accepted {
+    let with_file = Record::Input(lh_client::record::Accepted {
         id: 1,
         client: "0123456789abcdef".into(),
         key: 1,

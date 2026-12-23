@@ -19,6 +19,7 @@ server = ["dep:lh-config"]
 lh-wire = { path = "../wire" }
 libc = "0.2"
 lh-config = { path = "../config", optional = true }
+lh-client = { path = "../client" }
 lh-core = { path = "../core" }
 lh-host = { path = "../host" }
 lh-session = { path = "../session" }

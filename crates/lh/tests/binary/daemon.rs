@@ -1,16 +1,15 @@
 //! Real process ownership, detach, backfill, policy and launch races.
+use lh_client::{
+    mirror::{Mirror, WantStep},
+    protocol::{Down, Event, Live, Offer, Up},
+    record::{Outcome, Record},
+};
 use lh_core::{model::Effort, policy::Approval};
 use lh_daemon::{
     client::{self, Connection, Launch},
     connection::PAGE_RECORDS,
 };
 use lh_host::{file::Directory, socket::Watch};
-use lh_session::{
-    client::{Mirror, WantStep},
-    machine::Live,
-    protocol::{Down, Event, Offer, Up},
-    record::{Outcome, Record},
-};
 use lh_testkit::{
     HANG, Peer, body, call, chat, default_shell, profile, response, sh, shell_entry, single,
     tempdir, write,
@@ -276,8 +275,8 @@ pub(super) fn done(connection: &Connection, mirror: &mut Mirror) -> Outcome {
 /// Waits for a roster state published by the owner, including its initial snapshot.
 pub(super) fn brief(
     connection: &mut Connection,
-    ready: impl Fn(&lh_session::roster::Brief) -> bool,
-) -> lh_session::roster::Brief {
+    ready: impl Fn(&lh_client::roster::Brief) -> bool,
+) -> lh_client::roster::Brief {
     connection.send(&Up::Watch).unwrap();
     loop {
         if let Down::Briefs { briefs } = next(connection)
@@ -853,9 +852,9 @@ pub(super) fn end(state: &Path, pid: libc::pid_t) {
 
 #[test]
 fn a_client_that_never_reads_cannot_delay_another_turn() {
+    use lh_client::protocol::VERSION;
     use lh_core::conversation::PROMPT_LIMIT;
     use lh_daemon::socket::Client;
-    use lh_session::protocol::VERSION;
 
     let root = tempdir();
     let provider = Peer::start(vec![response(&chat(None)), response(&chat(None))]);
@@ -1006,7 +1005,7 @@ fn a_foreign_version_with_a_torn_tail_is_refused_without_changing_bytes() {
     let original = fs::read(&path).unwrap();
     let newline = original.iter().position(|byte| *byte == b'\n').unwrap();
     let mut header: serde_json::Value = serde_json::from_slice(&original[..newline]).unwrap();
-    header["version"] = json!(lh_session::record::VERSION + 1);
+    header["version"] = json!(lh_client::record::VERSION + 1);
     let mut foreign = serde_json::to_vec(&header).unwrap();
     foreign.extend_from_slice(&original[newline..]);
     foreign.extend_from_slice(b"{\"type\":");

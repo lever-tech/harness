@@ -1,7 +1,7 @@
 //! Field-wise settings intent. Changes apply immediately when idle or waiting to
 //! retry a reply, and otherwise at the next step before the next request.
 use super::{Config, Effect, Machine, Stage, request::RequestMode};
-use crate::{protocol::PendingGlance, record::Record};
+use lh_client::{protocol::PendingGlance, record::Record};
 use lh_core::{
     argv::Shell,
     error::{Error, Fact, Result},

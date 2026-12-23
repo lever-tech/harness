@@ -9,9 +9,9 @@
 //! row of cells or an escape sequence: only a name, a kind, a depth and text
 //! that came from the log.
 use crate::state::{BlockOut, HeldOut};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
     history::{Id, Part},
+    mirror::Mirror,
     record::Seq,
 };
 use lh_view::{

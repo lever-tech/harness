@@ -1,6 +1,7 @@
 //! A parent turn finishes with children running; a child's completion wakes
 //! an idle parent and a digest carries its bounded summary.
 use super::common::*;
+use lh_client::record::{Outcome, PREVIEW_LIMIT, Record};
 use lh_core::{
     conversation::{Message, Role},
     record::InputOrigin,
@@ -10,7 +11,6 @@ use lh_core::{
 use lh_session::{
     fold::Meaning,
     machine::{Config, Input},
-    record::{Outcome, PREVIEW_LIMIT, Record},
 };
 use serde_json::json;
 

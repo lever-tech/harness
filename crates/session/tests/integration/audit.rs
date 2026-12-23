@@ -1,5 +1,6 @@
 //! `scripts/audit-sessions.py` keeps its copies of the log's names in lockstep.
-use lh_session::{record, retry};
+use lh_client::record;
+use lh_session::retry;
 use std::collections::BTreeSet;
 
 const AUDIT: &str = include_str!("../../../../scripts/audit-sessions.py");

@@ -12,6 +12,7 @@ description = "A session as a value: its records, their fold, and the machine th
 doctest = false
 
 [dependencies]
+lh-client = { path = "../client" }
 lh-core = { path = "../core" }
 serde = { workspace = true }
 serde_json = { workspace = true }

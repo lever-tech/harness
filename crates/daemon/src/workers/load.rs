@@ -1,6 +1,7 @@
 //! Files whose text or media ends a prompt: what a model loads for a child,
 //! and what a person sends along.
 use super::{Settings, output::put};
+use lh_client::protocol::{Attached, LOAD_LIMIT, UPLOAD_LIMIT, Uploaded, UploadedKind};
 use lh_core::{
     conversation::{PROMPT_LIMIT, mounted},
     error::{Error, Fact, Result},
@@ -8,7 +9,6 @@ use lh_core::{
     text,
 };
 use lh_host::{file, media, objects::Objects};
-use lh_session::protocol::{Attached, LOAD_LIMIT, UPLOAD_LIMIT, Uploaded, UploadedKind};
 use std::{
     collections::BTreeSet,
     fs::File,

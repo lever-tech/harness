@@ -289,7 +289,7 @@ fn withdrawn_record(app: &mut App, seq: u64, inputs: Vec<u64>) {
 }
 
 fn child_running(app: &mut App, phase: Option<Phase>) {
-    let child = lh_session::roster::Brief {
+    let child = lh_client::roster::Brief {
         id: "root/worker".into(),
         saved: true,
         archived: false,

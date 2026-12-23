@@ -5,19 +5,19 @@ use crate::{
     journal::Journal,
     registry::Post,
 };
-use lh_core::{
-    argv::LAUNCHER_LIMIT,
-    error::{Error, Fact, Result},
-    record::InputOrigin,
-};
-use lh_session::{
-    machine::{Input, settings::SettingsChange},
+use lh_client::{
     protocol::{
         Attached, DRAFT_LIMIT, Down, Greeting, LOAD_LIMIT, Launch, UPLOAD_LIMIT, Up, Uploaded,
         VERSION, WireError, valid_client,
     },
     record::{Record, Seq},
 };
+use lh_core::{
+    argv::LAUNCHER_LIMIT,
+    error::{Error, Fact, Result},
+    record::InputOrigin,
+};
+use lh_session::machine::{Input, settings::SettingsChange};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -476,7 +476,7 @@ impl Connection {
                     tag,
                     move |(base_seq, slots): (
                         Seq,
-                        Vec<(lh_session::record::Source, lh_core::conversation::Message)>,
+                        Vec<(lh_client::record::Source, lh_core::conversation::Message)>,
                     )| {
                         Down::Context {
                             tag,

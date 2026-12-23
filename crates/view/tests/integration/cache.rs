@@ -1,6 +1,6 @@
 //! Text invalidation must not reset the person's place or fold choices.
 use super::common::*;
-use lh_session::{history::Part, protocol::Event, record::Record};
+use lh_client::{history::Part, protocol::Event, record::Record};
 use lh_view::{
     outline::{Block, Content, Outline, Shape},
     page::{
@@ -13,7 +13,7 @@ use serde_json::json;
 use std::{cell::Cell, sync::Arc};
 
 /// Replace a call's policy, retaining its history node and result state.
-fn policy(mirror: &mut lh_session::client::Mirror, decision: &str, why: &str) {
+fn policy(mirror: &mut lh_client::mirror::Mirror, decision: &str, why: &str) {
     let value = json!({"type": "policy", "tool_call_id": "a", "decision": decision, "why": why});
     let record: Record = serde_json::from_value(value).unwrap();
     mirror.apply(

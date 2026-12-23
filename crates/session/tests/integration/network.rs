@@ -1,11 +1,11 @@
 use super::common::*;
+use lh_client::record::{Outcome, Record};
 use lh_core::{
     error::{Error, Fact},
     status::Phase,
 };
 use lh_session::{
     machine::{Config, Effect, Exchange, Input},
-    record::{Outcome, Record},
     retry::{Budget, PROBE_MS},
 };
 

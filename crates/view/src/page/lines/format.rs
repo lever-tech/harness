@@ -1,5 +1,9 @@
 //! Width-bounded leaf rendering and recorded turn facts.
 use super::{Env, calendar, table};
+use lh_client::{
+    history::{Edited, End, Refused, Turn},
+    record::{Done, EditKind, Outcome, Standing},
+};
 use lh_core::{
     media::Media,
     usage::{Billing, Rate},
@@ -10,10 +14,6 @@ use lh_front::{
     markdown::Blocks,
     source::{Place, RowSource},
     width::columns,
-};
-use lh_session::{
-    history::{Edited, End, Refused, Turn},
-    record::{Done, EditKind, Outcome, Standing},
 };
 use std::sync::Arc;
 

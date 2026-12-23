@@ -2,8 +2,8 @@
 //! person stands over the draft rather than above the transcript.
 use super::reviewing::{reading, wide};
 use super::*;
+use lh_client::protocol::WireError;
 use lh_core::value::{Id, Kind as ValueKind, Load, Ref};
-use lh_session::protocol::WireError;
 
 /// The screen at `now_ms`, a row an entry.
 fn rows_of(app: &mut App, now_ms: u64) -> Vec<String> {

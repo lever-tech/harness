@@ -12,8 +12,8 @@ description = "What a person sees of a session and does to it, as values: one ou
 doctest = false
 
 [dependencies]
+lh-client = { path = "../client" }
 lh-core = { path = "../core" }
-lh-session = { path = "../session" }
 lh-front = { path = "../front" }
 serde_json = { workspace = true }
 

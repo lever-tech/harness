@@ -9,7 +9,7 @@ use std::{
 /// The most a request's head is, and its body: a prompt is the largest
 /// thing a page sends, and an upload the largest file a prompt carries.
 const HEAD_LIMIT: u64 = 16 * 1024;
-pub(super) const BODY_LIMIT: usize = lh_session::protocol::UPLOAD_LIMIT;
+pub(super) const BODY_LIMIT: usize = lh_client::protocol::UPLOAD_LIMIT;
 
 pub(super) struct Request {
     pub(super) method: String,
@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_body_is_bounded_by_the_largest_file_a_prompt_carries() {
-        assert_eq!(BODY_LIMIT, lh_session::protocol::UPLOAD_LIMIT);
+        assert_eq!(BODY_LIMIT, lh_client::protocol::UPLOAD_LIMIT);
     }
 
     #[test]

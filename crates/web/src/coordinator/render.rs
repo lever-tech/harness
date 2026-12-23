@@ -16,14 +16,14 @@ use crate::{
         RetryOut, Row, SettingOut, SettingsOut, ShellOut, State,
     },
 };
-use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
-use lh_session::{
+use lh_client::{
     approvals::relative_child,
-    client::Mirror,
+    mirror::Mirror,
     protocol::UploadedKind,
     record::Seq,
     roster::{self, Attention, Brief},
 };
+use lh_core::{conversation::Call, model::Effort, status::Phase, value::Load};
 use lh_view::{
     page::{
         Key, Zoom,

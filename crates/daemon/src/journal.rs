@@ -15,12 +15,12 @@
 //!
 //! Nothing waits on it or fails for it: a line that cannot be written is
 //! not, and one that no longer reads as a message is passed over.
+use lh_client::protocol::{Down, Event, Recalled, Up};
 use lh_core::error::Error;
 use lh_host::{
     clock::Clock,
     file::{self, Directory, Open},
 };
-use lh_session::protocol::{Down, Event, Recalled, Up};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,

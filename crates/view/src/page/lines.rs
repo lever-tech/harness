@@ -13,13 +13,13 @@ use crate::{
     motion::{self, Crown},
     outline::Content,
 };
-use lh_core::conversation::Message;
-use lh_front::{Line, line::Style, width::columns};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
     history::{Called, End, Id, Kind, Tried, Turn},
+    mirror::Mirror,
     record::Outcome,
 };
+use lh_core::conversation::Message;
+use lh_front::{Line, line::Style, width::columns};
 use std::collections::BTreeMap;
 
 /// The most columns a block's statement takes where a surface places no

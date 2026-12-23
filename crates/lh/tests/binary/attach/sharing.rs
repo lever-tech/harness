@@ -1,6 +1,6 @@
 //! Independent terminals share queued input and cancellation, never execution.
 use super::*;
-use lh_session::record::Outcome;
+use lh_client::record::Outcome;
 
 fn subscribe(connection: &mut lh_daemon::client::Connection, session: &str) {
     connection

@@ -1,5 +1,9 @@
 //! Real host leaves driven by deterministic actor inputs and loopback providers.
 use super::common::now;
+use lh_client::{
+    protocol::{Delta, Event},
+    record::Record,
+};
 use lh_core::{
     argv::Argv,
     conversation::Role,
@@ -14,11 +18,7 @@ use lh_daemon::{
     workers::Host,
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
-use lh_session::{
-    machine::{Delta, Input, Now, Request},
-    protocol::Event,
-    record::Record,
-};
+use lh_session::machine::{Input, Now, Request};
 use lh_testkit::{
     Peer, TempDir, body, chat, events, merge_profile, profile, response, single, tempdir,
     tool_call, write,
@@ -1362,8 +1362,8 @@ fn stored(root: &std::path::Path, id: &str) -> Vec<u8> {
     fs::read(root.join("objects").join(id)).unwrap()
 }
 
-fn attached(id: &str, name: &str) -> lh_session::protocol::Attached {
-    lh_session::protocol::Attached {
+fn attached(id: &str, name: &str) -> lh_client::protocol::Attached {
+    lh_client::protocol::Attached {
         id: id.to_owned(),
         name: name.to_owned(),
     }
@@ -1371,7 +1371,7 @@ fn attached(id: &str, name: &str) -> lh_session::protocol::Attached {
 
 #[test]
 fn an_upload_is_stored_by_its_digest_as_media_or_as_text() {
-    use lh_session::protocol::UploadedKind;
+    use lh_client::protocol::UploadedKind;
 
     let png = lh_testkit::png();
     let mut session = Session::configured(
@@ -1404,8 +1404,8 @@ fn an_upload_is_stored_by_its_digest_as_media_or_as_text() {
 
 #[test]
 fn an_upload_no_prompt_could_carry_is_refused() {
+    use lh_client::protocol::UPLOAD_LIMIT;
     use lh_core::conversation::PROMPT_LIMIT;
-    use lh_session::protocol::UPLOAD_LIMIT;
 
     let mut session = Session::configured(
         "http://127.0.0.1:1",
@@ -1498,7 +1498,7 @@ fn a_prompt_names_uploads_by_digest_and_their_bytes_are_read_again() {
     let prompt = "keep".to_owned();
     let files: Vec<lh_core::media::Media> = Vec::new();
     let missing = digest(b"never uploaded");
-    let why = |session: &mut Session, upload: &[lh_session::protocol::Attached]| {
+    let why = |session: &mut Session, upload: &[lh_client::protocol::Attached]| {
         session
             .actor
             .workers()
@@ -1695,7 +1695,7 @@ fn along_refuses_disallowed_media() {
 
 #[test]
 fn along_enforces_load_limit_before_opening_files() {
-    use lh_session::protocol::LOAD_LIMIT;
+    use lh_client::protocol::LOAD_LIMIT;
 
     let root = tempdir();
     let at = |name: &str| root.path().join(name);
@@ -1745,8 +1745,8 @@ fn along_enforces_load_limit_before_opening_files() {
 
 #[test]
 fn uploads_and_prompts_sanitize_and_deduplicate_attachment_names() {
+    use lh_client::protocol::Attached;
     use lh_core::conversation::store_named;
-    use lh_session::protocol::Attached;
 
     let png = lh_testkit::png();
     let mut session = Session::configured(

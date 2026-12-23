@@ -1,5 +1,13 @@
 //! What goes over a connection reads back as it was sent, in a form that
 //! is written down here so that it does not change by accident.
+use lh_client::{
+    protocol::{
+        Asked, Attached, Delta, Down, Event, Glance, Launch, Live, Loadable, Offer, Recalled,
+        Runtime, Up, Uploaded, UploadedKind, VERSION, WireError,
+    },
+    record::{Outcome, Record},
+    roster::{Brief, Ended},
+};
 use lh_core::time::Wall;
 use lh_core::tool::Builtin;
 use lh_core::{
@@ -8,15 +16,6 @@ use lh_core::{
     record::Switch,
     status::{Phase, Status},
     usage::UsageTotal,
-};
-use lh_session::{
-    machine::{Delta, Live},
-    protocol::{
-        Asked, Attached, Down, Event, Glance, Launch, Loadable, Offer, Recalled, Runtime, Up,
-        Uploaded, UploadedKind, VERSION, WireError,
-    },
-    record::{Outcome, Record},
-    roster::{Brief, Ended},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, json, to_value};
@@ -702,7 +701,7 @@ fn a_live_question_keeps_its_frozen_loads() {
         }))
         .unwrap(),
     ];
-    let mut mirror = lh_session::client::Mirror::new("s").paged(4);
+    let mut mirror = lh_client::mirror::Mirror::new("s").paged(4);
     mirror.apply(
         Event::Head {
             next: 0,
@@ -731,10 +730,10 @@ fn a_live_question_keeps_its_frozen_loads() {
 
 #[test]
 fn wire_error_bounds_code_summary_and_detail_on_utf8_boundaries() {
-    use lh_core::error::{Error, Fact};
-    use lh_session::protocol::{
+    use lh_client::protocol::{
         ERROR_CODE_LIMIT, ERROR_DETAIL_LIMIT, ERROR_SUMMARY_LIMIT, WireError,
     };
+    use lh_core::error::{Error, Fact};
 
     // Simple error has no redundant detail.
     let simple = WireError::from(&Error::new("SessionBusy"));
@@ -770,12 +769,12 @@ fn wire_error_bounds_code_summary_and_detail_on_utf8_boundaries() {
 #[test]
 fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
     use super::common::*;
-    use lh_core::usage::Usage;
-    use lh_session::{
-        client::{Mirror, WantStep},
+    use lh_client::{
+        mirror::{Mirror, WantStep},
         protocol::Up,
         record::Record,
     };
+    use lh_core::usage::Usage;
     use std::sync::Arc;
 
     let mut session = Session::new(auto());
@@ -884,7 +883,7 @@ fn mirror_catchup_preserves_usage_glance_and_history_and_resets_on_gap() {
 
 #[test]
 fn the_glance_carries_the_cache_outcome_and_an_old_head_reads_without_it() {
-    use lh_session::protocol::CacheOutcome;
+    use lh_client::protocol::CacheOutcome;
 
     let glance = |outcome: Option<CacheOutcome>| Glance {
         profile: "dev".into(),
@@ -921,8 +920,8 @@ fn the_glance_carries_the_cache_outcome_and_an_old_head_reads_without_it() {
 
 #[test]
 fn pending_glance_and_hello_config_round_trip_cleanly() {
+    use lh_client::protocol::PendingGlance;
     use lh_core::argv::{Argv, InputMode, Shell};
-    use lh_session::protocol::PendingGlance;
     use std::collections::BTreeMap;
 
     assert_eq!(VERSION, 40);
@@ -997,7 +996,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
 
 #[test]
 fn stream_tracks_bounded_call_names_replays_and_clears_on_edit() {
-    use lh_session::{
+    use lh_client::{
         protocol::{STREAM_CALL_NAME_LIMIT, STREAM_CALLS_LIMIT, Stream},
         record::{Edit, EditKind, Entry, Source},
     };

@@ -3,7 +3,7 @@
 //! cannot read refuses the prompt whole.
 use super::daemon::{self, Owner};
 use super::set::follow;
-use lh_session::{
+use lh_client::{
     protocol::{Down, Up},
     record::Outcome,
 };

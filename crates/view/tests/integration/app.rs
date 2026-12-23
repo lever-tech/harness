@@ -1,6 +1,11 @@
 //! The controller, driven the way a surface drives it: occurrences in,
 //! intents and screens out.
 use super::common::*;
+use lh_client::{
+    protocol::{Down, Event, Glance, Launch, Live, Offer, Runtime, Up},
+    record::Record,
+    roster::Brief,
+};
 use lh_core::time::Wall;
 use lh_core::{
     argv::{InputMode, Shell},
@@ -10,12 +15,6 @@ use lh_core::{
 };
 use lh_front::Line;
 use lh_front::keys::{Code, Key, MouseKind};
-use lh_session::{
-    machine::Live,
-    protocol::{Down, Event, Glance, Launch, Offer, Runtime, Up},
-    record::Record,
-    roster::Brief,
-};
 use lh_view::{
     app::{App, Intent, Occurrence, Origin},
     command::{Focus, Way},
@@ -355,7 +354,7 @@ fn asking(call: &str) -> [Occurrence; 2] {
     [
         event(Event::Status {
             status: Some(status),
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 defers_settings: true,
                 ..Default::default()
             },
@@ -523,7 +522,7 @@ fn a_refused_prompt_comes_back_after_what_is_typed_now() {
     let refused = |tag| {
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError::from(&lh_core::Error::new("QueueFull")),
+            error: lh_client::protocol::WireError::from(&lh_core::Error::new("QueueFull")),
         })
     };
 

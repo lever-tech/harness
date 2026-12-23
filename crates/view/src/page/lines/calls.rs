@@ -1,5 +1,6 @@
 //! Call labels and facts come from their arguments, policy and result, never a clock.
 use super::{STATEMENT_MOST, format, trimmed_block};
+use lh_client::history::Called;
 use lh_core::tool::Timeout;
 use lh_core::{
     argv::SHELL_NAME,
@@ -15,7 +16,6 @@ use lh_front::{
     line::{Style, safe},
     width::columns,
 };
-use lh_session::history::Called;
 
 /// The word a call goes by when it runs no command: it reads one value.
 const READ: &str = "read";

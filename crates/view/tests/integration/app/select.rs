@@ -5,10 +5,10 @@
 //! two occurrences in one place, and what it does waits for the release, so
 //! nothing folds under a drag that begins on a head row.
 use super::*;
+use lh_client::protocol::Asked;
+use lh_client::protocol::{Delta, Live};
 use lh_core::conversation::Call;
 use lh_front::{keys::MouseKind, line::Style, width::columns};
-use lh_session::machine::{Delta, Live};
-use lh_session::protocol::Asked;
 use lh_view::page::Zoom;
 
 /// An app whose one answer is `markdown`, drawn at `width` by `height`.
@@ -886,7 +886,7 @@ fn a_click_in_the_draft_still_places_the_caret() {
 fn a_drag_over_the_fault_in_the_borders_slot_copies_it() {
     let mut app = following();
     app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
+        event(Event::Fault(lh_client::protocol::WireError {
             code: "Error".into(),
             summary: "the provider answered with nothing".into(),
             detail: None,
@@ -909,7 +909,7 @@ fn a_drag_over_the_fault_in_the_borders_slot_copies_it() {
 /// it rather than taking the notice's words as the fault's own.
 #[test]
 fn a_notice_over_the_fault_is_the_borders_row_and_holds_no_fault() {
-    use lh_session::protocol::WireError;
+    use lh_client::protocol::WireError;
 
     let mut app = following();
     let fault = |summary: &str| WireError {
@@ -958,7 +958,7 @@ fn a_notice_over_the_fault_is_the_borders_row_and_holds_no_fault() {
 fn a_drag_from_the_fault_up_into_the_history_copies_both_in_order() {
     let mut app = said("alpha beta gamma", 60, 18);
     app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
+        event(Event::Fault(lh_client::protocol::WireError {
             code: "Error".into(),
             summary: "the provider answered with nothing".into(),
             detail: None,
@@ -1191,7 +1191,7 @@ fn a_fact_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
 fn an_approval_that_arrives_mid_drag_leaves_the_anchor_the_text_it_took() {
     let mut app = tall();
     app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
+        event(Event::Fault(lh_client::protocol::WireError {
             code: "Error".into(),
             summary: "the provider answered with nothing".into(),
             detail: None,
@@ -1409,7 +1409,7 @@ fn a_border_that_reflows_under_the_button_still_acts_on_the_pressed_name() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "Error".into(),
                 summary: "the file was not sent".into(),
                 detail: None,

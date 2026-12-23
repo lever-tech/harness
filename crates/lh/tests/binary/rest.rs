@@ -1,8 +1,8 @@
 //! A run ends with its own turn, not with the children that turn started.
 use crate::daemon::Owner;
+use lh_client::record::{Outcome, Record};
 use lh_daemon::log;
 use lh_host::file::Directory;
-use lh_session::record::{Outcome, Record};
 use lh_testkit::{HANG, Peer, chat, profile, response, tempdir, write};
 use serde_json::json;
 use std::{

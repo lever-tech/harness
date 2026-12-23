@@ -5,7 +5,7 @@
 //! no reply does, and no `started` or `done` record is written. What the
 //! provider metered is one `attempt` record, cost and usage as everywhere.
 use super::{Effect, Interrupt, Machine, Now, Stage, compact::After, request::RequestMode};
-use crate::record::Record;
+use lh_client::record::Record;
 use lh_core::{
     error::{Error, Result},
     model::Wire,

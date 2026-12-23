@@ -11,6 +11,12 @@ use crate::{
     page,
     settings::Change,
 };
+use lh_client::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
+use lh_client::{
+    history::{Id, Node, Point},
+    protocol::Up,
+    record::Seq,
+};
 use lh_core::tool::Builtin;
 use lh_core::{
     argv::Shell,
@@ -19,12 +25,6 @@ use lh_core::{
     record::{AGENT_MAX_LIMIT, Switch},
 };
 use lh_front::keys::{Code, Key};
-use lh_session::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
-use lh_session::{
-    history::{Id, Node, Point},
-    protocol::Up,
-    record::Seq,
-};
 
 pub(super) struct Stage {
     pub(super) menu: Menu<Choice>,
@@ -306,7 +306,7 @@ impl App {
         items
     }
 
-    pub(super) fn stats_menu(&self, report: &lh_session::stats::StatsReport) -> Stage {
+    pub(super) fn stats_menu(&self, report: &lh_client::stats::StatsReport) -> Stage {
         let (about, aside) = (
             self.money_about(&report.summary),
             self.money_aside(&report.summary),
@@ -345,7 +345,7 @@ impl App {
                     fmt_count(s.failed_attempts),
                     fmt_count(s.retried_attempts)
                 ),
-                lh_session::stats::plural(s.requests, "request", "requests"),
+                lh_client::stats::plural(s.requests, "request", "requests"),
                 Choice::None,
             ),
             item(
@@ -376,10 +376,10 @@ impl App {
                 match s.last_miss_age_ms {
                     Some(age) => format!(
                         "{} (last {} ago)",
-                        lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                        lh_client::stats::plural(s.cache_misses, "miss", "misses"),
                         fmt_age(age)
                     ),
-                    None => lh_session::stats::plural(s.cache_misses, "miss", "misses"),
+                    None => lh_client::stats::plural(s.cache_misses, "miss", "misses"),
                 },
                 Choice::None,
             ),
@@ -402,7 +402,7 @@ impl App {
                 "plan",
                 &format!(
                     "{} · {} tokens",
-                    lh_session::stats::plural(s.plan_attempts, "attempt", "attempts"),
+                    lh_client::stats::plural(s.plan_attempts, "attempt", "attempts"),
                     fmt_count(s.plan_tokens)
                 ),
                 "not billed per token".into(),
@@ -414,7 +414,7 @@ impl App {
         if s.unmapped > 0 {
             items.push(item(
                 "billing",
-                &lh_session::stats::plural(s.unmapped, "attempt", "attempts"),
+                &lh_client::stats::plural(s.unmapped, "attempt", "attempts"),
                 "provider not in the file".into(),
                 Choice::None,
             ));
@@ -430,12 +430,12 @@ impl App {
                     fmt_count(s.summary_attempts),
                     fmt_count(s.warm_attempts)
                 ),
-                lh_session::stats::plural(s.logs, "log", "logs"),
+                lh_client::stats::plural(s.logs, "log", "logs"),
                 Choice::None,
             ));
             items.push(item(
                 "tools",
-                &lh_session::stats::plural(s.tool_calls, "call", "calls"),
+                &lh_client::stats::plural(s.tool_calls, "call", "calls"),
                 format!("{} failed", fmt_count(s.tool_failures)),
                 Choice::None,
             ));
@@ -464,7 +464,7 @@ impl App {
 
     /// What the money of a report is, in its row's own words: every priced
     /// response summed, or `plan` where nothing bills by the token.
-    fn money_about(&self, s: &lh_session::stats::StatsBucket) -> String {
+    fn money_about(&self, s: &lh_client::stats::StatsBucket) -> String {
         if s.cost.is_some() || s.estimated_cost.is_some() {
             return lh_core::usage::dollars(s.cost_usd + s.estimated_usd);
         }
@@ -476,7 +476,7 @@ impl App {
 
     /// How much of the row the money is: what the provider priced, what a
     /// local rate had to stand in for, and what nobody priced at all.
-    fn money_aside(&self, s: &lh_session::stats::StatsBucket) -> String {
+    fn money_aside(&self, s: &lh_client::stats::StatsBucket) -> String {
         let mut parts = Vec::new();
         let priced = s.reported + s.included;
 
@@ -509,7 +509,7 @@ impl App {
             (Argument::Text, Action::Stats) => typed("stats", ""),
             (Argument::Text, Action::Explain) => {
                 let (session, call) = self.waiting_target()?;
-                let title = match lh_session::approvals::relative_child(&self.view.session, session)
+                let title = match lh_client::approvals::relative_child(&self.view.session, session)
                 {
                     Some(child) => format!("deny {child} · what to do instead"),
                     None => "deny · what to do instead".into(),

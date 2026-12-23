@@ -5,15 +5,13 @@ use super::{
     common::*,
     registry::{idle, reply, send},
 };
+use lh_client::protocol::{Down, Event};
 use lh_core::{error::Result, record::InputOrigin, time::Moment};
 use lh_daemon::{
     actor::Mail,
     registry::{Post, Registry},
 };
-use lh_session::{
-    machine::Input,
-    protocol::{Down, Event},
-};
+use lh_session::machine::Input;
 use std::{
     fs,
     path::PathBuf,

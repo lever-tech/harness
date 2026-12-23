@@ -2,6 +2,7 @@
 //! session's log: written by the actor that holds the session, read when the
 //! session is opened again, and told to every client that follows it.
 use super::common::*;
+use lh_client::protocol::{DRAFT_LIMIT, Down, Event, Up, VERSION};
 use lh_core::time::Moment;
 use lh_daemon::{
     connection::{Connection, House},
@@ -9,7 +10,6 @@ use lh_daemon::{
     registry::{Post, Registry},
 };
 use lh_host::clock::Clock;
-use lh_session::protocol::{DRAFT_LIMIT, Down, Event, Up, VERSION};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, Sender, channel},
@@ -455,7 +455,7 @@ fn a_draft_a_save_replaces_is_kept_in_recall() {
     assert_eq!(owner.drafted().0, "another thought");
     assert_eq!(
         recall(&mut owner),
-        [lh_session::protocol::Recalled {
+        [lh_client::protocol::Recalled {
             text: "the one nobody read".into(),
             unsent: true,
         }]

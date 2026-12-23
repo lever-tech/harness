@@ -8,12 +8,12 @@ use crate::{
     registry::Post,
     transport::{encode, read_line},
 };
+use lh_client::protocol::{Down, Up};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
     file::{self, Directory, Locked, Open},
     socket::{self as host, reader::Reader},
 };
-use lh_session::protocol::{Down, Up};
 use std::{
     io::{BufReader, Write},
     net::Shutdown,
@@ -192,7 +192,7 @@ fn refuse(mut stream: UnixStream) -> Error {
     let error = Error::new("ConnectionCapacity");
     let down = Down::Failed {
         tag: 0,
-        error: lh_session::protocol::WireError::from(&error),
+        error: lh_client::protocol::WireError::from(&error),
     };
 
     // A peer that is gone, or that will not read, is refused either way:
@@ -498,7 +498,7 @@ mod tests {
     fn sized_down(length: usize) -> Down {
         let mut down = Down::Failed {
             tag: 0,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "X".into(),
                 summary: String::new(),
                 detail: None,
@@ -603,8 +603,8 @@ mod tests {
 
     #[test]
     fn four_maximum_log_records_fit_a_page_line() {
+        use lh_client::record::Record;
         use lh_core::record::Settings;
-        use lh_session::record::Record;
         let mut settings = Settings {
             name: Some(String::new()),
             profile: String::new(),

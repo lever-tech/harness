@@ -1,6 +1,7 @@
 //! One provider request, with no retry or session state.
 use super::{Job, Settings};
 use crate::actor::{Handle, Mail};
+use lh_client::{protocol::Delta, record::Record};
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
@@ -15,8 +16,7 @@ use lh_host::{
     file, http, inference,
 };
 use lh_session::{
-    machine::{Delta, Exchange, Input, Request, Sent},
-    record::Record,
+    machine::{Exchange, Input, Request, Sent},
     retry,
 };
 use lh_wire::{
@@ -545,7 +545,7 @@ impl Response<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lh_session::record::VERSION;
+    use lh_client::record::VERSION;
     use serde_json::json;
     use std::io::Write as _;
 

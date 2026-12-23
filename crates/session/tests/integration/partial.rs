@@ -1,6 +1,7 @@
 //! A reply that breaks off is progress: what it showed is kept, and the next
 //! request goes on from it.
 use super::common::*;
+use lh_client::record::{Outcome, Record, Source};
 use lh_core::{
     conversation::{Message, Role},
     error::Error,
@@ -8,7 +9,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Effect, Exchange, Input, Request},
-    record::{Outcome, Record, Source},
 };
 
 const NOTE: &str = "stopped before it was complete";

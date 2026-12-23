@@ -1,5 +1,9 @@
 //! Checked state and view state share one fold, including rejection boundaries.
 use super::common::*;
+use lh_client::{
+    protocol::{CacheOutcome, Glance},
+    record::Record,
+};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::End,
@@ -7,11 +11,7 @@ use lh_core::{
     record::{Attempt, Purpose},
     usage::Usage,
 };
-use lh_session::{
-    fold::State,
-    protocol::{CacheOutcome, Glance},
-    record::Record,
-};
+use lh_session::fold::State;
 use serde_json::json;
 
 /// The wall the test clock runs on: `tests/integration/common.rs` sets it.
@@ -169,7 +169,7 @@ fn every_checked_prefix_has_the_same_glance_as_a_view() {
 
 #[test]
 fn replacing_the_projection_resets_the_measurement_for_owner_and_view() {
-    use lh_session::record::{Edit, EditKind, Entry};
+    use lh_client::record::{Edit, EditKind, Entry};
 
     let mut session = Session::new(auto());
     session.prompt("task");

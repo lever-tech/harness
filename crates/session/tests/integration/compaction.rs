@@ -1,5 +1,6 @@
 //! A refresh: the context begun again from the record, with no request.
 use super::common::*;
+use lh_client::record::{Edit, EditKind, Entry, Outcome, Record, Source};
 use lh_core::{
     compaction::{estimate, overhead},
     conversation::{Assistant, Call, End, Message},
@@ -11,7 +12,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Exchange, Input},
-    record::{Edit, EditKind, Entry, Outcome, Record, Source},
 };
 use serde_json::json;
 

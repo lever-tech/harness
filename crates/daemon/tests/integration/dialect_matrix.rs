@@ -2,6 +2,10 @@
 //! HTTP exchanges through `lh-config`, `lh-wire`, `lh-host`, `lh-session`, and
 //! `lh-daemon` on the injected test clock.
 use super::common::now;
+use lh_client::{
+    protocol::Event,
+    record::{Outcome, Record},
+};
 use lh_core::{
     conversation::Role,
     error::Error,
@@ -15,11 +19,7 @@ use lh_daemon::{
     workers::Host,
 };
 use lh_host::{clock::Clock, config::Config, file::Directory};
-use lh_session::{
-    machine::{Input, Now},
-    protocol::Event,
-    record::{Outcome, Record},
-};
+use lh_session::machine::{Input, Now};
 use lh_testkit::{Peer, TempDir, merge_profile, profile, response, single, tempdir, write};
 use serde_json::{Value, json};
 use std::{

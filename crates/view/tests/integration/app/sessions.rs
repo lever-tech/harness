@@ -1,11 +1,11 @@
 //! Many sessions behind one screen: the list, the ways between them, and
 //! what the owner is told was looked at.
 use super::*;
-use lh_front::line::Style;
-use lh_session::{
+use lh_client::{
     record::Outcome,
     roster::{Brief, Ended},
 };
+use lh_front::line::Style;
 
 /// Makes an idle session brief for surface-driven tests.
 pub(super) fn brief(id: &str, active_ms: u64) -> Brief {
@@ -588,7 +588,7 @@ fn a_session_that_cannot_be_made_says_why_and_nothing_changes() {
 
     let failed = Down::Failed {
         tag: 4,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("UnknownProfile")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("UnknownProfile")),
     };
     assert!(app.handle(Occurrence::Down(failed), 0).is_empty());
     assert!(text(&mut app).contains("no new session: UnknownProfile"));
@@ -627,7 +627,7 @@ fn one_count_of_keys_serves_every_session() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 3,
-            error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
+            error: lh_client::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
         }),
         0,
     );

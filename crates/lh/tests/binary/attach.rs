@@ -1,8 +1,7 @@
 //! The real attach executable, its controlling tty, and the process on the socket.
 use super::daemon::{self, Owner};
-use lh_session::{
-    machine::Live,
-    protocol::{Down, Event, Up},
+use lh_client::{
+    protocol::{Down, Event, Live, Up},
     record::Record,
     roster::Brief,
 };
@@ -433,7 +432,7 @@ impl Pty {
                     Record::Done(done) => Some(done),
                     _ => None,
                 })
-                .all(|done| done.outcome == lh_session::record::Outcome::Completed)
+                .all(|done| done.outcome == lh_client::record::Outcome::Completed)
         );
     }
 
@@ -1017,7 +1016,7 @@ pub(crate) fn stop_tree(root: &Path, state: &Path, session: &str) {
         journal(state, id).iter().any(|record| {
             matches!(
                 record,
-                Record::Done(done) if done.outcome == lh_session::record::Outcome::Cancelled
+                Record::Done(done) if done.outcome == lh_client::record::Outcome::Cancelled
             )
         })
     };

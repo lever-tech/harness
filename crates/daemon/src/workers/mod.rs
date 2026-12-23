@@ -21,6 +21,10 @@ use crate::{
     open,
     registry::Post,
 };
+use lh_client::{
+    protocol::{Attached, Uploaded},
+    record::Record,
+};
 use lh_core::{
     argv::{Argv, Shell},
     error::{Error, Fact, Result},
@@ -36,8 +40,6 @@ use lh_host::{
 use lh_session::{
     fold::State,
     machine::{Input, Job as CallJob, Outside, Request, ToolRequest},
-    protocol::{Attached, Uploaded},
-    record::Record,
 };
 use serde_json::Value;
 use std::{

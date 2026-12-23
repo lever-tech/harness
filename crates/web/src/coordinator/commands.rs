@@ -7,16 +7,16 @@ use std::collections::BTreeMap;
 
 use super::{CHOICES_MOST, Connection, Coordinator, notice::Severity};
 use crate::state::Ask;
+use lh_client::{
+    history::Timeline,
+    protocol::{Offer, Recalled, Up},
+    record::Seq,
+};
 use lh_core::tool::Builtin;
 use lh_core::{
     model::Effort,
     record::{AGENT_MAX_LIMIT, Switch},
     text::prefix,
-};
-use lh_session::{
-    history::Timeline,
-    protocol::{Offer, Recalled, Up},
-    record::Seq,
 };
 use lh_view::{
     command::{Action, COMMANDS, Command},

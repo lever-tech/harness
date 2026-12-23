@@ -34,6 +34,13 @@ use crate::{
     },
     paint, roster, selection,
 };
+use lh_client::{
+    approvals::{Approvals, relative_child},
+    history::Called,
+    protocol::{Down, Event, Offer, Up},
+    record::{Entry, Seq, Source},
+    roster::{Attention, Brief, in_shown_tree},
+};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::{Call, Message},
@@ -43,13 +50,6 @@ use lh_core::{
 };
 use lh_front::keys::{Key, MouseKind};
 use lh_front::{Line, border::Status, line::Style};
-use lh_session::{
-    approvals::{Approvals, relative_child},
-    history::Called,
-    protocol::{Down, Event, Offer, Up},
-    record::{Entry, Seq, Source},
-    roster::{Attention, Brief, in_shown_tree},
-};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, VecDeque},
@@ -113,7 +113,7 @@ pub enum Occurrence {
     Lost(Option<String>),
     /// The surface is connected again, as the same client.
     /// Local session analytics finished computing.
-    Stats(std::result::Result<lh_session::stats::StatsReport, String>),
+    Stats(std::result::Result<lh_client::stats::StatsReport, String>),
     Found,
     /// The person's editor is closed: the draft as they left it there, or
     /// why there is none.

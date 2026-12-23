@@ -11,6 +11,11 @@ use crate::{
     draft::Draft,
     log::{self, Log},
 };
+use lh_client::{
+    protocol::{Asked, Attached, Event, Glance, Runtime, Stream, Uploaded, WireError},
+    record::{Record, Seq, VERSION},
+    roster::{Brief, Ended},
+};
 use lh_core::{
     argv::{Argv, Shell},
     error::{Error, Fact, Result},
@@ -25,9 +30,6 @@ use lh_session::{
     machine::{
         Config, Effect, Input, Job, Machine, Now, Outside, Request, settings::SettingsChange,
     },
-    protocol::{Asked, Attached, Event, Glance, Runtime, Stream, Uploaded, WireError},
-    record::{Record, Seq, VERSION},
-    roster::{Brief, Ended},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -226,7 +228,7 @@ pub type Taken = std::result::Result<(), WireError>;
 
 pub type ContextSnapshot = (
     Seq,
-    Vec<(lh_session::record::Source, lh_core::conversation::Message)>,
+    Vec<(lh_client::record::Source, lh_core::conversation::Message)>,
 );
 
 pub enum Mail {

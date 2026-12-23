@@ -15,16 +15,16 @@ use super::{
     Invocation, exit_code, invalid, prompt,
     resolve::{self, Wanted},
 };
+use lh_client::{
+    protocol::{Down, Loadable, Up},
+    record::{Done, Outcome},
+};
 use lh_core::error::{Error, Fact, Result};
 use lh_daemon::client::{self, Connection};
 use lh_host::{
     cancel::{self, Signals},
     clock::Clock,
     output,
-};
-use lh_session::{
-    protocol::{Down, Loadable, Up},
-    record::{Done, Outcome},
 };
 use resume::{Halt, Mine, Step};
 use std::{

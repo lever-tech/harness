@@ -1,5 +1,6 @@
 //! One call at a time through plan, freeze, gate, decide, run and result.
 use super::common::*;
+use lh_client::record::{Outcome, Record};
 use lh_core::{
     conversation::{
         Assistant, Call, End, Message, PROMPT_LIMIT, SPAWN_FAILED, Skip, Status, ToolMessage,
@@ -12,7 +13,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Input, Job, Outside, Ruling},
-    record::{Outcome, Record},
 };
 use serde_json::{Value, json};
 

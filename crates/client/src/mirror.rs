@@ -8,8 +8,9 @@
 use crate::{
     dwell::Dwell,
     history::History,
-    machine::Live,
-    protocol::{Attached, Event, Glance, PAGE_RECORDS, Question, Runtime, Stream, Up, WireError},
+    protocol::{
+        Attached, Event, Glance, Live, PAGE_RECORDS, Question, Runtime, Stream, Up, WireError,
+    },
     record::{Record, Seq},
 };
 use lh_core::status::{Phase, Status};

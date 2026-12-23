@@ -198,7 +198,7 @@ fn the_zoom_goes_around_and_forgets_folds_made_by_hand() {
 
 #[test]
 fn live_reasoning_keeps_its_fold_when_recorded() {
-    use lh_session::machine::Delta;
+    use lh_client::protocol::Delta;
 
     for open in [true, false] {
         let mut app = following();
@@ -256,7 +256,7 @@ fn live_reasoning_keeps_its_fold_when_recorded() {
 
 #[test]
 fn live_reasoning_follows_zoom_level_like_action_items() {
-    use lh_session::machine::Delta;
+    use lh_client::protocol::Delta;
 
     let mut app = following();
     app.set_zoom(Zoom::Steps);
@@ -277,7 +277,7 @@ fn live_reasoning_follows_zoom_level_like_action_items() {
                 retry: None,
                 call: None,
             }),
-            runtime: lh_session::protocol::Runtime::default(),
+            runtime: lh_client::protocol::Runtime::default(),
         }),
         0,
     );

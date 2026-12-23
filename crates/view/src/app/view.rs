@@ -12,13 +12,13 @@ use crate::{
     reveal::Reveal,
     withdrawn_own,
 };
-use lh_core::{argv::Shell, media::Media, tool::Builtin};
-use lh_front::Line;
-use lh_session::{
-    client::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
+use lh_client::{
+    mirror::{EventOutcome, Mirror, PageOutcome, WantStep, encoded_bytes},
     protocol::{Attached, Event, WireError},
     record::{Record, Seq},
 };
+use lh_core::{argv::Shell, media::Media, tool::Builtin};
+use lh_front::Line;
 
 /// Where a prompt given back to the draft came to stand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -754,12 +754,12 @@ fn turned(was: &Off, now: &Off) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::View;
-    use lh_core::record::InputOrigin;
-    use lh_core::time::Wall;
-    use lh_session::{
+    use lh_client::{
         protocol::{Event, Glance, Runtime},
         record::{Accepted, Record},
     };
+    use lh_core::record::InputOrigin;
+    use lh_core::time::Wall;
     use std::sync::Arc;
 
     const CLIENT: &str = "0123456789abcdef";

@@ -16,9 +16,9 @@
 //! newlines or of control characters takes the bytes it is made of, so what a
 //! draft of the limit weighs is the limit and a line more, and the most that
 //! can be written is the most that reads back.
+use lh_client::protocol::DRAFT_LIMIT;
 use lh_core::error::{Error, Fact, Result};
 use lh_host::file::{self, Directory, Open};
-use lh_session::protocol::DRAFT_LIMIT;
 
 /// The draft's name in its session's directory.
 pub const NAME: &str = "draft";

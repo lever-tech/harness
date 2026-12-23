@@ -1,3 +1,4 @@
+use lh_client::record::{Completion, Outcome, PREVIEW_LIMIT, Record, VERSION};
 use lh_core::{
     conversation::{Assistant, Call, End, Message, ToolMessage, ToolResult},
     error::{Error, Fact},
@@ -13,7 +14,6 @@ use lh_core::{
 use lh_session::{
     fold::State,
     machine::{Config, Effect, Exchange, Input, Machine, Now, Sent, ShellLimits},
-    record::{Completion, Outcome, PREVIEW_LIMIT, Record, VERSION},
     retry::Budget,
 };
 use serde_json::{Value, json};

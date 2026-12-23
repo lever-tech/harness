@@ -130,8 +130,8 @@ fn a_change_that_waits_on_the_owner_has_a_bound_and_names_what_it_waited_for() {
 
 #[test]
 fn a_change_waits_no_longer_than_its_bound_when_no_answer_comes() {
+    use lh_client::protocol::Down;
     use lh_host::clock::Clock;
-    use lh_session::protocol::Down;
     use sessions::Change;
     use std::time::Duration;
 

@@ -139,7 +139,7 @@ fn a_delete_that_fails_and_one_lost_with_the_connection_are_not_called_done() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "SessionRuns".into(),
                 summary: "SessionRuns: stop it first".into(),
                 detail: None,
@@ -293,7 +293,7 @@ fn a_refusal_of_the_delete_reaches_the_status_line() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: error.clone(),
                 summary: error,
                 detail: None,

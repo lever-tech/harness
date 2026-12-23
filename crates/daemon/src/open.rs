@@ -1,15 +1,12 @@
 //! Opening records and machine policy from the same resolved config as `lh run`.
+use lh_client::record::{Header, Record, VERSION};
 use lh_core::{
     argv::Shell,
     grant::{Grant, Layer, Tree},
     record::{Frame, Settings},
 };
 use lh_host::{clock::Clock, config::Config};
-use lh_session::{
-    machine,
-    record::{Header, Record, VERSION},
-    retry::Budget,
-};
+use lh_session::{machine, retry::Budget};
 use std::{collections::BTreeMap, path::PathBuf};
 
 /// Assembles the opening frame and policy without reimplementing prompt or

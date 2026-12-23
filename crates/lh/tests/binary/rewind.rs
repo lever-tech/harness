@@ -1,10 +1,10 @@
 //! Rewind through the real owner's socket, including its sender-only busy refusal.
 use super::daemon::{self, Owner};
-use lh_daemon::client::{self, Connection};
-use lh_session::{
+use lh_client::{
     protocol::{Down, Event, Up},
     record::{Outcome, Record, Seq},
 };
+use lh_daemon::client::{self, Connection};
 use lh_testkit::{HANG, Peer, body, chat, response, tempdir};
 use std::{io::Write, sync::mpsc};
 

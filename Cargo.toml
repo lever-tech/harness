@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/client",
     "crates/config",
     "crates/core",
     "crates/daemon",

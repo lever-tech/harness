@@ -5,7 +5,7 @@
 //! done whatever the context holds: every turn the log records, less what a
 //! rewind left behind. `lh_core::chat` says how it reads.
 use super::State;
-use crate::record::{Entry, Outcome, Seq, Source};
+use lh_client::record::{Entry, Outcome, Seq, Source};
 use lh_core::{
     chat::{self, Item, Progress, Turn},
     conversation::{Message, ToolResult},

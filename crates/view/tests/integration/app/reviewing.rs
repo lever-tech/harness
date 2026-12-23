@@ -263,7 +263,7 @@ fn a_menu_says_what_waits_without_taking_the_query_or_hiding_a_notice() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "Error".into(),
                 summary: "not done: nope".into(),
                 detail: None,
@@ -884,8 +884,8 @@ fn question_scroll_keys_and_mouse_wheel_respect_review_state() {
 /// and keeps muted profile/model runs visible when width allows.
 #[test]
 fn deferred_approval_border_omits_key_teaching_and_keeps_muted_runs() {
+    use lh_client::protocol::Glance;
     use lh_front::line::Style;
-    use lh_session::protocol::Glance;
 
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 100, 18).unwrap();
     app.open();
@@ -961,7 +961,7 @@ fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
 
     let mut app = reviewed(10);
     app.handle(
-        event(Event::Fault(lh_session::protocol::WireError {
+        event(Event::Fault(lh_client::protocol::WireError {
             code: "Error".into(),
             summary: "provider unreachable".into(),
             detail: None,
@@ -999,7 +999,7 @@ fn a_fault_stands_on_the_border_and_a_notice_says_its_piece_over_it() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "Error".into(),
                 summary: "not done: something went wrong".into(),
                 detail: None,

@@ -1,7 +1,7 @@
 //! `--shell [NAME=]VALUE`, `hidden: true` and a shell that reads its
 //! command on stdin, through the built binary and the owner it starts.
 use super::daemon::{self, Owner};
-use lh_session::protocol::{Down, Up};
+use lh_client::protocol::{Down, Up};
 use lh_testkit::{
     Captured, Peer, body, chat, default_shell, profile, response, sh, shell_entry, single, tempdir,
     tool_call, write,

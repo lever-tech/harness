@@ -1,7 +1,7 @@
 //! Shared input identity and pending-count bounds.
-pub(crate) const PENDING_LIMIT: usize = 128;
+pub const PENDING_LIMIT: usize = 128;
 
-pub(crate) fn valid_client(client: &str) -> bool {
+pub fn valid_client(client: &str) -> bool {
     client.len() == 16
         && client
             .bytes()

@@ -1,7 +1,7 @@
 //! Files sent along with a prompt: named in the draft, listed by the
 //! owner, and shown apart from what the person wrote.
 use super::*;
-use lh_session::protocol::Loadable;
+use lh_client::protocol::Loadable;
 use serde_json::json;
 
 /// A click on the row of a block's head, as the person would give it.
@@ -74,7 +74,7 @@ fn a_prompt_of_the_way_in_that_names_a_file_waits_for_the_list() {
     other.begin("mail @max about it".into());
     other.handle(head(0), 0);
 
-    let error = lh_session::protocol::WireError::from(&lh_core::Error::new("UnknownProfile"));
+    let error = lh_client::protocol::WireError::from(&lh_core::Error::new("UnknownProfile"));
     let failed = Down::Failed { tag: 2, error };
     assert_eq!(
         other.handle(Occurrence::Down(failed), 0),
@@ -264,8 +264,8 @@ fn inline_at_keeps_typos_editable_and_space_ejects_to_what_was_typed() {
 
 #[test]
 fn sends_files_along_badge_is_muted_and_keeps_runs_visible() {
+    use lh_client::protocol::Glance;
     use lh_front::line::Style;
-    use lh_session::protocol::Glance;
 
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 100, 18).unwrap();
     app.open();

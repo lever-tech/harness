@@ -1,11 +1,11 @@
 //! Editing the active context in `$EDITOR` and applying it via `Input::Edit`.
 use super::common::*;
-use lh_core::conversation::Message;
-use lh_session::{
+use lh_client::{
     edit,
-    machine::{Effect, Input},
     record::{Entry, Source},
 };
+use lh_core::conversation::Message;
+use lh_session::machine::{Effect, Input};
 
 fn context(session: &Session) -> Vec<String> {
     let slots = session.machine.state().context().iter();

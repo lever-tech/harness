@@ -1,7 +1,7 @@
 //! The planners: what each tool's call asks for, in the terms the shared
 //! steps of `call.rs` need. Nothing here reads a file or runs anything.
 use super::{AgentCall, Machine, McpCall, ToolRequest};
-use crate::record::Record;
+use lh_client::record::Record;
 use lh_core::tool::Builtin;
 use lh_core::{
     argv::InputMode,

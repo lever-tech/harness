@@ -6,7 +6,7 @@
 //! the edit that writes it is the whole of a refresh, so it costs no
 //! request, waits for nothing and cannot fail.
 use super::{Effect, Machine, Now, Stage, request::RequestMode};
-use crate::record::{Edit, EditKind, Entry, Outcome, Record};
+use lh_client::record::{Edit, EditKind, Entry, Outcome, Record};
 use lh_core::{
     compaction::estimate,
     conversation::Message,

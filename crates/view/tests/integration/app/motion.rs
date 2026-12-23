@@ -1,8 +1,8 @@
 //! What the screen's motion asks of the client's clock: one wake for each time
 //! a row that moves paints something else, and none for a row no person sees.
 use super::*;
+use lh_client::protocol::Delta;
 use lh_front::{line::Style, width::columns};
-use lh_session::machine::Delta;
 use lh_view::page::Zoom;
 use serde_json::json;
 

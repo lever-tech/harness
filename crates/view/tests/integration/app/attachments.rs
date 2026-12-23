@@ -3,14 +3,14 @@
 //! withdrawal recovery, per-session scoping, and remote `--host` media drops.
 use super::*;
 use crate::app::sessions::brief;
+use lh_client::{
+    protocol::{Attached, Uploaded, UploadedKind, WireError},
+    record::Accepted,
+};
 use lh_core::time::Wall;
 use lh_core::{
     media::{Kind as MediaKind, Media},
     record::InputOrigin,
-};
-use lh_session::{
-    protocol::{Attached, Uploaded, UploadedKind, WireError},
-    record::Accepted,
 };
 use lh_view::app::{ClipboardOutcome, LocalFile};
 

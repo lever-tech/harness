@@ -1,11 +1,11 @@
 //! Records written by hand, shared by the page and its line snapshots.
-use lh_core::status::{Phase, Status};
-use lh_core::time::Wall;
-use lh_session::{
-    client::Mirror,
+use lh_client::{
+    mirror::Mirror,
     protocol::{Event, Glance},
     record::Record,
 };
+use lh_core::status::{Phase, Status};
+use lh_core::time::Wall;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -118,8 +118,8 @@ pub fn mirror(records: Vec<Value>) -> Mirror {
 }
 
 /// Name a node at its handwritten record address.
-pub fn node(seq: u64, part: lh_session::history::Part) -> lh_view::page::Key {
-    lh_view::page::Key::Node(lh_session::history::Id { seq, part })
+pub fn node(seq: u64, part: lh_client::history::Part) -> lh_view::page::Key {
+    lh_view::page::Key::Node(lh_client::history::Id { seq, part })
 }
 
 /// Supply the otherwise irrelevant attempt fields for handwritten metering or errors.

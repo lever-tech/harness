@@ -57,7 +57,7 @@ fn spending(app: &mut App) {
         next: 0,
         glance: Box::new(glance),
         status: None,
-        runtime: lh_session::protocol::Runtime {
+        runtime: lh_client::protocol::Runtime {
             context_used: Some(42_400),
             context_tokens: Some(1_000_000),
             ..Default::default()
@@ -124,7 +124,7 @@ fn the_border_gives_way_in_the_order_it_says_things() {
                 call: Some("ls".into()),
                 ..working()
             }),
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: Some(42_400),
                 context_tokens: Some(1_000_000),
                 ..Default::default()
@@ -287,7 +287,7 @@ fn a_plan_turn_footer_counts_tokens_instead_of_unknown_spend() {
             next: 0,
             glance: Box::new(glance),
             status: None,
-            runtime: lh_session::protocol::Runtime::default(),
+            runtime: lh_client::protocol::Runtime::default(),
             catchup: Vec::new(),
         }),
         0,
@@ -349,7 +349,7 @@ fn a_question_put_off_keeps_the_cost_and_the_context() {
                 call: Some("ls".into()),
                 ..working()
             }),
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: Some(42_400),
                 context_tokens: Some(1_000_000),
                 ..Default::default()
@@ -397,7 +397,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
             next: 0,
             glance: Box::new(glance),
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: Some(42_400),
                 context_tokens: Some(200_000),
                 ..Default::default()
@@ -417,7 +417,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     app.handle(
         event(Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: None,
                 context_tokens: Some(200_000),
                 ..Default::default()
@@ -437,7 +437,7 @@ fn a_profile_switch_clears_the_context_until_the_next_count() {
     app.handle(
         event(Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: Some(41_300),
                 context_tokens: Some(200_000),
                 ..Default::default()
@@ -522,7 +522,7 @@ fn the_compaction_gauge_uses_both_numbers_from_the_brief() {
     app.handle(
         event(Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 context_used: Some(80_000),
                 context_tokens: Some(160_000),
                 ..Default::default()

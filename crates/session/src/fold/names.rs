@@ -8,7 +8,7 @@
 //! the log, not of the context: an edit or compaction keeps them, and a rewind
 //! restores the bindings of the record it returns to.
 use super::Slot;
-use crate::record::{Seq, Source};
+use lh_client::record::{Seq, Source};
 use lh_core::{
     conversation::{CHAT, LOG, Message, ROOT, chat, listed, mounted, number, store_named},
     media::Media,

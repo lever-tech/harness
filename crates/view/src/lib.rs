@@ -32,6 +32,11 @@ mod limits;
 #[allow(clippy::useless_attribute, clippy::pub_use)]
 pub use limits::{Plan, limits, next_reset};
 
+use lh_client::{
+    history::{Point, What},
+    mirror::Mirror,
+    protocol::{CacheOutcome, WireError},
+};
 use lh_core::time::Wall;
 use lh_core::tool::Builtin;
 use lh_core::{
@@ -41,11 +46,6 @@ use lh_core::{
     usage::dollars,
 };
 use lh_front::line::{token_window, tokens};
-use lh_session::{
-    client::Mirror,
-    history::{Point, What},
-    protocol::{CacheOutcome, WireError},
-};
 use std::{collections::BTreeSet, path::Path};
 
 /// A refusal a person meets in the course of work, in words; any other by
@@ -554,14 +554,14 @@ mod tests {
         cache_due_in, cache_held_ms, cache_miss, cache_warmth, error_words, motion, withdrawn_own,
     };
     use crate::motion::Crown;
-    use lh_core::record::InputOrigin;
-    use lh_core::time::Wall;
-    use lh_core::{model::CacheTtl, usage::Usage};
-    use lh_session::client::Mirror;
-    use lh_session::{
+    use lh_client::mirror::Mirror;
+    use lh_client::{
         protocol::{CacheOutcome, WireError},
         record::Accepted,
     };
+    use lh_core::record::InputOrigin;
+    use lh_core::time::Wall;
+    use lh_core::{model::CacheTtl, usage::Usage};
     use std::collections::BTreeSet;
 
     #[test]

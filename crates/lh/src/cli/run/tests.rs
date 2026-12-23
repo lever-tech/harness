@@ -1,15 +1,15 @@
 use super::resume::{Class, KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
+use lh_client::{
+    protocol::{Event, Glance, PAGE_RECORDS, Runtime, WireError},
+    record::{Accepted, Done, Outcome, Record, Seq},
+    roster::Ended,
+};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::{Message, Role},
     record::{Failure, InputOrigin},
     status::Timing,
-};
-use lh_session::{
-    protocol::{Event, Glance, PAGE_RECORDS, Runtime, WireError},
-    record::{Accepted, Done, Outcome, Record, Seq},
-    roster::Ended,
 };
 use std::{sync::Arc, time::Duration};
 

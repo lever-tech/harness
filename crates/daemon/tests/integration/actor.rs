@@ -1,4 +1,9 @@
 //! One session's actor over a real file, with workers that only take notes.
+use lh_client::{
+    mirror::{Mirror, WantStep},
+    protocol::{Delta, Event, Up},
+    record::Record,
+};
 use lh_core::time::Wall;
 use lh_core::{
     argv::{Argv, Shell},
@@ -10,11 +15,8 @@ use lh_daemon::{
     log::Log,
 };
 use lh_session::{
-    client::{Mirror, WantStep},
     fold::State,
-    machine::{Delta, Exchange, Input, Job, Request, settings::SettingsChange},
-    protocol::{Event, Up},
-    record::Record,
+    machine::{Exchange, Input, Job, Request, settings::SettingsChange},
 };
 use serde_json::{Value, json};
 use std::{
@@ -253,7 +255,7 @@ impl Workers for Notes {
         prompt: &mut String,
         _files: &mut Vec<lh_core::media::Media>,
         load: &[String],
-        attached: &[lh_session::protocol::Attached],
+        attached: &[lh_client::protocol::Attached],
     ) -> Result<()> {
         for file in attached {
             *prompt += &format!("\n\n{}", file.name);
@@ -897,7 +899,7 @@ fn a_parent_hears_that_its_message_was_not_taken() {
     let input = Input::Prompt {
         own: None,
         attended: false,
-        client: lh_session::protocol::PARENT_CLIENT.into(),
+        client: lh_client::protocol::PARENT_CLIENT.into(),
         key: 7,
         text,
         files: Vec::new(),
@@ -978,7 +980,7 @@ fn a_prompt_sent_with_files_is_kept_with_their_text_or_refused() {
 fn a_prompt_sent_with_an_upload_keeps_what_the_person_wrote_and_hands_it_back_alone() {
     let (dir, mut actor) = actor();
     let (sender, taken) = channel();
-    let file = lh_session::protocol::Attached {
+    let file = lh_client::protocol::Attached {
         id: "a".repeat(64),
         name: "shot.png".into(),
     };
@@ -1111,7 +1113,7 @@ fn profile_and_shell_switches_during_a_warm_defer_and_adopt_when_warm_ends() {
 
 #[test]
 fn two_hundred_records_page_in_two_round_trips() {
-    use lh_session::protocol::PAGE_RECORDS;
+    use lh_client::protocol::PAGE_RECORDS;
 
     let (_dir, mut actor) = actor();
     let mut turn = 1u64;
@@ -1164,8 +1166,8 @@ fn two_hundred_records_page_in_two_round_trips() {
 
 #[test]
 fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
+    use lh_client::protocol::{Down, PAGE_BYTES, PAGE_RECORDS};
     use lh_core::conversation::Message;
-    use lh_session::protocol::{Down, PAGE_BYTES, PAGE_RECORDS};
 
     let dir = Dir::new();
     let mut log = Log::create(&dir.0).unwrap();
@@ -1224,8 +1226,8 @@ fn reads_keep_to_their_byte_budget_record_limit_and_line_limit() {
 
 #[test]
 fn reconnect_subscribe_catchup_preserves_usage_glance_and_history_and_resets_when_over_budget() {
+    use lh_client::protocol::PAGE_RECORDS;
     use lh_core::usage::Usage;
-    use lh_session::protocol::PAGE_RECORDS;
 
     let (_dir, mut actor) = actor();
 

@@ -4,11 +4,11 @@
 //! is asked with, and whether taking it can wait for the session's next
 //! request, are the same answer in the terminal and on the page.
 
-use lh_core::{model::Effort, record::Switch};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
+    mirror::Mirror,
     protocol::{Launch, Up},
 };
+use lh_core::{model::Effort, record::Switch};
 
 /// What a client says of a session whose profile offers no shell to move.
 pub const NO_SHELL: &str = "the session has no shell";

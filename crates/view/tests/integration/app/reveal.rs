@@ -2,7 +2,7 @@
 //! little more of itself as the stream takes its time, at the speed the
 //! session is writing at rather than the speed of the client's own invention.
 use super::*;
-use lh_session::machine::{Delta, Live};
+use lh_client::protocol::{Delta, Live};
 
 /// The rows on the screen at `at`, as the person reads them.
 fn rows(app: &mut App, at: u64) -> String {

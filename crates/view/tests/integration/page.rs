@@ -1,14 +1,13 @@
 //! Which blocks a session is, from a log written by hand.
 use super::common::*;
-use lh_core::status::{Phase, Status};
-use lh_front::{Line, width::columns};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
     history::Part,
-    machine::{Delta, Live},
-    protocol::Event,
+    mirror::Mirror,
+    protocol::{Delta, Event, Live},
     record::Record,
 };
+use lh_core::status::{Phase, Status};
+use lh_front::{Line, width::columns};
 use lh_view::{
     outline::{Content, Shape},
     page::{
@@ -916,7 +915,7 @@ fn arriving_steps_fold_counts_and_shine_after_work_and_edit() {
             .any(|block| matches!(block.key, Key::Between(_))),
         "a compaction never makes a nested action list"
     );
-    let edit_id = lh_session::history::Id {
+    let edit_id = lh_client::history::Id {
         seq: 2,
         part: Part::Edit,
     };

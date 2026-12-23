@@ -2,6 +2,9 @@
 //!
 //! Shared by CLI (`lh stats`), `lh serve` (`GET /api/stats`), and TUI (`/stats`).
 use super::{Invocation, state_dir};
+use lh_client::stats::{
+    Aggregator, AttemptRow, GroupBy, StatsFilter, StatsReport, parse_time_bound, render_text,
+};
 use lh_core::time::Wall;
 use lh_core::{
     error::{Error, Fact, Result},
@@ -9,9 +12,6 @@ use lh_core::{
     usage::Billings,
 };
 use lh_host::output;
-use lh_session::stats::{
-    Aggregator, AttemptRow, GroupBy, StatsFilter, StatsReport, parse_time_bound, render_text,
-};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Write},

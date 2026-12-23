@@ -9,7 +9,7 @@ use super::{
     menus::{self, Choice},
 };
 use crate::{composer::RECALL_BYTES, page};
-use lh_session::protocol::{Recalled, Up};
+use lh_client::protocol::{Recalled, Up};
 use std::{collections::VecDeque, sync::Arc};
 
 /// How many distinct prompts the recall menu holds.

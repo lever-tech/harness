@@ -1,11 +1,11 @@
 //! Borrowed lookup and closed-group summaries, built once per mirror snapshot.
 use super::calls;
 use crate::page;
-use lh_core::conversation::Skip;
-use lh_session::{
+use lh_client::{
     history::{End, Id, Kind, Node},
     record::EditKind,
 };
+use lh_core::conversation::Skip;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Default)]

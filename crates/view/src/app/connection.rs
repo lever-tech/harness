@@ -2,7 +2,7 @@
 //! keeps its name, so coming back needs no more than asking again: every
 //! session held is followed anew, and a prompt goes again under its key.
 use super::{App, Intent};
-use lh_session::protocol::Up;
+use lh_client::protocol::Up;
 
 /// The wait before the second attempt; each later one waits twice as long.
 const AGAIN_MS: u64 = 500;

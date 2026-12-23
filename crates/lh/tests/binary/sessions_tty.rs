@@ -60,7 +60,7 @@ fn next_opens_the_session_that_asks() {
         })
         .unwrap();
     let brief = daemon::brief(&mut connection, |brief| {
-        brief.id == asking && brief.attention() == lh_session::roster::Attention::Asking
+        brief.id == asking && brief.attention() == lh_client::roster::Attention::Asking
     });
     assert_eq!(brief.call.as_deref(), Some("printf asks"));
 

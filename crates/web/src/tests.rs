@@ -6,6 +6,11 @@
 //! delivers it: whole lines of the protocol, built by the protocol's own
 //! types, so that a fixture cannot drift from what `lh serve` writes.
 use crate::abi::{Engine, ROOM_MOST};
+use lh_client::{
+    protocol::{Down, Event, Glance, Live, Offer, Uploaded, UploadedKind, VERSION},
+    record::{Accepted, Record, Seq},
+    roster::Brief,
+};
 use lh_core::time::Wall;
 use lh_core::tool::Builtin;
 use lh_core::{
@@ -15,12 +20,6 @@ use lh_core::{
     status::{Phase, Status},
     usage::UsageTotal,
     value::{Id, Kind as ValueKind, Load, Ref},
-};
-use lh_session::{
-    machine::Live,
-    protocol::{Down, Event, Glance, Offer, Uploaded, UploadedKind, VERSION},
-    record::{Accepted, Record, Seq},
-    roster::Brief,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
@@ -218,7 +217,7 @@ fn head(glance: Glance, status: Option<Status>) -> Down {
         next: 0,
         glance: Box::new(glance),
         status,
-        runtime: lh_session::protocol::Runtime {
+        runtime: lh_client::protocol::Runtime {
             can_warm: Some(false),
             moving_shells: Some(Vec::new()),
             ..Default::default()
@@ -479,7 +478,7 @@ fn asked_in(session: &str, call: &str, command: &str) -> Down {
 
     Down::Asked {
         session: session.into(),
-        asked: Some(lh_session::protocol::Asked {
+        asked: Some(lh_client::protocol::Asked {
             call,
             why: "the rule asks".into(),
             loads: Vec::new(),
@@ -541,7 +540,7 @@ fn stepped(page: &mut Page, way: &str, token: &str) -> Value {
 
 #[test]
 fn only_an_accepted_record_names_the_successors_of_live_blocks() {
-    use lh_session::machine::Delta;
+    use lh_client::protocol::Delta;
 
     let mut page = page([started(1)]);
     let live = |delta| Down::Event {
@@ -578,7 +577,7 @@ fn only_an_accepted_record_names_the_successors_of_live_blocks() {
 
 #[test]
 fn a_thought_says_its_head_is_being_written_until_its_first_line_ends() {
-    use lh_session::machine::Delta;
+    use lh_client::protocol::Delta;
 
     let mut page = page([started(1)]);
     page.down(&status(Phase::Thinking));
@@ -941,7 +940,7 @@ fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
         session: SESSION.into(),
         event: Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_compact: true,
                 ..Default::default()
             },
@@ -954,7 +953,7 @@ fn a_refused_summary_is_said_in_the_words_the_terminal_uses() {
     let tag = sent(&answer, "compact")[0]["tag"].as_u64().unwrap();
     let answer = page.down(&Down::Failed {
         tag,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
     });
 
     assert_eq!(
@@ -972,7 +971,7 @@ fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
     for wrong_tag in [prompt_tag + 1, 999] {
         let answer = page.down(&Down::Failed {
             tag: wrong_tag,
-            error: lh_session::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
+            error: lh_client::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
         });
         assert_eq!(answer["refused"], Value::Null);
         assert_eq!(answer["state"]["pending"]["session"], SESSION);
@@ -980,7 +979,7 @@ fn a_refused_prompt_comes_back_with_its_text_and_is_no_longer_in_the_air() {
 
     let answer = page.down(&Down::Failed {
         tag: prompt_tag,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("PromptTooLong")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("PromptTooLong")),
     });
 
     assert_eq!(answer["refused"]["session"], SESSION);
@@ -1154,7 +1153,7 @@ fn the_page_says_when_nothing_typed_would_go_on() {
         session: SESSION.into(),
         event: Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_continue: true,
                 ..Default::default()
             },
@@ -1176,7 +1175,7 @@ fn a_page_that_lags_the_owner_offers_to_go_on_as_the_terminal_does() {
         session: SESSION.into(),
         event: Event::Status {
             status: Some(status_of(Phase::Thinking)),
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_continue: true,
                 ..Default::default()
             },
@@ -1190,7 +1189,7 @@ fn a_page_that_lags_the_owner_offers_to_go_on_as_the_terminal_does() {
     let tag = continued[0]["tag"].as_u64().expect("a tag");
     let refused = page.down(&Down::Failed {
         tag,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("Busy")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("Busy")),
     });
     assert!(
         notice_of(&refused).starts_with("not done"),
@@ -1211,7 +1210,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
         session: SESSION.into(),
         event: Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_continue: true,
                 ..Default::default()
             },
@@ -1227,7 +1226,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
         session: SESSION.into(),
         event: Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime::default(),
+            runtime: lh_client::protocol::Runtime::default(),
         },
     });
 
@@ -1246,7 +1245,7 @@ fn going_on_waits_for_the_prompt_in_flight() {
         session: SESSION.into(),
         event: Event::Status {
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_continue: true,
                 ..Default::default()
             },
@@ -2480,7 +2479,7 @@ fn fault_retry_and_phase_labels_are_surfaced_in_state() {
 
     let faulted = page.down(&Down::Event {
         session: SESSION.into(),
-        event: Event::Fault(lh_session::protocol::WireError::new(
+        event: Event::Fault(lh_client::protocol::WireError::new(
             "DiskFull",
             "could not write session log",
             None,
@@ -2495,8 +2494,8 @@ fn calling_preview_uses_shared_statement_without_web_override() {
     page.down(&status(Phase::Generating));
     let answer = page.down(&Down::Event {
         session: SESSION.into(),
-        event: Event::Live(lh_session::machine::Live::Delta(
-            lh_session::machine::Delta::Call(None),
+        event: Event::Live(lh_client::protocol::Live::Delta(
+            lh_client::protocol::Delta::Call(None),
         )),
     });
     let calling = blocks(&answer)
@@ -2507,8 +2506,8 @@ fn calling_preview_uses_shared_statement_without_web_override() {
 
     let named = page.down(&Down::Event {
         session: SESSION.into(),
-        event: Event::Live(lh_session::machine::Live::Delta(
-            lh_session::machine::Delta::Call(Some("shell".into())),
+        event: Event::Live(lh_client::protocol::Live::Delta(
+            lh_client::protocol::Delta::Call(Some("shell".into())),
         )),
     });
     let calling = blocks(&named)
@@ -2640,11 +2639,11 @@ fn heavy_sections_are_sent_when_they_change_and_all_on_connect() {
 
 #[test]
 fn the_meta_line_says_what_the_terminal_border_does() {
+    use lh_client::protocol::Runtime;
     use lh_core::{
         model::{CacheTtl, Effort},
         usage::Usage,
     };
-    use lh_session::protocol::Runtime;
 
     let mut glance = Glance {
         profile: "dev".into(),
@@ -2715,9 +2714,9 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     // A request that read nothing of the cache says why, and no minute of
     // the countdown says otherwise: one line, one wording, both surfaces.
     for (why, said) in [
-        (lh_session::protocol::CacheOutcome::Rebuilt, "miss:new"),
-        (lh_session::protocol::CacheOutcome::Lapsed, "miss:timer"),
-        (lh_session::protocol::CacheOutcome::Unexplained, "miss"),
+        (lh_client::protocol::CacheOutcome::Rebuilt, "miss:new"),
+        (lh_client::protocol::CacheOutcome::Lapsed, "miss:timer"),
+        (lh_client::protocol::CacheOutcome::Unexplained, "miss"),
     ] {
         let mut missed = glance.clone();
         missed.cache_outcome = Some(why);
@@ -2749,7 +2748,7 @@ fn the_meta_line_says_what_the_terminal_border_does() {
     let compact_runtime = Runtime {
         context_used: Some(12_000),
         context_tokens: Some(200_000),
-        pending: lh_session::protocol::PendingGlance {
+        pending: lh_client::protocol::PendingGlance {
             compact: true,
             ..Default::default()
         },
@@ -3094,7 +3093,7 @@ fn a_shell_move_names_its_shell_and_waits_its_turn() {
     );
 
     // While a request or a call runs, the owner takes it at the next one.
-    let runtime = lh_session::protocol::Runtime {
+    let runtime = lh_client::protocol::Runtime {
         defers_settings: true,
         ..Default::default()
     };
@@ -3295,7 +3294,7 @@ fn a_session_without_a_shell_says_so() {
 
 #[test]
 fn the_settings_say_where_each_shell_runs() {
-    use lh_session::protocol::{PendingGlance, Runtime};
+    use lh_client::protocol::{PendingGlance, Runtime};
 
     let glance = Glance {
         home: Some("/home/user".into()),
@@ -3373,8 +3372,8 @@ fn a_reply_finishes_what_a_command_began() {
     // A choice is a row: the first line, bounded, of as many as are kept.
     let recall = tag(&run(&mut page, "recall", None), "recall");
     let long = format!("{}\nmore", "y".repeat(150));
-    let mut prompts = vec![lh_session::protocol::Recalled::sent(long.clone())];
-    prompts.extend((1..300).map(|at| lh_session::protocol::Recalled::sent(at.to_string())));
+    let mut prompts = vec![lh_client::protocol::Recalled::sent(long.clone())];
+    prompts.extend((1..300).map(|at| lh_client::protocol::Recalled::sent(at.to_string())));
     let recalled = page.down(&Down::Recall {
         tag: recall,
         prompts,
@@ -3523,7 +3522,7 @@ fn an_answer_too_large_without_blocks_sheds_its_heavy_sections() {
 
 #[test]
 fn files_of_the_profile_load_by_name_and_go_with_the_prompt_that_mentions_them() {
-    use lh_session::protocol::Loadable;
+    use lh_client::protocol::Loadable;
 
     let mut page = Page::new();
     let glance = Glance {
@@ -3648,7 +3647,7 @@ fn event_gap_on_selected_session_marks_blocks_dirty_and_clears_live_blocks() {
     page.down(&record(0, started(1)));
     page.down(&status(Phase::Generating));
 
-    let delta = Live::Delta(lh_session::machine::Delta::Text("streaming".into()));
+    let delta = Live::Delta(lh_client::protocol::Delta::Text("streaming".into()));
     let live = page.down(&event(SESSION, Event::Live(delta)));
     assert!(blocks(&live).iter().any(|b| b["id"] == "saying"));
 
@@ -3677,7 +3676,7 @@ fn ancestor_sessions_queue_descendant_approvals_and_route_answers_to_each_child(
 
     let ask_in = |session: &str, id: &str, cmd: &str, why: &str| Down::Asked {
         session: session.into(),
-        asked: Some(lh_session::protocol::Asked {
+        asked: Some(lh_client::protocol::Asked {
             call: lh_core::conversation::Call::shell(
                 id.into(),
                 json!({"command": cmd}).to_string(),
@@ -3757,8 +3756,8 @@ fn ancestor_sessions_queue_descendant_approvals_and_route_answers_to_each_child(
 
 #[test]
 fn web_switch_commands_reflect_and_revert_staged_mid_turn_switches() {
+    use lh_client::protocol::{PendingGlance, Runtime};
     use lh_core::record::Switch;
-    use lh_session::protocol::{PendingGlance, Runtime};
 
     let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));
@@ -3832,8 +3831,8 @@ fn web_switch_commands_reflect_and_revert_staged_mid_turn_switches() {
 
 #[test]
 fn web_mid_turn_staged_profile_effort_and_deferred_notices() {
+    use lh_client::protocol::{PendingGlance, Runtime};
     use lh_core::{model::Effort, record::Switch};
-    use lh_session::protocol::{PendingGlance, Runtime};
 
     let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));
@@ -4516,7 +4515,7 @@ fn a_jump_the_owner_refused_puts_no_prompt_in_the_draft() {
     let tag = sent(&answer, "rewind")[0]["tag"].as_u64().expect("a tag");
     let refused = page.down(&Down::Failed {
         tag,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("CallsPending")),
     });
     assert!(
         notice_of(&refused).starts_with("not done"),
@@ -4644,7 +4643,7 @@ fn the_way_back_is_drawn_only_where_a_jump_changes_something() {
 
 #[test]
 fn the_files_of_the_profile_on_screen_are_said_again_only_when_they_change() {
-    use lh_session::protocol::Loadable;
+    use lh_client::protocol::Loadable;
 
     let mut page = Page::new();
     let glance = Glance {
@@ -4704,7 +4703,7 @@ fn the_files_of_the_profile_on_screen_are_said_again_only_when_they_change() {
     let tag = sent(&shown, "loadable")[0]["tag"].as_u64().unwrap();
     let failed = page.down(&Down::Failed {
         tag,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("NotOurs")),
     });
     assert_eq!(failed["state"]["loadable"], json!([]));
     assert!(
@@ -4732,7 +4731,7 @@ fn the_zoom_and_how_full_the_context_is_are_said_apart_from_the_line() {
     // Both numbers said: a hundredth of the window, and no more than all
     // of it however much the owner counted.
     let gauge = |page: &mut Page, used: Option<u64>, window: Option<u64>| {
-        let runtime = lh_session::protocol::Runtime {
+        let runtime = lh_client::protocol::Runtime {
             context_used: used,
             context_tokens: window,
             ..Default::default()
@@ -4850,8 +4849,8 @@ fn a_block_says_whether_it_folds_and_what_it_holds() {
 
 #[test]
 fn the_settings_a_composer_offers_are_structured_and_every_effort_runs() {
+    use lh_client::protocol::{PendingGlance, Runtime};
     use lh_core::model::Effort;
-    use lh_session::protocol::{PendingGlance, Runtime};
 
     let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));
@@ -5184,7 +5183,7 @@ fn at_most_the_limit_of_files_is_attached_to_one_session() {
 
 #[test]
 fn an_upload_refused_by_the_owner_is_no_prompt_returned_to_the_draft() {
-    use lh_session::protocol::WireError;
+    use lh_client::protocol::WireError;
 
     let mut page = page([started(1)]);
     let sent_prompt = page.act(json!({"type": "send", "session": SESSION, "text": "hello"}));
@@ -5343,7 +5342,7 @@ fn a_cancelled_upload_releases_the_slot_so_sending_unblocks() {
 
 #[test]
 fn a_refused_prompt_restores_its_attached_files_in_order() {
-    use lh_session::protocol::WireError;
+    use lh_client::protocol::WireError;
 
     let mut page = page([started(1)]);
     for (hex, name) in [("a", "first.png"), ("b", "second.png")] {
@@ -5665,7 +5664,7 @@ fn a_session_that_can_act_says_no_command_is_inert() {
                 ..Glance::default()
             }),
             status: Some(status_of(Phase::Generating)),
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 can_continue: true,
                 can_compact: true,
                 can_warm: Some(true),
@@ -5686,7 +5685,7 @@ fn a_session_that_can_act_says_no_command_is_inert() {
 
 #[test]
 fn the_page_says_whether_the_profile_s_files_were_read() {
-    use lh_session::protocol::Loadable;
+    use lh_client::protocol::Loadable;
 
     let mut page = Page::new();
     let glance = Glance {
@@ -5724,7 +5723,7 @@ fn a_shell_says_whether_a_where_moves_it() {
             next: 0,
             glance: Box::new(glance),
             status: None,
-            runtime: lh_session::protocol::Runtime {
+            runtime: lh_client::protocol::Runtime {
                 moving_shells: Some(vec!["db".into()]),
                 ..Default::default()
             },
@@ -5765,7 +5764,7 @@ fn a_profile_not_read_says_a_where_may_move_its_shells() {
 
 #[test]
 fn an_owner_that_does_not_state_a_fact_leaves_the_command_offered() {
-    use lh_session::protocol::{Offer, Runtime};
+    use lh_client::protocol::{Offer, Runtime};
 
     // A profile whose offer predates `moving_shells`: nothing is known of
     // what its shells take, so `shell` is not inert.
@@ -5833,7 +5832,7 @@ fn an_owner_that_does_not_state_a_fact_leaves_the_command_offered() {
 
 #[test]
 fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
-    use lh_session::protocol::{PendingGlance, Runtime};
+    use lh_client::protocol::{PendingGlance, Runtime};
 
     let mut page = Page::new();
     reach_online(&mut page);
@@ -6032,7 +6031,7 @@ fn a_save_the_owner_did_not_keep_is_said_and_asked_for_again() {
 
     let said = page.down(&Down::Failed {
         tag,
-        error: lh_session::protocol::WireError::code("DraftUnwritable"),
+        error: lh_client::protocol::WireError::code("DraftUnwritable"),
     });
     assert_eq!(said["draft_failed"], json!([SESSION]));
     assert!(notice_of(&said).starts_with("draft not saved"), "{said}");
@@ -6087,7 +6086,7 @@ fn a_prompt_the_owner_recalls_is_said_to_be_there_and_one_past_it_is_not() {
             .expect("a tag for recall");
         let prompts = prompts
             .iter()
-            .map(|prompt| lh_session::protocol::Recalled::sent(*prompt))
+            .map(|prompt| lh_client::protocol::Recalled::sent(*prompt))
             .collect();
         page.down(&Down::Recall {
             tag: recall,
@@ -6112,8 +6111,8 @@ fn a_prompt_the_owner_recalls_is_said_to_be_there_and_one_past_it_is_not() {
 
 #[test]
 fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
+    use lh_client::protocol::Runtime;
     use lh_core::limits::{Limits, Window};
-    use lh_session::protocol::Runtime;
 
     let runtime = |limits| Runtime {
         context_used: Some(12_000),
@@ -6196,8 +6195,8 @@ fn a_plan_reading_is_in_the_header_and_absent_where_there_is_none() {
 
 #[test]
 fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
+    use lh_client::protocol::Runtime;
     use lh_core::limits::{Limits, Window};
-    use lh_session::protocol::Runtime;
 
     let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));
@@ -6252,8 +6251,8 @@ fn an_idle_page_looks_again_at_the_reset_and_the_window_is_gone() {
 
 #[test]
 fn an_idle_page_looks_again_when_the_cache_word_changes() {
+    use lh_client::protocol::{CacheOutcome, Runtime};
     use lh_core::{model::CacheTtl, usage::Usage};
-    use lh_session::protocol::{CacheOutcome, Runtime};
 
     let mut page = online();
     page.act(json!({"type": "select", "session": SESSION}));

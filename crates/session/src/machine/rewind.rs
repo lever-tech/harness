@@ -1,13 +1,11 @@
 //! Going back: the context becomes what it was at an earlier record.
 use super::{Effect, Machine};
-use crate::{
-    fold::Slot,
-    record::{Record, Seq},
-};
+use crate::fold::Slot;
+use lh_client::record::{Record, Seq};
 use lh_core::error::{Error, Result};
 
 /// The messages a context would send, by the record each came from.
-fn sources(slots: &[Slot]) -> Vec<crate::record::Source> {
+fn sources(slots: &[Slot]) -> Vec<lh_client::record::Source> {
     slots.iter().map(|slot| slot.source).collect()
 }
 
@@ -47,7 +45,11 @@ impl Machine {
 
     /// Replaces the active context with manually edited entries, refusing if
     /// a turn is running or if new records landed since `base_seq`.
-    pub(super) fn edit(&mut self, base_seq: Seq, entries: Vec<crate::record::Entry>) -> Result<()> {
+    pub(super) fn edit(
+        &mut self,
+        base_seq: Seq,
+        entries: Vec<lh_client::record::Entry>,
+    ) -> Result<()> {
         if !self.is_idle() {
             self.effects
                 .push(Effect::Refused(Error::new("SessionBusy")));
@@ -58,8 +60,8 @@ impl Machine {
                 .push(Effect::Refused(Error::new("SessionChanged")));
             return Ok(());
         }
-        let record = Record::Edit(crate::record::Edit {
-            kind: crate::record::EditKind::Manual,
+        let record = Record::Edit(lh_client::record::Edit {
+            kind: lh_client::record::EditKind::Manual,
             entries,
             frame: None,
         });

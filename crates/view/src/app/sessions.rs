@@ -18,13 +18,13 @@ use crate::{
     page::{self, Key, lines::Lines},
     roster,
 };
-use lh_core::usage::{Billing, UsageTotal, money_short};
-use lh_front::{Line, line::Style, width::columns};
-use lh_session::{
+use lh_client::{
     protocol::Up,
     record::Seq,
     roster::{Attention, Brief},
 };
+use lh_core::usage::{Billing, UsageTotal, money_short};
+use lh_front::{Line, line::Style, width::columns};
 
 /// How many sessions are followed beside the one on screen: coming back
 /// to one of them asks the owner for nothing.
@@ -244,7 +244,7 @@ impl App {
             self.menus
                 .retain(|stage| matches!(stage.kind, StageKind::Sessions));
 
-            let listed = lh_session::roster::list(self.briefs.values(), None);
+            let listed = lh_client::roster::list(self.briefs.values(), None);
             let first = listed.first().map(|(_, brief)| brief.id.clone());
             let next = self.last_shown().or(first);
 
@@ -274,7 +274,7 @@ impl App {
             })
             .max_by_key(|view| view.left)
             .map(|view| view.session.clone());
-        let listed = lh_session::roster::list(self.briefs.values(), None);
+        let listed = lh_client::roster::list(self.briefs.values(), None);
         let first = listed.first().map(|(_, brief)| brief.id.clone());
 
         match previous.or(first) {
@@ -301,7 +301,7 @@ impl App {
     /// Whether `brief` is a descendant of the shown session whose waiting
     /// approval is already surfaced in the shown session's own approval queue.
     pub(super) fn surfaced_descendant_asking(&self, brief: &Brief) -> bool {
-        lh_session::approvals::relative_child(&self.view.session, &brief.id).is_some()
+        lh_client::approvals::relative_child(&self.view.session, &brief.id).is_some()
             && brief.attention() == Attention::Asking
             && self.approvals.get(&brief.id).is_some()
     }

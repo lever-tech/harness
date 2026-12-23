@@ -1,6 +1,6 @@
 //! Blocking delivery preserves bursts; closing an attachment cancels its reader.
+use lh_client::protocol::{Down, Up, VERSION};
 use lh_daemon::client;
-use lh_session::protocol::{Down, Up, VERSION};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -157,7 +157,7 @@ fn burst(path: &std::path::Path) -> (std::sync::mpsc::Receiver<()>, thread::Join
                 "{}",
                 serde_json::to_string(&Down::Failed {
                     tag,
-                    error: lh_session::protocol::WireError::from(&lh_core::Error::new("test"))
+                    error: lh_client::protocol::WireError::from(&lh_core::Error::new("test"))
                 })
                 .unwrap()
             )

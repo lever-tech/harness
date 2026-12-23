@@ -1,8 +1,8 @@
 //! One session's log on disk: a JSON record per line, appended by the one
 //! process that holds the file's lock, and never rewritten.
+use lh_client::record::{Record, Seq};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::file::{self, Directory, Locked, Open};
-use lh_session::record::{Record, Seq};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read},

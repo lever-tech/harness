@@ -394,7 +394,7 @@ fn a_save_the_owner_did_not_keep_is_said_and_saved_again() {
     let again: Vec<Intent> = asked(app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError::code("DraftUnwritable"),
+            error: lh_client::protocol::WireError::code("DraftUnwritable"),
         }),
         SAVE_MS,
     ))
@@ -481,7 +481,7 @@ fn a_save_the_owner_keeps_refusing_backs_off_and_says_the_draft_is_only_here() {
         let answer = app.handle(
             Occurrence::Down(Down::Failed {
                 tag,
-                error: lh_session::protocol::WireError::code("DraftUnwritable"),
+                error: lh_client::protocol::WireError::code("DraftUnwritable"),
             }),
             now,
         );
@@ -506,7 +506,7 @@ fn a_save_the_owner_keeps_refusing_backs_off_and_says_the_draft_is_only_here() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag,
-            error: lh_session::protocol::WireError::code("DraftUnwritable"),
+            error: lh_client::protocol::WireError::code("DraftUnwritable"),
         }),
         now,
     );
@@ -564,7 +564,7 @@ fn a_rewound_prompt_the_recall_holds_leaves_what_is_typed_where_it_is() {
     let mut app = talked();
 
     // The owner recalls the prompt the rewind gives back.
-    let prompts = vec![lh_session::protocol::Recalled::sent("two\nlines")];
+    let prompts = vec![lh_client::protocol::Recalled::sent("two\nlines")];
     app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
 
     // What waits in the draft is the person's, and a rewind is no reason to
@@ -607,7 +607,7 @@ fn a_rewound_prompt_the_recall_does_not_hold_follows_what_is_typed() {
     let mut app = talked();
 
     // The owner recalls one prompt, and it is not this one.
-    let prompts = vec![lh_session::protocol::Recalled::sent("something else")];
+    let prompts = vec![lh_client::protocol::Recalled::sent("something else")];
     app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
 
     kind(&mut app, "half a thought");

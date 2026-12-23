@@ -18,14 +18,14 @@ use crate::{
     action::Action,
     state::{Ask, ConflictOut, DraftOut, QuestionOut, Recovered, Refused, Returned},
 };
-use lh_core::model::Effort;
-use lh_core::time::Wall;
-use lh_session::{
-    client::{Mirror, Pending},
+use lh_client::{
+    mirror::{Mirror, Pending},
     protocol::{Loadable, Offer, Recalled, Up},
     record::Seq,
     roster::Brief,
 };
+use lh_core::model::Effort;
+use lh_core::time::Wall;
 use lh_view::{command::Command, page::Zoom};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -158,7 +158,7 @@ pub struct Coordinator {
     snapshot: bool,
     briefs: BTreeMap<String, Brief>,
     /// Active approvals across the session tree, in arrival order.
-    approvals: lh_session::approvals::Approvals,
+    approvals: lh_client::approvals::Approvals,
     /// The approval the person stepped to, as the session that asks and the
     /// call it asks about, so that the queue stays where they put it.
     review_focus: Option<(String, String)>,
@@ -267,7 +267,7 @@ impl Default for Coordinator {
             watched: false,
             snapshot: false,
             briefs: BTreeMap::new(),
-            approvals: lh_session::approvals::Approvals::default(),
+            approvals: lh_client::approvals::Approvals::default(),
             review_focus: None,
             selected: None,
             previous_selected: None,

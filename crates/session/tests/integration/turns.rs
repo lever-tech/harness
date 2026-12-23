@@ -1,5 +1,9 @@
 //! Turns, driven by values: no thread, no sleep, no clock.
 use super::common::*;
+use lh_client::{
+    protocol::{Delta, Live},
+    record::{Outcome, Record},
+};
 use lh_core::{
     conversation::{End, Message, ToolMessage, ToolResult},
     policy::{Action, Approval},
@@ -7,8 +11,7 @@ use lh_core::{
     status::Phase,
 };
 use lh_session::{
-    machine::{Config, Delta, Effect, Input, Live, Ruling},
-    record::{Outcome, Record},
+    machine::{Config, Effect, Input, Ruling},
     retry::Budget,
 };
 use serde_json::json;
@@ -827,7 +830,7 @@ fn gemini_broken_streams_keep_shown_output_and_go_on_from_it() {
 #[test]
 fn steer_interrupts_active_step_and_delivers_queued_prompt_immediately() {
     use lh_core::conversation::End;
-    use lh_session::machine::{Exchange, Live};
+    use lh_session::machine::Exchange;
 
     // 1. Steer during in-flight request with streamed thinking only: keeps the
     //    thinking and sends the queued prompt right after it, with no note.

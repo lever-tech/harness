@@ -16,8 +16,8 @@ crate-type = ["rlib", "cdylib"]
 doctest = false
 
 [dependencies]
+lh-client = { path = "../client" }
 lh-core = { path = "../core" }
-lh-session = { path = "../session" }
 lh-view = { path = "../view" }
 serde = { workspace = true }
 serde_json = { workspace = true }

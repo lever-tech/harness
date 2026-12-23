@@ -4,6 +4,7 @@
 set -eu
 exec cargo check --offline --locked \
   -p lh-core \
+  -p lh-client \
   -p lh-wire \
   -p lh-yaml \
   -p lh-config \

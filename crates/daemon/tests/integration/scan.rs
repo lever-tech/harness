@@ -1,4 +1,5 @@
 //! Cold discovery keeps unreadable logs visible and never follows links.
+use lh_client::record::{Record, VERSION};
 use lh_daemon::{
     log::Log,
     registry::{
@@ -7,7 +8,6 @@ use lh_daemon::{
     },
 };
 use lh_host::file::Directory;
-use lh_session::record::{Record, VERSION};
 use lh_testkit::tempdir;
 use std::{fs, os::unix::fs::symlink, path::Path, sync::mpsc};
 

@@ -133,7 +133,7 @@ fn a_new_session_records_the_shells_it_resolved_where_lh_runs() {
         fs::canonicalize(dir.join("settings/bin/launcher")).unwrap()
     );
     shell[0] = json!(program);
-    assert_eq!(log[0]["version"], lh_session::record::VERSION);
+    assert_eq!(log[0]["version"], lh_client::record::VERSION);
     assert_eq!(
         log[0]["shells"],
         json!([{"name": "shell", "launcher": shell}])

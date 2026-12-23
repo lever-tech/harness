@@ -24,7 +24,7 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         header,
         (
             Some("session"),
-            Some(u64::from(lh_session::record::VERSION))
+            Some(u64::from(lh_client::record::VERSION))
         )
     );
     let frame = [

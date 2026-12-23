@@ -20,8 +20,8 @@
 //! mid-reply, or one that is told the stream was dropped, has no pace to
 //! recover and no text to withhold.
 
+use lh_client::protocol::Stream;
 use lh_front::width::clusters;
-use lh_session::protocol::Stream;
 
 /// How many recent gaps the span is measured over, in observations rather
 /// than in time: a stream that changes speed within a reply is followed, and
@@ -222,7 +222,7 @@ pub fn prefix(text: &str, bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{Pace, Reveal, SPAN_OF, prefix};
-    use lh_session::protocol::Stream;
+    use lh_client::protocol::Stream;
 
     #[test]
     fn the_first_observation_of_a_run_is_shown_whole() {

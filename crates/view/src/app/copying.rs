@@ -4,7 +4,7 @@ use crate::{
     page::{self, Key},
     selection::COPY_LIMIT,
 };
-use lh_session::history::{End, Kind, Node, Part, Turn};
+use lh_client::history::{End, Kind, Node, Part, Turn};
 
 impl App {
     /// The last answer it gave, as recorded: the last text of an assistant

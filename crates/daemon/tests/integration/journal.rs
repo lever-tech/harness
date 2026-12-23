@@ -1,12 +1,12 @@
 //! What people asked to be done is kept as it came, and the prompts they
 //! wrote are recalled from it.
 use super::common::*;
+use lh_client::protocol::{Down, Recalled, VERSION};
 use lh_daemon::{
     connection::{Connection, House},
     journal::Journal,
 };
 use lh_host::{clock::Clock, file::Open};
-use lh_session::protocol::{Down, Recalled, VERSION};
 use serde_json::{Value, json};
 use std::{
     io::Write,

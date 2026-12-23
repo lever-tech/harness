@@ -1,11 +1,11 @@
 //! Going on through the real owner's socket: a failed turn is asked again,
 //! and the model reads no message it was not sent before.
 use super::daemon::{self, Owner};
-use lh_daemon::client::Connection;
-use lh_session::{
+use lh_client::{
     protocol::{Down, Event, Up},
     record::{Outcome, Record},
 };
+use lh_daemon::client::Connection;
 use lh_testkit::{Peer, body, chat, response, tempdir};
 use std::io::Write;
 

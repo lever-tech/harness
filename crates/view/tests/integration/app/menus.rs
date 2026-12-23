@@ -307,7 +307,7 @@ fn the_timeline_lists_the_calls_of_a_turn_and_going_before_one_sends_that_point(
     // the person's.
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             can_continue: true,
             ..Default::default()
         },
@@ -380,7 +380,7 @@ fn a_prompt_that_does_not_fit_a_draft_already_begun_is_in_recall() {
     let mut app = talked();
 
     // The owner recalls the prompt the rewind gives back, so recall holds it.
-    let prompts = vec![lh_session::protocol::Recalled::sent("one")];
+    let prompts = vec![lh_client::protocol::Recalled::sent("one")];
     app.handle(Occurrence::Down(Down::Recall { tag: 9, prompts }), 0);
     kind(&mut app, "kept");
 
@@ -410,7 +410,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     let mut app = talked();
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             can_continue: true,
             ..Default::default()
         },
@@ -422,7 +422,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
 
     let refused = Occurrence::Down(Down::Failed {
         tag: 3,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("NothingToContinue")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("NothingToContinue")),
     });
     app.handle(refused, 0);
     assert!(text(&mut app).contains("nothing to go on with"));
@@ -431,7 +431,7 @@ fn an_empty_send_goes_on_where_the_session_waits_on_the_model() {
     assert!(!offered(&mut app, "continue"));
 
     // A session that waits on nothing sends nothing.
-    states(&mut app, lh_session::protocol::Runtime::default());
+    states(&mut app, lh_client::protocol::Runtime::default());
     assert!(enter(&mut app).is_empty());
 }
 
@@ -451,7 +451,7 @@ fn a_timeline_at_work_is_refused_and_one_with_no_prompt_is_not_offered() {
 
     let refused = Occurrence::Down(Down::Failed {
         tag: 3,
-        error: lh_session::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
+        error: lh_client::protocol::WireError::from(&lh_core::Error::new("SessionBusy")),
     });
     app.handle(refused, 0);
     assert!(text(&mut app).contains("not done: the session is at work"));
@@ -696,7 +696,7 @@ fn the_session_goes_on_as_a_profile_the_owner_lists_and_says_so_once_it_does() {
 
     let refused = Occurrence::Down(Down::Failed {
         tag: 5,
-        error: lh_session::protocol::WireError {
+        error: lh_client::protocol::WireError {
             code: "UnknownProfile".into(),
             summary: "UnknownProfile · profiles: sol, luna".into(),
             detail: Some("UnknownProfile\n  profiles: sol, luna".into()),
@@ -864,7 +864,7 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
     });
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             moving_shells: Some(vec!["shell".into(), "db".into()]),
             ..Default::default()
         },
@@ -919,7 +919,7 @@ fn a_shell_is_asked_for_by_name_with_where_it_runs() {
     // What the owner refuses is said: the shell is as it was.
     let refused = Occurrence::Down(Down::Failed {
         tag: 6,
-        error: lh_session::protocol::WireError {
+        error: lh_client::protocol::WireError {
             code: "ShellFailed".into(),
             summary: "ShellFailed · shell: db".into(),
             detail: Some("ShellFailed\n  shell: db".into()),
@@ -1085,7 +1085,7 @@ fn before_is_offered_only_where_the_app_holds_the_session_it_left() {
 /// what it does not state is unknown, and the command is offered.
 #[test]
 fn an_owner_that_does_not_state_a_fact_leaves_its_command_offered() {
-    let runtime: lh_session::protocol::Runtime = serde_json::from_value(serde_json::json!({
+    let runtime: lh_client::protocol::Runtime = serde_json::from_value(serde_json::json!({
         "can_continue": false,
         "can_compact": false,
         "defers_settings": false,
@@ -1152,7 +1152,7 @@ fn a_command_is_offered_once_the_session_states_what_it_acts_on() {
             retry: None,
             call: None,
         }),
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             can_continue: true,
             can_compact: true,
             can_warm: Some(true),
@@ -1184,7 +1184,7 @@ fn the_border_leaves_out_an_effort_that_cannot_change() {
     profiles(&mut app, vec![Offer::named("p")]);
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             efforts: Some(vec![Effort::High]),
             ..Default::default()
         },
@@ -1202,7 +1202,7 @@ fn the_border_leaves_out_an_effort_that_cannot_change() {
     profiles(&mut app, vec![Offer::named("p"), Offer::named("work")]);
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             efforts: Some(vec![Effort::Low, Effort::High]),
             ..Default::default()
         },
@@ -1256,7 +1256,7 @@ fn the_effort_the_session_runs_at_is_chosen_and_changes_nothing() {
     });
     states(
         &mut app,
-        lh_session::protocol::Runtime {
+        lh_client::protocol::Runtime {
             efforts: Some(vec![Effort::Low, Effort::High]),
             ..Default::default()
         },
@@ -1274,7 +1274,7 @@ fn the_effort_the_session_runs_at_is_chosen_and_changes_nothing() {
 /// change that takes the staged one back.
 #[test]
 fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
-    use lh_session::protocol::{PendingGlance, Runtime};
+    use lh_client::protocol::{PendingGlance, Runtime};
 
     let mut app = settled(Glance {
         profile: "p".into(),
@@ -1317,8 +1317,8 @@ fn an_effort_staged_for_the_next_request_is_what_a_choice_compares_with() {
 
 #[test]
 fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
+    use lh_client::protocol::Runtime;
     use lh_front::border::Part;
-    use lh_session::protocol::Runtime;
 
     // A border of the model alone has no part that says the effort.
     let mut origin = origin();
@@ -1349,8 +1349,8 @@ fn the_border_says_a_deferred_change_it_shows_and_no_notice_repeats_it() {
 }
 
 /// One bucket of what the stats rows are of, with what a test names.
-fn spent(key: &str, attempts: u64) -> lh_session::stats::StatsBucket {
-    lh_session::stats::StatsBucket {
+fn spent(key: &str, attempts: u64) -> lh_client::stats::StatsBucket {
+    lh_client::stats::StatsBucket {
         key: key.into(),
         attempts,
         ok_attempts: attempts,
@@ -1358,15 +1358,15 @@ fn spent(key: &str, attempts: u64) -> lh_session::stats::StatsBucket {
         prompt_tokens: 1_000_000,
         total_tokens: 1_010_000,
         cost: Some("$0.25".into()),
-        ..lh_session::stats::StatsBucket::default()
+        ..lh_client::stats::StatsBucket::default()
     }
 }
 
-fn spend_report(buckets: &[&str]) -> lh_session::stats::StatsReport {
+fn spend_report(buckets: &[&str]) -> lh_client::stats::StatsReport {
     let summary = spent("total", 3);
 
-    lh_session::stats::StatsReport {
-        group_by: lh_session::stats::GroupBy::Model,
+    lh_client::stats::StatsReport {
+        group_by: lh_client::stats::GroupBy::Model,
         range: Some("30d".into()),
         purpose: None,
         logs_scanned: 4,
@@ -1391,7 +1391,7 @@ fn stats_says_what_it_is_of_and_never_how_to_ask() {
 
 #[test]
 fn stats_rows_are_short_enough_to_keep_their_aside() {
-    let summary = lh_session::stats::StatsBucket {
+    let summary = lh_client::stats::StatsBucket {
         attempts: 108_844,
         ok_attempts: 106_000,
         failed_attempts: 2_844,
@@ -1408,10 +1408,10 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
         avg_decode_tok_s: Some(109.3),
         tool_calls: 144_610,
         tool_failures: 285,
-        ..lh_session::stats::StatsBucket::default()
+        ..lh_client::stats::StatsBucket::default()
     };
-    let report = lh_session::stats::StatsReport {
-        group_by: lh_session::stats::GroupBy::Model,
+    let report = lh_client::stats::StatsReport {
+        group_by: lh_client::stats::GroupBy::Model,
         range: None,
         purpose: None,
         logs_scanned: 1_711,
@@ -1457,7 +1457,7 @@ fn stats_rows_are_short_enough_to_keep_their_aside() {
 
 #[test]
 fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
-    let summary = lh_session::stats::StatsBucket {
+    let summary = lh_client::stats::StatsBucket {
         key: "total".into(),
         attempts: 10,
         ok_attempts: 10,
@@ -1470,10 +1470,10 @@ fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
         cache_saved: Some("$1.00".into()),
         estimated_cache_saved_usd: 0.5,
         estimated_cache_saved: Some("$0.50".into()),
-        ..lh_session::stats::StatsBucket::default()
+        ..lh_client::stats::StatsBucket::default()
     };
-    let report = lh_session::stats::StatsReport {
-        group_by: lh_session::stats::GroupBy::Model,
+    let report = lh_client::stats::StatsReport {
+        group_by: lh_client::stats::GroupBy::Model,
         range: None,
         purpose: None,
         logs_scanned: 1,
@@ -1507,7 +1507,7 @@ fn a_provider_the_file_no_longer_names_is_a_row_and_a_saving_says_its_class() {
 
 #[test]
 fn a_plan_row_says_what_it_used_and_never_a_dollar() {
-    let summary = lh_session::stats::StatsBucket {
+    let summary = lh_client::stats::StatsBucket {
         key: "total".into(),
         attempts: 1_350,
         ok_attempts: 1_350,
@@ -1517,10 +1517,10 @@ fn a_plan_row_says_what_it_used_and_never_a_dollar() {
         completion_tokens: 2_000_000,
         plan_attempts: 1_350,
         plan_tokens: 151_000_000,
-        ..lh_session::stats::StatsBucket::default()
+        ..lh_client::stats::StatsBucket::default()
     };
-    let report = lh_session::stats::StatsReport {
-        group_by: lh_session::stats::GroupBy::Model,
+    let report = lh_client::stats::StatsReport {
+        group_by: lh_client::stats::GroupBy::Model,
         range: None,
         purpose: None,
         logs_scanned: 12,
@@ -1672,8 +1672,8 @@ fn name_menu_is_single_line_while_explain_allows_newlines() {
 
 #[test]
 fn staged_mid_turn_settings_and_compact_appear_in_menus_and_border() {
+    use lh_client::protocol::{Glance, PendingGlance, Runtime};
     use lh_core::record::Switch;
-    use lh_session::protocol::{Glance, PendingGlance, Runtime};
 
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 110, 18).unwrap();
     app.open();
@@ -1929,7 +1929,7 @@ fn multiline_empty_list_menus_support_alt_enter_and_vertical_cursor_motion() {
 
 #[test]
 fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connection() {
-    use lh_session::protocol::Runtime;
+    use lh_client::protocol::Runtime;
 
     for (can_compact, defers_settings, expect_compact) in [
         (true, false, false),
@@ -1996,7 +1996,7 @@ fn compact_and_settings_notices_follow_authoritative_runtime_deferral_and_connec
 
 #[test]
 fn reverted_staged_effort_and_profile_do_not_show_next_marker() {
-    use lh_session::protocol::{PendingGlance, Runtime};
+    use lh_client::protocol::{PendingGlance, Runtime};
 
     let mut app = following();
     let glance = Glance {
@@ -2060,7 +2060,7 @@ fn reverted_staged_effort_and_profile_do_not_show_next_marker() {
 
 #[test]
 fn shell_menu_and_launch_follow_staged_profile_shells() {
-    use lh_session::protocol::{PendingGlance, Runtime};
+    use lh_client::protocol::{PendingGlance, Runtime};
 
     let mut app = following();
 
@@ -2196,9 +2196,9 @@ fn shell_menu_and_launch_follow_staged_profile_shells() {
 
 #[test]
 fn border_shows_settings_pending_for_unshown_staged_changes() {
+    use lh_client::protocol::{PendingGlance, Runtime};
     use lh_core::record::Switch;
     use lh_front::border::Part;
-    use lh_session::protocol::{PendingGlance, Runtime};
 
     let mut app = following();
     let mut old_shell = shell("shell", &["sh", "-c"]);

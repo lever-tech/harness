@@ -17,8 +17,8 @@ use crate::{
     outline::{Row, Shape},
     page,
 };
+use lh_client::record::Seq;
 use lh_front::Line;
-use lh_session::record::Seq;
 
 impl App {
     /// The lines of the session on screen, as a stage of the menu.

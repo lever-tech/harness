@@ -1,4 +1,9 @@
 //! Real configured actors and asynchronous child calls through the registry.
+use lh_client::{
+    protocol::{Down, Event, Glance},
+    record::{Outcome, Record},
+    roster::{Attention, Brief},
+};
 use lh_core::record::InputOrigin;
 use lh_daemon::{
     actor::Mail,
@@ -6,13 +11,8 @@ use lh_daemon::{
     sessions::{Host, LIVE_BUDGET, Options},
 };
 use lh_host::clock::Clock;
+use lh_session::machine::Input;
 use lh_session::machine::settings::SettingsChange;
-use lh_session::{
-    machine::Input,
-    protocol::{Down, Event, Glance},
-    record::{Outcome, Record},
-    roster::{Attention, Brief},
-};
 use lh_testkit::{
     Captured, Peer, body, chat, default_shell, events, merge_profile, profile, response, sh,
     shell_entry, tempdir, tool_call, tool_result, write,
@@ -1066,7 +1066,7 @@ fn oversized_child_answer_is_previewed_bounded_and_loads_exact_bytes() {
 
     let preview = completion["preview"].as_str().unwrap();
     assert!(preview.starts_with("MARK_START"), "{preview}");
-    assert!(preview.len() <= lh_session::record::PREVIEW_LIMIT);
+    assert!(preview.len() <= lh_client::record::PREVIEW_LIMIT);
     assert!(!preview.contains("MARK_MIDDLE"));
     assert!(!preview.contains("MARK_END"));
     assert!(!preview.contains('\u{FFFD}'));
@@ -1538,11 +1538,11 @@ fn two_child_completions_coalesce_into_one_digest_and_load_in_one_shell_read() {
     let root = tempdir();
     let alpha_answer = format!(
         "ALPHA_START{}ALPHA_TAIL",
-        "a".repeat(lh_session::record::PREVIEW_LIMIT + 100)
+        "a".repeat(lh_client::record::PREVIEW_LIMIT + 100)
     );
     let beta_answer = format!(
         "BETA_START{}BETA_TAIL",
-        "b".repeat(lh_session::record::PREVIEW_LIMIT + 100)
+        "b".repeat(lh_client::record::PREVIEW_LIMIT + 100)
     );
 
     let (alpha_started_tx, alpha_started) = mpsc::channel();
@@ -1668,7 +1668,7 @@ fn two_child_completions_coalesce_into_one_digest_and_load_in_one_shell_read() {
             .unwrap_or_else(|| panic!("a completion for {child}"));
         assert_eq!(record["bytes"], answer.len() as u64);
         assert!(record["preview"].as_str().unwrap().starts_with(seen));
-        assert!(record["preview"].as_str().unwrap().len() <= lh_session::record::PREVIEW_LIMIT);
+        assert!(record["preview"].as_str().unwrap().len() <= lh_client::record::PREVIEW_LIMIT);
         assert_eq!(object(root.path(), &record["value"]), *answer);
     }
 }
@@ -2427,7 +2427,7 @@ fn agent_send_forwards_attached_media_to_vision_child_and_refuses_text_only_chil
             grant: None,
         },
         load: Vec::new(),
-        attached: vec![lh_session::protocol::Attached {
+        attached: vec![lh_client::protocol::Attached {
             id: uploaded.id,
             name: uploaded.name,
         }],

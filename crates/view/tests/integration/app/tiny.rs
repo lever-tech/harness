@@ -3,10 +3,10 @@
 use super::sessions::{brief, known};
 use super::*;
 use crate::common::{call, started, user};
+use lh_client::protocol::CacheOutcome;
 use lh_core::time::Wall;
 use lh_core::{model::CacheTtl, tool::Builtin, usage::UsageTotal};
 use lh_front::{border::Part, keys::MouseKind, width::columns};
-use lh_session::protocol::CacheOutcome;
 use serde_json::json;
 
 /// The screen at `width` by `height`, a row an entry, without what trails.
@@ -404,7 +404,7 @@ fn a_session_nothing_happened_in_says_the_servers_it_holds_and_not_the_profiles_
 #[test]
 fn feedback_is_cut_on_the_border_and_the_phase_takes_its_side_back() {
     let mut app = following();
-    let error = lh_session::protocol::WireError {
+    let error = lh_client::protocol::WireError {
         code: "Error".into(),
         summary: "cannot do that here, it is too far".into(),
         detail: None,
@@ -1035,14 +1035,14 @@ fn the_border_says_why_the_cache_is_cold() {
 
 #[test]
 fn a_sessions_first_request_says_what_the_countdown_says() {
-    use lh_session::record::Record;
+    use lh_client::record::Record;
 
     // OpenAI's shape: a cache read counted, no write counted. The first
     // request of a session reads nothing because nothing is there yet, and lh
     // has no cache of its own to have seen go: the border keeps its countdown.
     let log = |read: u64| {
         let log: Vec<Record> = vec![
-            serde_json::from_value(json!({"type": "session", "version": lh_session::record::VERSION,
+            serde_json::from_value(json!({"type": "session", "version": lh_client::record::VERSION,
                 "shells": [{"name": "shell", "launcher": ["sh", "-c"]}],
                 "directory": "/", "created_ms": 1}))
             .unwrap(),

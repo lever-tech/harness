@@ -7,11 +7,10 @@
 //!
 //! A stop, a policy program that fails, or an approval nobody can give halts
 //! the reply: the calls not yet decided get `not_run` and no policy line.
-use super::{Effect, Interrupt, Job, Live, Machine, Now, Outside, Ruling, Stage, ToolRequest};
-use crate::{
-    fold::Meaning,
-    record::{Outcome, Record},
-};
+use super::{Effect, Interrupt, Job, Machine, Now, Outside, Ruling, Stage, ToolRequest};
+use crate::fold::Meaning;
+use lh_client::protocol::Live;
+use lh_client::record::{Outcome, Record};
 use lh_core::tool::Builtin;
 use lh_core::{
     conversation::{
@@ -77,8 +76,8 @@ impl Calls {
     }
 
     /// The same call, whole, for ancestors and watchers.
-    pub(super) fn waiting(&self, frozen: &Frozen, found: &Finding) -> crate::protocol::Asked {
-        crate::protocol::Asked {
+    pub(super) fn waiting(&self, frozen: &Frozen, found: &Finding) -> lh_client::protocol::Asked {
+        lh_client::protocol::Asked {
             call: self.calls[self.next].clone(),
             why: found.why.clone().unwrap_or_default(),
             loads: frozen.loads.clone(),

@@ -5,16 +5,16 @@ use super::{
     Invocation, Spec, groups, positionals,
     resolve::{self, Wanted},
 };
+use lh_client::{
+    protocol::{Down, Up},
+    record::Seq,
+    roster::{self, Attention, Brief},
+};
 use lh_core::error::{Error, Fact, Result};
 use lh_core::time::Wall;
 use lh_daemon::client::{self, Connection};
 use lh_front::{line::safe, width::columns};
 use lh_host::{clock::Clock, output, session::id};
-use lh_session::{
-    protocol::{Down, Up},
-    record::Seq,
-    roster::{self, Attention, Brief},
-};
 use serde_json::json;
 use std::{collections::BTreeMap, io::Write, sync::mpsc::Receiver, time::Duration};
 

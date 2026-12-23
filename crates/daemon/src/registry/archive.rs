@@ -8,10 +8,10 @@
 //! then removes it.
 use super::{Host, Registry, beside, unknown};
 use crate::actor::{Mail, Sink};
+use lh_client::protocol::Down;
 use lh_core::error::{Error, Fact, Result};
 use lh_host::file;
 use lh_host::session::id;
-use lh_session::protocol::Down;
 use std::{
     ffi::OsStr,
     fs,

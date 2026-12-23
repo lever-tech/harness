@@ -11,12 +11,12 @@ use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
 };
-use lh_core::tool::Builtin;
-use lh_session::{
-    client::{EventOutcome, PageOutcome, WantStep},
+use lh_client::{
+    mirror::{EventOutcome, PageOutcome, WantStep},
     protocol::{Down, Event, Loadable, Up},
     record::{Record, Seq},
 };
+use lh_core::tool::Builtin;
 use lh_view::{page, roster::label, withdrawn_own};
 use std::sync::Arc;
 

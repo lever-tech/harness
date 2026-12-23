@@ -1,13 +1,13 @@
 //! Supplied observation times drive the status surface, not clocks or history events.
 use super::common::*;
+use lh_client::{
+    history::{Called, Id, Part},
+    mirror::Mirror,
+    protocol::Event,
+};
 use lh_core::status::{Phase, Retry, Status};
 use lh_core::time::Wall;
 use lh_front::{Line, line::Style, width::columns};
-use lh_session::{
-    client::Mirror,
-    history::{Called, Id, Part},
-    protocol::Event,
-};
 use lh_view::{
     outline::Content,
     page::{

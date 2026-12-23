@@ -4,8 +4,8 @@
 //! (each with a client-local monotonic `slot`, never keyed solely by SHA-256 so
 //! duplicate picks can be detached independently), and prompt-in-flight
 //! attachment metadata so refused prompts restore their attachments in order.
+use lh_client::protocol::{Attached, Uploaded, UploadedKind};
 use lh_core::media::{FILES_LIMIT, Media};
-use lh_session::protocol::{Attached, Uploaded, UploadedKind};
 use std::collections::BTreeMap;
 
 /// An in-flight `Up::Upload` waiting for `Down::Uploaded` or `Down::Failed`.

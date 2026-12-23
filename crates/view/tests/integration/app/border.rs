@@ -9,10 +9,10 @@
 //! a test holds without locking the words.
 use super::sessions::{at, brief, known};
 use super::*;
+use lh_client::protocol::Runtime;
 use lh_core::time::Wall;
 use lh_core::usage::UsageTotal;
 use lh_front::line::Style;
-use lh_session::protocol::Runtime;
 use lh_view::page::Zoom;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -261,7 +261,7 @@ fn a_notice_takes_the_right_of_the_border_and_no_piece_of_the_left() {
     app.handle(
         Occurrence::Down(Down::Failed {
             tag: 99,
-            error: lh_session::protocol::WireError {
+            error: lh_client::protocol::WireError {
                 code: "Error".into(),
                 summary: "cannot do that".into(),
                 detail: None,
@@ -330,8 +330,8 @@ fn a_zoom_says_nothing_at_the_level_a_file_with_no_zoom_opens_at() {
 /// the border when it resets, sooner or later.
 #[test]
 fn a_miss_gives_up_the_minute_tick_and_not_the_plans() {
+    use lh_client::protocol::CacheOutcome;
     use lh_core::model::CacheTtl;
-    use lh_session::protocol::CacheOutcome;
 
     let mut app = app();
     let counted = json!({"prompt_tokens": 41_000, "completion_tokens": 1_400});

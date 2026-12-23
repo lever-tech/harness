@@ -6,17 +6,16 @@ use crate::{
     registry::{Host as RegistryHost, Start},
     workers,
 };
+use lh_client::{
+    protocol::{Loadable, Offer},
+    record::Record,
+};
 use lh_core::{
     error::{Error, Result},
     model::Effort,
 };
 use lh_host::{clock::Clock, config::Config};
-use lh_session::{
-    fold::State,
-    machine::Now,
-    protocol::{Loadable, Offer},
-    record::Record,
-};
+use lh_session::{fold::State, machine::Now};
 use std::{
     path::{Path, PathBuf},
     thread::JoinHandle,

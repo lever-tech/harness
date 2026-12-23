@@ -1,5 +1,10 @@
 //! The registry: first with sessions the test plays itself, so every report
 //! comes when the test says; then with real actors on their threads.
+use lh_client::{
+    protocol::{Down, Event, Glance, PARENT_CLIENT},
+    record::{Outcome, PREVIEW_LIMIT},
+    roster::{Attention, Brief, Ended},
+};
 use lh_core::{
     error::{Error, Result},
     record::{Dispatch, InputOrigin},
@@ -13,12 +18,7 @@ use lh_daemon::{
         agents::{Ask, Reply, Sent},
     },
 };
-use lh_session::{
-    machine::Input,
-    protocol::{Down, Event, Glance, PARENT_CLIENT},
-    record::{Outcome, PREVIEW_LIMIT},
-    roster::{Attention, Brief, Ended},
-};
+use lh_session::machine::Input;
 use std::{
     fs,
     sync::{
@@ -374,7 +374,7 @@ fn a_send_is_answered_by_the_child_or_for_it_when_it_is_gone() {
     let review = stage.child("review");
     for mail in stage.registry.host().mail[&review].try_iter() {
         if let Mail::Submit { mut taken, .. } = mail {
-            taken.send(Err(lh_session::protocol::WireError::from(
+            taken.send(Err(lh_client::protocol::WireError::from(
                 &lh_core::Error::new("NotStartable"),
             )));
         }
@@ -1108,8 +1108,8 @@ fn a_prompt_held_during_retirement_keeps_its_open_failure_reply() {
 
 #[test]
 fn watchers_receive_asked_approvals_in_arrival_order_on_change_and_watch() {
+    use lh_client::protocol::{Asked, LINE_LIMIT};
     use lh_core::conversation::Call;
-    use lh_session::protocol::{Asked, LINE_LIMIT};
 
     let mut stage = Stage::new(8);
     let (tx, rx) = channel();

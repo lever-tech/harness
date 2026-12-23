@@ -1,5 +1,9 @@
 //! Settings transitions use values, including the crash prefixes.
 use super::common::*;
+use lh_client::{
+    history::{History, Kind},
+    record::Record,
+};
 use lh_core::time::Wall;
 use lh_core::tool::Builtin;
 use lh_core::{
@@ -10,9 +14,7 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    history::{History, Kind},
     machine::{Effect, Input, Machine, settings::SettingsChange},
-    record::Record,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -372,7 +374,7 @@ fn an_idle_profile_installs_resolved_frame_and_policy_together() {
     assert!(!session.runs("c1"));
     assert_eq!(
         outcome(&session),
-        lh_session::record::Outcome::ApprovalRequired
+        lh_client::record::Outcome::ApprovalRequired
     );
 }
 

@@ -6,8 +6,8 @@
 //! applications send, and `load-buffer -w` is the path tmux still honors. tmux
 //! runs on this host, so that path is valid even when SSH variables are set.
 //! Local helpers run only outside SSH.
+use lh_client::protocol::UPLOAD_LIMIT;
 use lh_host::{cancel::Flag, clock::Clock};
-use lh_session::protocol::UPLOAD_LIMIT;
 use std::{
     env,
     ffi::OsString,

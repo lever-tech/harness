@@ -1,8 +1,8 @@
 //! Approvals from child agents appear in every ancestor's queue in arrival
 //! order, attributed by relative path, and answer back to the asking child.
 use super::*;
+use lh_client::protocol::Asked;
 use lh_core::conversation::Call;
-use lh_session::protocol::Asked;
 
 fn wide() -> App {
     let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 100, 18).unwrap();

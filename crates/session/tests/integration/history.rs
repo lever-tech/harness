@@ -1,15 +1,15 @@
 //! The tree a log folds to, from records written by hand: the fold checks
 //! nothing, so each test says exactly what it is about.
+use lh_client::{
+    history::{End, History, Id, Kind, Node, What},
+    record::{Done, Edit, EditKind, Entry, Outcome, Record, Source},
+};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::{Assistant, Call, Message, ToolResult},
     record::{Attempt, Purpose},
     status::Timing,
     usage::Usage,
-};
-use lh_session::{
-    history::{End, History, Id, Kind, Node, What},
-    record::{Done, Edit, EditKind, Entry, Outcome, Record, Source},
 };
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
@@ -701,12 +701,11 @@ fn a_state_between_points_stands_the_point_before_it() {
 
 mod mirror {
     use super::*;
-    use lh_core::status::{Phase, Status};
-    use lh_session::{
-        client::{Mirror, WantStep},
-        machine::{Delta, Live},
-        protocol::{Event, Glance, Question, Runtime, Up},
+    use lh_client::{
+        mirror::{Mirror, WantStep},
+        protocol::{Delta, Event, Glance, Live, Question, Runtime, Up},
     };
+    use lh_core::status::{Phase, Status};
 
     fn head(next: u64) -> Event {
         Event::Head {

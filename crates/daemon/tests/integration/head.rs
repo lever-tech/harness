@@ -2,6 +2,8 @@
 //! it: a client that subscribes and prompts at once -- as `lh run` does --
 //! reads records from the head on, and everything below it is never sent.
 use super::common::*;
+use lh_client::protocol::{Down, Event, Up, VERSION};
+use lh_client::record::Record;
 use lh_core::time::Moment;
 use lh_daemon::{
     connection::{Connection, House},
@@ -9,8 +11,6 @@ use lh_daemon::{
     registry::{Post, Registry},
 };
 use lh_host::clock::Clock;
-use lh_session::protocol::{Down, Event, Up, VERSION};
-use lh_session::record::Record;
 use std::{
     sync::mpsc::{Receiver, channel},
     thread,

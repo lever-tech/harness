@@ -1,6 +1,10 @@
 //! What the tests of the daemon share: a directory, a session's opening,
 //! and replies a model could give.
 
+use lh_client::{
+    protocol::Loadable,
+    record::{Record, VERSION},
+};
 use lh_core::{
     argv::{Argv, InputMode, Shell},
     conversation::{Assistant, Role},
@@ -18,8 +22,6 @@ use lh_daemon::{
 use lh_host::file::{Directory, Open};
 use lh_session::{
     machine::{Config, Exchange, Input, Job, Now, Request, Sent},
-    protocol::Loadable,
-    record::{Record, VERSION},
     retry::Budget,
 };
 use serde_json::{Value, json};

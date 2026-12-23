@@ -1,11 +1,11 @@
 //! The draft in the person's own editor: the one program lh starts for
 //! them on their terminal.
+use lh_client::record::{Entry, Source};
 use lh_core::{
     conversation::Message,
     error::{Error, Fact, Result},
 };
 use lh_host::{executor, file};
-use lh_session::record::{Entry, Source};
 use lh_terminal::Terminal;
 use std::{path::Path, process::Command};
 
@@ -77,7 +77,7 @@ fn edit_context_with(
     slots: &[(Source, Message)],
     mut open: impl FnMut(&str) -> Result<String>,
 ) -> Result<ContextEditOutcome> {
-    let initial = lh_session::edit::render(slots);
+    let initial = lh_client::edit::render(slots);
     let mut buffer = initial.clone();
 
     for _ in 0..MAX_EDIT_ATTEMPTS {
@@ -86,7 +86,7 @@ fn edit_context_with(
             return Ok(ContextEditOutcome::Cancelled);
         }
 
-        match lh_session::edit::parse(&edited, slots) {
+        match lh_client::edit::parse(&edited, slots) {
             Ok(parsed) => {
                 let summary = parsed.summary();
                 return match parsed.entries {
@@ -95,7 +95,7 @@ fn edit_context_with(
                 };
             }
             Err(err) => {
-                let rest = lh_session::edit::body(&edited)
+                let rest = lh_client::edit::body(&edited)
                     .unwrap_or_else(|| strip_leading_comments(&edited));
                 buffer = format!(
                     "# error: {err}
@@ -266,7 +266,7 @@ mod tests {
                     buf.starts_with("# error:"),
                     "expected error preamble: {buf}"
                 );
-                Ok(lh_session::edit::render(&slots).replace("world", "fixed"))
+                Ok(lh_client::edit::render(&slots).replace("world", "fixed"))
             }
         })
         .expect("recovered");

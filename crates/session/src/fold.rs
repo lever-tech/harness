@@ -9,8 +9,8 @@ mod chat;
 mod names;
 mod notes;
 
-use crate::input::{PENDING_LIMIT, valid_client};
-use crate::{
+use lh_client::input::{PENDING_LIMIT, valid_client};
+use lh_client::{
     protocol::Glance,
     record::{
         Accepted, Completion, Done, Edit, EditKind, Entry, Header, Outcome, Record, Seq, Source,

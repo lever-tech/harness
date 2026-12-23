@@ -31,13 +31,13 @@ use crate::{
     outline::{self, Block, Shape},
     page::lines::Lines,
 };
-use lh_core::{conversation::Role, status::Phase};
-use lh_session::{
-    client::Mirror,
+use lh_client::{
     history::{End, Id, Kind, Node, Part, Turn},
+    mirror::Mirror,
     protocol::Event,
     record::Record,
 };
+use lh_core::{conversation::Role, status::Phase};
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -699,12 +699,12 @@ fn stamp(node: &Node, fresh: &Fresh) -> u64 {
 mod tests {
     use super::*;
     use crate::page::lines::{Env, Lines};
+    use lh_client::{
+        protocol::Event as MachineEvent,
+        protocol::{Delta, Live},
+    };
     use lh_core::status::{Phase, Status};
     use lh_core::time::Wall;
-    use lh_session::{
-        machine::{Delta, Live},
-        protocol::Event as MachineEvent,
-    };
 
     /// A mirror whose reply is thinking `reasoning`, as the owner says.
     fn thinking(reasoning: &str) -> Mirror {

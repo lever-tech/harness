@@ -1,11 +1,13 @@
 //! Going back to an earlier context, and forward again.
 use super::common::*;
+use lh_client::{
+    history::History,
+    record::{Record, Seq, Source},
+};
 use lh_core::conversation::End;
 use lh_session::{
     fold::{Slot, State},
-    history::History,
     machine::{Effect, Input},
-    record::{Record, Seq, Source},
 };
 use std::sync::Arc;
 

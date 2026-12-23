@@ -1,6 +1,6 @@
 //! The real HTTP bridge, with a page only in builds that bundle one.
 use super::daemon::{self, Owner};
-use lh_session::protocol::VERSION;
+use lh_client::protocol::VERSION;
 use lh_testkit::{Peer, tempdir, write};
 use serde_json::{Value, json};
 use std::{

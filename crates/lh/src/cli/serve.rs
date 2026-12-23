@@ -22,13 +22,13 @@ mod prefs;
 mod qr;
 
 use super::{Invocation, grammar, launch, state_dir};
+use lh_client::protocol::Up;
 use lh_core::{
     error::{Error, Fact, Result},
     usage::Billings,
 };
 use lh_daemon::client::Launch;
 use lh_host::{clock::Clock, file};
-use lh_session::protocol::Up;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -869,8 +869,8 @@ impl Served {
     /// `GET {public}/api/stats`: aggregated token/cost/cache/latency analytics.
     fn stats(&self, request: &http::Request) -> Answered<'_> {
         let now = super::stats::now();
-        let parsed = (|| -> std::result::Result<(lh_session::stats::StatsFilter, bool), String> {
-            let mut filter = lh_session::stats::StatsFilter::default();
+        let parsed = (|| -> std::result::Result<(lh_client::stats::StatsFilter, bool), String> {
+            let mut filter = lh_client::stats::StatsFilter::default();
             let mut include_archived = true;
             if let Some(query) = &request.query {
                 for pair in query.split('&').filter(|part| !part.is_empty()) {
@@ -878,13 +878,13 @@ impl Served {
                     let v = http::percent(raw_v).unwrap_or_else(|| raw_v.to_owned());
                     match k {
                         "since" => {
-                            filter.since_ms = lh_session::stats::parse_time_bound(&v, now, false)?;
+                            filter.since_ms = lh_client::stats::parse_time_bound(&v, now, false)?;
                             filter.range = filter.since_ms.and(Some(v))
                         }
                         "until" => {
-                            filter.until_ms = lh_session::stats::parse_time_bound(&v, now, true)?
+                            filter.until_ms = lh_client::stats::parse_time_bound(&v, now, true)?
                         }
-                        "group_by" => filter.group_by = lh_session::stats::GroupBy::parse(&v)?,
+                        "group_by" => filter.group_by = lh_client::stats::GroupBy::parse(&v)?,
                         "purpose" if !v.is_empty() => {
                             filter.purpose = Some(super::stats::parse_purpose(&v)?)
                         }

@@ -23,11 +23,10 @@ pub mod settings;
 mod tools;
 mod warm;
 
-use crate::{
-    fold::State,
-    protocol::Runtime,
+use crate::{fold::State, retry::Budget};
+use lh_client::{
+    protocol::{Delta, Live, Runtime},
     record::{Accepted, Completion, Done, Outcome, Record, Seq},
-    retry::Budget,
 };
 use lh_core::tool::Timeout;
 use lh_core::{
@@ -49,7 +48,6 @@ use lh_core::{
     usage::Usage,
     value::{Load, Ref},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
 
@@ -177,7 +175,7 @@ pub enum Input {
     /// Replace the active context with manually edited entries, guarded by `base_seq`.
     Edit {
         base_seq: Seq,
-        entries: Vec<crate::record::Entry>,
+        entries: Vec<lh_client::record::Entry>,
     },
     /// A sender takes back the prompts of its own still waiting for a turn.
     /// One a turn already took is the session's to end, by [`Input::Stop`]:
@@ -223,15 +221,6 @@ pub enum Input {
     Tick,
     /// Whether the network is reachable, as `Probe` asked.
     Probed { online: bool },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "type", content = "text", rename_all = "snake_case")]
-pub enum Delta {
-    Reasoning(String),
-    Text(String),
-    /// A call's arguments grew; carries the tool name when first observed.
-    Call(Option<String>),
 }
 
 /// How one request ended, as its worker saw it.
@@ -374,22 +363,6 @@ pub struct AgentCall {
     pub agent_model: Option<String>,
     /// The session's sub-agent effort override.
     pub agent_effort: Option<Effort>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum Live {
-    Delta(Delta),
-    /// Output a broken reply showed is not kept: the retry starts over.
-    Dropped,
-    /// The user is asked about a call: which rule asks, and every input
-    /// the call would be given, frozen.
-    Asked {
-        call: String,
-        why: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        loads: Vec<Load>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -602,7 +575,7 @@ impl Machine {
     }
 
     /// The call waiting for approval, whole, for reports to watchers and ancestors.
-    pub fn waiting_approval(&self) -> Option<crate::protocol::Asked> {
+    pub fn waiting_approval(&self) -> Option<lh_client::protocol::Asked> {
         match &self.stage {
             Stage::Approval(reply, frozen, found) => Some(reply.waiting(frozen, found)),
             _ => None,

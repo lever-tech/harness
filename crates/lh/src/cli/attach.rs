@@ -9,6 +9,7 @@ use super::{
     resolve::{self, Wanted},
     setup,
 };
+use lh_client::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_core::time::Wall;
 use lh_core::{
     error::{Error, Fact, Result},
@@ -19,7 +20,6 @@ use lh_host::{
     clock::Clock,
     config::{Config, Looks, Paths},
 };
-use lh_session::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_terminal::{Input, Terminal};
 use lh_view::{
     app::{App, ClipboardOutcome, ContextEdit, Intent, LocalFile, Occurrence, Origin},
@@ -149,9 +149,9 @@ pub(super) fn next(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     let keymap = keymap(&looks)?;
     let mut connection = connect(invocation)?;
     let briefs = resolve::watch(&mut connection)?;
-    let chosen = lh_session::roster::list(&briefs, None)
+    let chosen = lh_client::roster::list(&briefs, None)
         .into_iter()
-        .find(|(_, brief)| brief.attention() < lh_session::roster::Attention::Running);
+        .find(|(_, brief)| brief.attention() < lh_client::roster::Attention::Running);
 
     match chosen {
         Some((_, brief)) => {
@@ -1164,20 +1164,20 @@ fn run_tui_stats(
     state: Option<&Path>,
     billings: &lh_core::usage::Billings,
     query: &str,
-) -> std::result::Result<lh_session::stats::StatsReport, String> {
+) -> std::result::Result<lh_client::stats::StatsReport, String> {
     let state = state.ok_or_else(|| "stats unavailable: no local state directory".to_owned())?;
     let now = super::stats::now();
-    let mut filter = lh_session::stats::StatsFilter {
-        since_ms: lh_session::stats::parse_time_bound("30d", now, false)?,
+    let mut filter = lh_client::stats::StatsFilter {
+        since_ms: lh_client::stats::parse_time_bound("30d", now, false)?,
         range: Some("30d".into()),
-        ..lh_session::stats::StatsFilter::default()
+        ..lh_client::stats::StatsFilter::default()
     };
     for token in query.split_whitespace() {
-        if let Ok(group) = lh_session::stats::GroupBy::parse(token) {
+        if let Ok(group) = lh_client::stats::GroupBy::parse(token) {
             filter.group_by = group;
         } else if let Ok(purpose) = super::stats::parse_purpose(token) {
             filter.purpose = Some(purpose);
-        } else if let Ok(bound) = lh_session::stats::parse_time_bound(token, now, false) {
+        } else if let Ok(bound) = lh_client::stats::parse_time_bound(token, now, false) {
             // The word the person typed is what the title says the range is.
             filter.range = bound.map(|_| token.to_owned());
             filter.since_ms = bound;
@@ -1192,8 +1192,8 @@ fn run_tui_stats(
 #[cfg(test)]
 mod tests {
     use super::{Owed, Sent, slept};
+    use lh_client::protocol::{Down, Event};
     use lh_core::time::Wall;
-    use lh_session::protocol::{Down, Event};
 
     #[test]
     fn a_result_owed_keeps_the_loop_awake_and_a_worker_that_never_answers_does_not() {

@@ -5,9 +5,9 @@
 //! them: a fact not yet stated — a session whose head has not arrived, a
 //! profile list not read — leaves the command offered as it always was.
 use crate::command::{Action, Command};
+use lh_client::{history::Kind, mirror::Mirror, protocol::Offer};
 use lh_core::model::Effort;
 use lh_core::tool::Builtin;
-use lh_session::{client::Mirror, history::Kind, protocol::Offer};
 use std::collections::BTreeMap;
 
 /// What a client knows of the session a command would act on. Every `None`

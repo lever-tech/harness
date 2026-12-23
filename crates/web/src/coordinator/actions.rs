@@ -7,12 +7,12 @@
 
 use super::{Connection, Coordinator, HOT_MIRRORS, HotMirror, commands::point_at};
 use crate::{action::ReviewWay, blocks, state::Refused};
-use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
-use lh_session::{
+use lh_client::{
     history::Part,
     protocol::{Loadable, Up, WireError},
     record::Seq,
 };
+use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_view::error_words;
 
 impl Coordinator {

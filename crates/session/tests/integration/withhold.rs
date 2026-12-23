@@ -3,6 +3,10 @@
 //! request that carried it is no proof that the file was why it was refused,
 //! so what the retry without it gets is what says so.
 use super::common::*;
+use lh_client::{
+    history::{History, Kind as Node},
+    record::{Done, Outcome, Record, Standing, Withheld},
+};
 use lh_core::time::Wall;
 use lh_core::{
     conversation::{Assistant, Call, End, Message, ToolMessage, ToolResult, User},
@@ -13,9 +17,7 @@ use lh_core::{
 };
 use lh_session::{
     fold::State,
-    history::{History, Kind as Node},
     machine::{Effect, Exchange, Input},
-    record::{Done, Outcome, Record, Standing, Withheld},
 };
 use std::sync::Arc;
 
@@ -669,7 +671,7 @@ fn history_says_which_files_were_withheld() {
     let history = History::of(0, &records);
     let mut found = Vec::new();
 
-    fn walk(nodes: &[lh_session::history::Node], found: &mut Vec<(String, Option<Standing>)>) {
+    fn walk(nodes: &[lh_client::history::Node], found: &mut Vec<(String, Option<Standing>)>) {
         for node in nodes {
             if let Node::Withheld(refused) = &node.kind {
                 found.push((

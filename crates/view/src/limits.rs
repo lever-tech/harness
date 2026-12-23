@@ -1,10 +1,10 @@
 //! A plan's rate windows as a border says them: `5h 37% · 7d 12%`, in the
 //! palette's voice, and nothing at all where no reading stands or every
 //! window it held has reset.
+use lh_client::mirror::Mirror;
 use lh_core::limits::Level;
 use lh_core::time::Wall;
 use lh_front::line::Style;
-use lh_session::client::Mirror;
 
 /// A plan's windows as a border says them, and how loud to say them.
 pub struct Plan {

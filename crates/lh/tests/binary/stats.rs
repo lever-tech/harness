@@ -2,6 +2,7 @@
 //! same figures in JSON, a line an attempt in JSONL, and a page too narrow to
 //! hold the table. The state is crafted, so what the numbers are is known
 //! before the binary is asked.
+use lh_client::record::{Header, Record, VERSION};
 use lh_core::time::Wall;
 use lh_core::{
     model::{CacheTtl, Wire},
@@ -9,7 +10,6 @@ use lh_core::{
     time::Stretch,
     usage::Usage,
 };
-use lh_session::record::{Header, Record, VERSION};
 use lh_testkit::{tempdir, write};
 use serde_json::{Value, json};
 use std::{

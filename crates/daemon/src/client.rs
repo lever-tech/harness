@@ -6,12 +6,12 @@
 //!
 //! Disable the default `server` feature to omit registry, actors and workers.
 use crate::transport::{LINE_LIMIT, RECORD_LIMIT, encode, read_line, read_line_checked};
+use lh_client::protocol::{Down, Greeting, Up, VERSION, valid_client};
 use lh_core::error::{Error, Fact, Result};
 use lh_host::{
     cancel, file,
     socket::{self, reader::Reader},
 };
-use lh_session::protocol::{Down, Greeting, Up, VERSION, valid_client};
 use std::{
     io::{BufReader, Write},
     net::Shutdown,
