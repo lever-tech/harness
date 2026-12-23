@@ -94,10 +94,10 @@ fn serve_confines_routes_and_joins_a_stream_to_the_daemon() {
         "/lh.js",
         "/lh.wasm",
         "/web.wasm",
-        "/web.mjs",
+        "/start.mjs",
         "/wrong/",
-        &format!("/{key}/lh.js"),
-        &format!("/{key}/lh.wasm"),
+        &format!("/{key}/web.mjs"),
+        &format!("/{key}/web.wasm"),
         &format!("/{key}/%2e%2e/web.wasm"),
         &format!("/{key}/up/a"),
     ] {
@@ -265,33 +265,33 @@ fn serve_pairs_a_device_by_a_code_and_keeps_its_grant_in_a_file() {
     ));
     assert!(prefs.starts_with("HTTP/1.1 200 OK\r\n"), "{prefs}");
     assert!(prefs.contains("application/json"), "{prefs}");
-    assert!(prefs.contains("\"title\":\"name\""), "{prefs}");
+    assert!(prefs.contains("\"theme\":\"system\""), "{prefs}");
 
     // A change is one, and is in the state directory after it.
-    let body = r#"{"set":{"ground":"clear"}}"#;
+    let body = r#"{"set":{"theme":"dark"}}"#;
     let changed = ask(&format!(
         "PUT /api/preferences HTTP/1.1\r\nhost: lh.example.test\r\ncookie: lh_device={cookie}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     ));
     assert!(changed.starts_with("HTTP/1.1 200 OK\r\n"), "{changed}");
-    assert!(changed.contains("\"ground\":\"clear\""), "{changed}");
+    assert!(changed.contains("\"theme\":\"dark\""), "{changed}");
 
     let saved = std::fs::read_to_string(root.path().join("daemon/web.json")).unwrap();
-    assert!(saved.contains("\"ground\":\"clear\""), "{saved}");
+    assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
 
     // The page's own module is served beside it, which is what a page that
     // imports it needs: an asset it names and the server does not have is a
     // page that does not boot.
     #[cfg(feature = "web")]
     {
-        let module = ask(&format!("GET /{key}/link.mjs HTTP/1.1\r\nhost: h\r\n\r\n"));
+        let module = ask(&format!("GET /{key}/start.mjs HTTP/1.1\r\nhost: h\r\n\r\n"));
 
         assert!(
             module
                 .starts_with("HTTP/1.1 200 OK\r\ncontent-type: text/javascript; charset=utf-8\r\n"),
             "{module}"
         );
-        assert!(module.contains("class Link"), "{module}");
+        assert!(module.contains("from './lh.js'"), "{module}");
     }
 
     // The key in the address goes on working beside a paired device, and the
@@ -300,7 +300,7 @@ fn serve_pairs_a_device_by_a_code_and_keeps_its_grant_in_a_file() {
         "GET /{key}/api/preferences HTTP/1.1\r\nhost: h\r\n\r\n"
     ));
     assert!(keyed.starts_with("HTTP/1.1 200 OK\r\n"), "{keyed}");
-    assert!(keyed.contains("\"ground\":\"clear\""), "{keyed}");
+    assert!(keyed.contains("\"theme\":\"dark\""), "{keyed}");
 
     // A device forgotten from outside is forgotten here: the file is read
     // again when it changes.

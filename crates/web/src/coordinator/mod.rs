@@ -133,12 +133,9 @@ struct Fresh {
     shells: BTreeMap<String, String>,
 }
 
-/// One exchange: what it came to, for a client in this process, and the same
-/// as the JSON a page reads, whose size is what bounded it.
-pub struct Exchange {
-    pub answer: Answer,
-    pub bytes: Vec<u8>,
-}
+/// The most one answer holds, counted as the JSON it would be, before blocks
+/// give way. A client draws what fits, and asks for the rest a page at a time.
+pub const ANSWER_MOST: usize = 2 * 1024 * 1024;
 
 /// One page's coordinator.
 pub struct Coordinator {
@@ -338,33 +335,23 @@ impl Coordinator {
         }
     }
 
-    /// Takes one framed input and answers what follows it: the lines to
-    /// send and the state to render, as UTF-8 JSON. `None` where the bytes
-    /// are not a known frame or page action. An unrecognized owner line
-    /// does not apply anything, but still returns the current state.
-    pub fn take(&mut self, input: &[u8]) -> Option<Exchange> {
-        let (frame, rest) = input.split_first()?;
-
-        match *frame {
-            b'!' => {
-                let action: Action = serde_json::from_slice(rest).ok()?;
-                Some(self.apply(action))
-            }
-            b'+' => Some(match serde_json::from_slice(trimmed(rest)) {
-                Ok(down) => self.receive(down, rest.len()),
-                Err(_) => {
-                    if self.connected && !matches!(self.hello, Hello::Else(_)) {
-                        self.tell_problem("the page could not read a line from the owner");
-                    }
-                    self.encode(Vec::new())
+    /// Takes one line of the owner's and answers what follows it: the lines
+    /// to send and the state to draw. One that is not known applies nothing,
+    /// and is still answered with the state there is.
+    pub fn take(&mut self, line: &[u8]) -> Answer {
+        match serde_json::from_slice(trimmed(line)) {
+            Ok(down) => self.receive(down, line.len()),
+            Err(_) => {
+                if self.connected && !matches!(self.hello, Hello::Else(_)) {
+                    self.tell_problem("the page could not read a line from the owner");
                 }
-            }),
-            _ => None,
+                self.answered(Vec::new())
+            }
         }
     }
 
-    /// Applies one decoded page action and returns the encoded JSON answer.
-    pub fn apply(&mut self, action: Action) -> Exchange {
+    /// Applies one action of the person's, or of the client itself.
+    pub fn apply(&mut self, action: Action) -> Answer {
         self.submitted = false;
         if action.is_intent() {
             self.notice = None;
@@ -431,7 +418,7 @@ impl Coordinator {
             Action::Run { name, arg } => self.run(&name, arg),
         }
         self.flow();
-        self.encode(Vec::new())
+        self.answered(Vec::new())
     }
 
     fn send(&mut self, up: Up) {

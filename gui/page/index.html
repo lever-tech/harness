@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="referrer" content="no-referrer">
+<title>lever harness</title>
+<!-- The manifest is fetched with the page's credential: a cookie admits this
+     page. -->
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="lh">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2016%2016'%20shape-rendering='crispEdges'%3E%3Crect%20width='16'%20height='16'%20fill='%23000'/%3E%3Cpath%20fill='%23fff'%20d='M7%205h1v1H7zM13%205h1v1h-1zM6%206h2v1H6zM12%206h2v1h-2zM5%207h3v1H5zM11%207h3v1h-3zM4%208h4v1H4zM10%208h4v1h-4zM3%209h5v1H3zM9%209h5v1H9zM2%2010h12v1H2z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="page.css">
+<!-- Both are asked for at once: the script would name the module only once it
+     had arrived itself. -->
+<link rel="modulepreload" href="lh.js">
+<link rel="preload" href="lh_bg.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">
+<script type="module" src="start.mjs"></script>
+</head>
+<body>
+<p id="status" role="status">loading</p>
+<noscript><p>lever harness needs JavaScript.</p></noscript>
+</body>
+</html>

@@ -403,12 +403,19 @@ pub(super) fn cached_asset(
     out: &mut impl Write,
     kind: &str,
     tag: &str,
+    packed: bool,
     extra: &str,
     body: &[u8],
 ) -> io::Result<()> {
+    let encoding = if packed {
+        "content-encoding: gzip\r\n"
+    } else {
+        ""
+    };
+
     write!(
         out,
-        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\ncache-control: private, no-cache\r\netag: {tag}\r\n{SECURITY}{ASSET_CSP}{extra}\r\n",
+        "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\n{encoding}content-length: {}\r\ncache-control: private, no-cache\r\netag: {tag}\r\n{SECURITY}{ASSET_CSP}{extra}\r\n",
         body.len(),
     )?;
     out.write_all(body)?;

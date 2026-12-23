@@ -54,10 +54,7 @@
           nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
-          preBuild = lib.optionalString (!doCheck) ''
-            sh scripts/web-wasm "$PWD/target"
-            export LH_WEB_WASM="$PWD/target/wasm32-unknown-unknown/release/lh_web.wasm"
-          '';
+          LH_WEB_DIR = lib.optionalString (!doCheck) "${page system}";
           # The page `man lh` reads is the one the binary prints, captured
           # while the build has it, so nothing in the tree is a second copy of
           # it. A build that cannot run its own binary, a cross build, installs
@@ -98,6 +95,34 @@
             installPhase = "touch $out";
           };
 
+      # What the graphical client is built from, so that a change elsewhere
+      # leaves its slow builds standing.
+      guiSource = lib: lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ./gui ];
+      };
+      guiLock = {
+        lockFile = ./gui/Cargo.lock;
+        # Rune is on no registry: its revision is in the lockfile.
+        allowBuiltinFetchGit = true;
+      };
+
+      # The page `lh serve` hands out: the graphical client, for a browser.
+      page = system:
+        let pkgs = pkgsFor system; in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "lh-page";
+          inherit version;
+          src = guiSource pkgs.lib;
+          cargoRoot = "gui";
+          cargoLock = guiLock;
+          nativeBuildInputs = [ pkgs.lld pkgs.wasm-bindgen-cli_0_2_129 pkgs.binaryen ];
+          doCheck = false;
+          buildPhase = "sh gui/build-page \"$out\"";
+          dontInstall = true;
+          dontFixup = true;
+        };
+
       # What the native client opens by name when it starts on Linux, and links
       # to nothing of: macOS has all of it in the system.
       drawing = pkgs: pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
@@ -116,14 +141,10 @@
         pkgs.rustPlatform.buildRustPackage {
           pname = "lh-desktop";
           inherit version;
-          src = ./.;
-          cargoRoot = "desktop";
-          buildAndTestSubdir = "desktop";
-          cargoLock = {
-            lockFile = ./desktop/Cargo.lock;
-            # Rune is on no registry: its revision is in the lockfile.
-            allowBuiltinFetchGit = true;
-          };
+          src = guiSource lib;
+          cargoRoot = "gui";
+          buildAndTestSubdir = "gui";
+          cargoLock = guiLock;
           nativeBuildInputs = [ pkgs.copyDesktopItems pkgs.makeWrapper pkgs.lld ];
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
@@ -139,7 +160,7 @@
             })
           ];
           postInstall = ''
-            install -Dm644 desktop/icons/icon.png \
+            install -Dm644 gui/icons/icon.png \
               $out/share/icons/hicolor/512x512/apps/tech.lever.harness.png
             wrapProgram $out/bin/lh-desktop \
               --set-default LH_BIN ${lh system false}/bin/lh ${lib.optionalString (drawn != [ ])
@@ -190,13 +211,14 @@
             CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-Z threads=4";
           };
 
-          # The native client, which is no member of the workspace:
+          # The graphical client, which is no member of the workspace:
           # `nix develop .#desktop -c cargo build --manifest-path
-          # desktop/Cargo.toml`. What it opens at run time is on
+          # gui/Cargo.toml`, and `gui/build-page DIR` for its page. What it opens at run time is on
           # `LD_LIBRARY_PATH`, so the binary the shell built starts from it.
           desktop = pkgs.mkShell {
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
+              pkgs.wasm-bindgen-cli_0_2_129 pkgs.binaryen
             ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
@@ -211,6 +233,7 @@
       packages = forAll (system: {
         default = lh system false;
         desktop = desktop system;
+        page = page system;
       });
 
       # Checks are derivations: content-hashed and cached in the store.
@@ -266,22 +289,26 @@
               timeout 60s python3 -B -m unittest discover -s . -p 'test_*.py'
               touch $out
             '';
-          web-js =
-            let
-              src = pkgs.lib.fileset.toSource {
-                root = ./.;
-                fileset = pkgs.lib.fileset.unions [
-                  ./crates/web/site
-                  ./crates/web/tests
-                ];
-              };
-            in
-            pkgs.runCommand "lh-web-js-check" {
-              nativeBuildInputs = [ pkgs.nodejs ];
-            } ''
-              node --test ${src}/crates/web/tests/*.test.mjs
-              touch $out
+          # The graphical client is its own Cargo workspace: its lints and its
+          # tests, on a window of no screen.
+          gui = pkgs.rustPlatform.buildRustPackage {
+            pname = "lh-gui-check";
+            inherit version;
+            src = guiSource pkgs.lib;
+            cargoRoot = "gui";
+            cargoLock = guiLock;
+            nativeBuildInputs = [ pkgs.lld pkgs.clippy pkgs.rustfmt ];
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+            doCheck = false;
+            buildPhase = ''
+              cd gui
+              cargo fmt -- --check
+              cargo clippy --offline --locked --all-targets -- -D warnings
+              cargo test --offline --locked
             '';
+            installPhase = "touch $out";
+          };
         });
     };
 }

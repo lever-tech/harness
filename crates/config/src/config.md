@@ -863,9 +863,9 @@ Program Resume Protocol, OSC 7577, and only to a terminal that gave lh an
 `OSC7577_TOKEN`. lh takes that token out of its environment as it starts, so
 nothing it runs has it. `notify: false` leaves both on; `report: []` is none.
 
-The web page asks your browser first: `notifications` in its palette turns them
-on, and afterwards chooses `all`, `needed` (a question or a failure) or `off`
-for every device of the server. A browser rings only while the page is open,
+The web page asks your browser as you send your first prompt. `notify` in its
+palette chooses `all`, `needed` (a question or a failure) or `off` for every
+device of the server. A browser rings only while the page is open,
 and only on an `https` address or on this machine.
 
 `keys` binds a key sequence to a command of the terminal client, both text:

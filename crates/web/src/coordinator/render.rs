@@ -7,9 +7,8 @@
 //! when an answer is too large, oldest first, so that what is happening now
 //! is what a page is told.
 
-use super::{Asking, Connection, Coordinator, Exchange, notice::trimmed};
+use super::{ANSWER_MOST, Asking, Connection, Coordinator, notice::trimmed};
 use crate::{
-    abi::ANSWER_MOST,
     blocks::{BLOCKS_MOST, name, project},
     state::{
         Answer, AttachmentOut, BlockOut, FileOut, LimitsOut, PendingOut, PhaseOut, QuestionOut,
@@ -40,6 +39,29 @@ pub(super) struct PendingAsk<'a> {
     why: &'a str,
     loads: &'a [Load],
     from: Option<&'a str>,
+}
+
+/// The bytes `value` takes as JSON, counted and not kept.
+fn size(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count(0);
+    // What cannot be written has no size that fits.
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 impl Coordinator {
@@ -687,10 +709,10 @@ impl Coordinator {
         self.notices_dirty = false;
     }
 
-    /// This exchange, as JSON, within [`ANSWER_MOST`]: the blocks are what
+    /// What this exchange came to, within [`ANSWER_MOST`]: the blocks are what
     /// gives way, oldest first, so that what is happening now is what a page
     /// is told. Unchanged heavy sections are omitted.
-    pub(super) fn encode(&mut self, recorded: Vec<(String, String)>) -> Exchange {
+    pub(super) fn answered(&mut self, recorded: Vec<(String, String)>) -> Answer {
         self.reconcile_review();
 
         let up = self.drain();
@@ -734,26 +756,20 @@ impl Coordinator {
             let cut = self.current().is_some_and(|hot| hot.projection_cut);
             let end = self.cached_end();
             let mut answer = answer(self.state(None, question, cut, end));
-            let Ok(mut bytes) = serde_json::to_vec(&answer) else {
-                return Exchange {
-                    answer,
-                    bytes: b"{}".to_vec(),
-                };
-            };
-            if bytes.len() > ANSWER_MOST {
+
+            if size(&answer) > ANSWER_MOST {
                 self.shed(&mut answer);
-                bytes = serde_json::to_vec(&answer).unwrap_or_default();
             }
             self.clear_dirty();
-            return Exchange { answer, bytes };
+            return answer;
         }
 
         let asked = match &question {
-            Some(question) => serde_json::to_vec(question).map_or(0, |bytes| bytes.len()),
+            Some(question) => size(question),
             None => 2,
         };
         let bare = answer(self.state(Some(Vec::new()), None, false, None));
-        let base = serde_json::to_vec(&bare).map_or(ANSWER_MOST, |bytes| bytes.len());
+        let base = size(&bare);
 
         let mut budget = ANSWER_MOST
             .saturating_sub(base)
@@ -770,13 +786,7 @@ impl Coordinator {
             let end = self.shown_end(&blocks);
             let state = self.state(Some(blocks), question.clone(), cut, end.clone());
             let mut answer = answer(state);
-            let Ok(bytes) = serde_json::to_vec(&answer) else {
-                return Exchange {
-                    answer,
-                    bytes: b"{}".to_vec(),
-                };
-            };
-            let fits = bytes.len() <= ANSWER_MOST;
+            let fits = size(&answer) <= ANSWER_MOST;
 
             if fits || budget == 0 {
                 if let Some(hot) = self.current_mut() {
@@ -786,7 +796,7 @@ impl Coordinator {
                 self.clear_dirty();
             }
             if fits {
-                return Exchange { answer, bytes };
+                return answer;
             }
             if budget == 0 {
                 // Keep the exchange itself (including a prompt or refusal),
@@ -800,9 +810,7 @@ impl Coordinator {
                 state.seen_block = None;
                 state.seen_due = None;
 
-                let bytes = serde_json::to_vec(&answer).unwrap_or_default();
-
-                return Exchange { answer, bytes };
+                return answer;
             }
             budget /= 2;
         }

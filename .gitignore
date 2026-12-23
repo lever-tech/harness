@@ -15,4 +15,4 @@
 __pycache__/
 
 # The native client is its own Cargo workspace, with its own `target/`.
-/desktop/target/
+/gui/target/

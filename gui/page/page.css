@@ -1,0 +1,108 @@
+/* What is seen before the first frame, and nothing after it: Rune draws the
+   rest. */
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: pinch-zoom;
+  background: light-dark(#ffffff, #000000);
+  color: light-dark(#000000, #ffffff);
+}
+
+#status, noscript {
+  font: 14px system-ui, sans-serif;
+  padding: 24px;
+}
+
+#status {
+  /* A page that comes from the browser's own store shows no word of it. */
+  animation: late 0s 400ms both;
+}
+
+@keyframes late {
+  from { visibility: hidden; }
+  to { visibility: visible; }
+}
+
+/* The sheets Rune writes into the page, which the page's policy does not take:
+   it takes no style but a file's. They are `PAGE_CSS`, `AUTO_TEXTBOX_CSS` and
+   the selection's of its `platform/web/bridge.js`, and move with its revision.
+   They hide what it lays over the canvas for a screen reader, and show which
+   of it a keyboard is on. */
+[data-rune-a11y] :focus-visible {
+  outline: 2px solid var(--rune-focus,Highlight);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+[data-rune-a11y] ::selection {
+  background: var(--rune-selection,rgba(80,150,255,.35));
+  color: transparent;
+}
+
+[data-rune-a11y] a,
+[data-rune-a11y] button {
+  color: transparent;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[data-rune-a11y] [data-rune-scroll-x]::-webkit-scrollbar {
+  display: none;
+}
+
+[data-rune-a11y] input,
+[data-rune-a11y] textarea {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  caret-color: transparent !important;
+}
+
+[data-rune-a11y] input::placeholder,
+[data-rune-a11y] textarea::placeholder {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  opacity: 0 !important;
+}
+
+[data-rune-a11y] input::-webkit-input-placeholder,
+[data-rune-a11y] textarea::-webkit-input-placeholder {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  opacity: 0 !important;
+}
+
+[data-rune-a11y] input::selection,
+[data-rune-a11y] textarea::selection {
+  background: transparent;
+  color: transparent;
+}
+
+[data-rune-a11y] input[type="search"]::-webkit-search-cancel-button,
+[data-rune-a11y] input[type="search"]::-webkit-search-decoration,
+[data-rune-a11y] input[type="search"]::-webkit-search-results-button,
+[data-rune-a11y] input[type="search"]::-webkit-search-results-decoration {
+  display: none !important;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+[data-rune-a11y] input::-ms-clear {
+  display: none !important;
+}
+
+[data-rune-a11y] input::-ms-reveal {
+  display: none !important;
+}
+
+[data-rune-a11y] input::-webkit-credentials-auto-fill-button {
+  display: none !important;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+[data-rune-selection]::selection {
+  background: transparent;
+  color: transparent;
+}

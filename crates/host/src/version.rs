@@ -142,21 +142,21 @@ mod tests {
     use super::*;
 
     /// The repository states its version once, in the workspace it builds
-    /// from: the desktop, which is no member of that workspace and carries its
+    /// from: the graphical client, which is no member of that workspace and carries its
     /// own graph, states the same number rather than one of its own. Its
-    /// manifest is read here and not included, so nothing of the desktop's is
+    /// manifest is read here and not included, so nothing of that client's is
     /// this crate's to compile.
     #[test]
-    fn the_desktop_states_the_version_the_workspace_does() {
-        let desktop = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop");
+    fn the_graphical_client_states_the_version_the_workspace_does() {
+        let gui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gui");
         let version = env!("CARGO_PKG_VERSION");
 
-        let package = read(&desktop.join("Cargo.toml"));
+        let package = read(&gui.join("Cargo.toml"));
         assert_eq!(
             package_version(&package).as_deref(),
             Some(version),
             "{}",
-            desktop.join("Cargo.toml").display()
+            gui.join("Cargo.toml").display()
         );
     }
 

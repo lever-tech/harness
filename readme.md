@@ -6,10 +6,10 @@ _A lean, fast, customizable agent harness_
 
 ## Features
 
-- **Shared daemon:** attach terminal, web, and native desktop clients to the same live sessions; a phone uses the web page.
+- **Shared daemon:** attach terminal, desktop, browser, and phone clients to the same live sessions.
 - **Three tool primitives:** local/remote shells, native stdio/HTTP MCP, and sub-agents.
 - **Out-of-context piping:** chain tool calls with `store` and `load` so large outputs never bloat context.
-- **Self-hosted web & mobile:** `lh serve` embeds the WASM UI and pairs phones over QR/link.
+- **Self-hosted web & mobile:** `lh serve` hands out the desktop client as a page and pairs phones over QR/link.
 - **Live control:** steer mid-stream, queue follow-ups, and approve tool calls from any attached client.
 - **Explicit boundaries:** per-command policies and scoped mounts gate what the model can read or run.
 - **Immutable logs:** append-only history with effect boundaries. Branch, rewind, edit, or compact any turn.
@@ -18,8 +18,10 @@ _A lean, fast, customizable agent harness_
 
 ## Desktop
 
-`nix run .#desktop` opens the native client, drawn by
-[Rune](https://github.com/anomalyco/rune). `~/.config/lh/desktop.json` may set:
+`nix run .#desktop` opens the graphical client in a window, drawn by
+[Rune](https://github.com/anomalyco/rune). `lh serve` hands out the same client
+as a page, whose `theme` and `notify` are in its palette. The window's are in
+`~/.config/lh/desktop.json`, which may set:
 
 - `width`, `height`: the window's size.
 - `theme`: `system`, `dark` or `light`.

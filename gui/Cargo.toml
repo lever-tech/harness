@@ -1,0 +1,66 @@
+[package]
+name = "lh-desktop"
+# The workspace's version: a test of `lh-host` holds the two together.
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The graphical client: a window on the desktop and a page in the browser, on the sessions the lh daemon owns"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/lever-tech/harness"
+
+# Its own workspace root: what draws a window is a graph none of the crates
+# needs, and it is not built, locked or linted with them.
+[workspace]
+
+[dependencies]
+lh-client = { path = "../crates/client" }
+lh-core = { path = "../crates/core" }
+lh-web = { path = "../crates/web" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Every crate of Rune's shares one revision, or cargo builds it twice. What is
+# asked for here is what a browser gets: its default features need what Safari
+# and Firefox do not have.
+rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", default-features = false, features = ["a11y-tree", "cpu-boot", "partial-damage", "retained-paint", "text-edit", "web-browser", "woff2"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a", default-features = false, features = ["markdown", "syntax", "shell-layout"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc = "0.2"
+rune = { git = "https://github.com/anomalyco/rune", rev = "6e57ad774e94b3409cd24ba138678b43e7e9ff5a" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+# The version of the `wasm-bindgen` that nixpkgs has, which must be the same.
+wasm-bindgen = "=0.2.129"
+web-sys = { version = "0.3", features = [
+  "AbortController", "AbortSignal", "Crypto", "Document", "Element", "Headers",
+  "HtmlAnchorElement", "HtmlElement", "ReadableStream",
+  "ReadableStreamDefaultReader", "ReferrerPolicy", "RequestCache",
+  "RequestCredentials", "RequestInit", "RequestRedirect", "Response",
+  "Storage", "Window",
+] }
+
+# The page's module: what a phone downloads.
+[profile.release]
+strip = "symbols"
+
+[profile.page]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

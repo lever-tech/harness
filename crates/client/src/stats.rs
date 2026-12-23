@@ -132,7 +132,7 @@ pub struct AttemptRow {
 }
 
 /// Aggregated metrics for either the overall summary or one grouped bucket.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct StatsBucket {
     pub key: String,
     /// Logs with an attempt in this bucket.
@@ -228,7 +228,7 @@ pub struct StatsBucket {
 }
 
 /// Complete analytics report shared across CLI, Web, and TUI.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct StatsReport {
     pub group_by: GroupBy,
     /// The range asked for, as it was given; None is all time.

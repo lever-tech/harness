@@ -1,0 +1,29 @@
+#!/bin/sh
+# Builds the page into the directory `$1`: every file a server hands out, at
+# the path it is asked for. One that ends in `.gz` is handed out unpacked.
+#
+# It is what `LH_WEB_DIR` names when `lh` is built with its `web` feature.
+set -eu
+out=$(mkdir -p "$1" && cd "$1" && pwd)
+cd "$(dirname "$0")"
+
+# The native build's flags are for another linker.
+unset CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTFLAGS
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=$(command -v wasm-ld) \
+    cargo build --locked --profile page --target wasm32-unknown-unknown
+
+rm -rf "${out:?}"/*
+wasm-bindgen --target web --no-typescript --out-name lh --out-dir "$out" \
+    "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/page/lh-desktop.wasm"
+# Named one by one: given all it knows, it writes what no browser reads yet.
+wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
+    --enable-sign-ext --enable-reference-types -o "$out/small.wasm" "$out/lh_bg.wasm"
+mv "$out/small.wasm" "$out/lh_bg.wasm"
+gzip -9n "$out/lh_bg.wasm" "$out/lh.js"
+cp -R page/. "$out"
+
+# The highlighter is a module of its own, which the page asks for when there is
+# code to colour.
+rune=$(cargo metadata --locked --format-version 1 |
+    tr ',' '\n' | sed -n 's/^"manifest_path":"\(.*rune-highlights[^/]*\)\/Cargo.toml"$/\1/p')
+gzip -9nc "$rune/vendor/highlights.wasm" >"$out/highlights.wasm.gz"

@@ -34,7 +34,9 @@
 
 - There is no CI: these checks are the only ones, and whoever makes the change runs them.
 - While editing: `nix develop -c cargo clippy --offline --locked --workspace --all-targets -- -D warnings` and `nix develop -c cargo test --offline --locked --workspace`.
-- Before a change lands on `main`: `nix flake check` passes, whole. It adds formatting, the browser build, the JS and Python tests, and a sandbox with none of this machine's programs. A test that fails once in many runs is a failure to explain, never one to run again.
-- The native client is its own Cargo workspace, outside that gate. A change under `desktop/`, or to a crate it uses (`client`, `core`, `web`), also passes, in `nix develop .#desktop`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, both with `--locked --manifest-path desktop/Cargo.toml`.
+- Before a change lands on `main`: `nix flake check` passes, whole. It adds formatting, the graphical client's lints and tests, the page's build, the Python tests, and a sandbox with none of this machine's programs. A test that fails once in many runs is a failure to explain, never one to run again.
+- The graphical client, `gui/`, is one program for the window and for the page `lh serve` hands out, and its own Cargo workspace. What a window and a browser do each in their own way is in `platform.rs` and `link/`; nothing else asks which it is. While editing it, or a crate it uses (`client`, `core`, `web`), run in `nix develop .#desktop`: `cargo clippy --all-targets -- -D warnings` and `cargo test`, both with `--locked --manifest-path gui/Cargo.toml`.
+- A page is built by `gui/build-page DIR`, and `LH_WEB_DIR=DIR cargo build -p lh --features web` puts it in `lh`. A release build of it takes minutes. No test runs it in a browser: a change to `platform.rs`, `link/` or `gui/page/` is tried in one by hand.
+- A new revision of Rune: change it in every line of `gui/Cargo.toml` at once, then compare `gui/page/page.css` with the sheets it names, and the `wasm-bindgen` version with the one nixpkgs has.
 - The flake reads only git-tracked files: `git add -N` every new file before a `nix build` or `nix run`, or the build the owner runs (`nix run .# -- serve`) fails while yours passed.
 - Search with `rg`: it skips `target/` and what `.gitignore` names, where `grep -r` walks every build artifact.

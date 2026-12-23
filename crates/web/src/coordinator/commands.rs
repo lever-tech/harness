@@ -69,14 +69,8 @@ fn offered(command: &Command) -> bool {
         )
 }
 
-/// The palette's commands as `[name, about]` pairs, the same for every page.
-pub(crate) fn commands() -> Vec<u8> {
-    let offered: Vec<_> = listed().collect();
-
-    serde_json::to_vec(&offered).unwrap_or_default()
-}
-
-/// The same pairs as values, for a client in this process.
+/// The palette's commands as their name and what they do, the same for every
+/// client.
 pub fn listed() -> impl Iterator<Item = (&'static str, &'static str)> {
     COMMANDS
         .iter()
@@ -85,7 +79,7 @@ pub fn listed() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 impl Coordinator {
-    /// The palette commands that cannot act now, exactly as [`commands`]
+    /// The palette commands that cannot act now, exactly as [`listed`]
     /// names them: for the session shown, or for the one the next send makes
     /// where none is shown. What is not known yet is not named: the page
     /// offers it as it always did.

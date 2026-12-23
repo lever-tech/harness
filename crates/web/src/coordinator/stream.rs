@@ -6,7 +6,8 @@
 //! between recent sessions is instant; only the shown session drives
 //! pagination and DOM block transitions.
 
-use super::{Connection, Coordinator, Exchange, Hello, actions::page_at, commands::GOING_BACK};
+use super::{Connection, Coordinator, Hello, actions::page_at, commands::GOING_BACK};
+use crate::state::Answer;
 use crate::{
     blocks::name,
     state::{ConflictOut, DraftOut, Returned},
@@ -22,17 +23,17 @@ use std::sync::Arc;
 
 impl Coordinator {
     /// Takes one line of the owner's.
-    pub(super) fn receive(&mut self, down: Down, wire_bytes: usize) -> Exchange {
+    pub(super) fn receive(&mut self, down: Down, wire_bytes: usize) -> Answer {
         self.submitted = false;
 
         // Nothing of the owner's is applied outside a connection this page
         // opened: the tail of a stream that went is not news.
         if !self.connected {
-            return self.encode(Vec::new());
+            return self.answered(Vec::new());
         }
 
         if self.hello != Hello::Spoken && !matches!(down, Down::Hello { .. }) {
-            return self.encode(Vec::new());
+            return self.answered(Vec::new());
         }
         let mut recorded = Vec::new();
         match down {
@@ -144,7 +145,7 @@ impl Coordinator {
             }
         }
         self.flow();
-        self.encode(recorded)
+        self.answered(recorded)
     }
 
     /// Takes what happened in a hot session. Background hot mirrors stay in

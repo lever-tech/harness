@@ -15,7 +15,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-/// The most the file is read as: five settings, and a person's own edit.
+/// The most the file is read as: two settings, and a person's own edit.
 pub(super) const LIMIT: usize = 4 * 1024;
 
 /// The most a request changing them is.
@@ -33,28 +33,10 @@ pub(super) struct Setting {
 /// Every setting there is, and the whole of what the page may change.
 pub(super) const SCHEMA: &[Setting] = &[
     Setting {
-        key: "title",
-        about: "how a session is called in the list",
-        values: &["name", "id", "opening"],
-        default: "name",
-    },
-    Setting {
         key: "theme",
         about: "the colours, or the system's",
         values: &["system", "light", "dark"],
         default: "system",
-    },
-    Setting {
-        key: "ground",
-        about: "whether panes are painted or only ruled",
-        values: &["solid", "clear"],
-        default: "solid",
-    },
-    Setting {
-        key: "layout",
-        about: "whether the panes are bento or one ground",
-        values: &["compact", "bento"],
-        default: "compact",
     },
     Setting {
         key: "notify",
@@ -424,31 +406,25 @@ mod tests {
         let read: Value = serde_json::from_str(&document).unwrap();
 
         assert_eq!(read["rev"], 0);
-        assert_eq!(value(&document, "title"), "name");
         assert_eq!(value(&document, "theme"), "system");
-        assert_eq!(value(&document, "ground"), "solid");
-        assert_eq!(value(&document, "layout"), "compact");
+        assert_eq!(value(&document, "notify"), "all");
         assert!(read.get("broken").is_none());
 
         let schema = read["schema"].as_array().unwrap();
 
         assert_eq!(schema.len(), SCHEMA.len());
-        assert_eq!(schema[0]["key"], "title");
-        assert_eq!(schema[0]["default"], "name");
-        assert_eq!(schema[0]["values"][2], "opening");
+        assert_eq!(schema[0]["key"], "theme");
+        assert_eq!(schema[0]["default"], "system");
+        assert_eq!(schema[0]["values"][2], "dark");
     }
 
     #[test]
     fn a_change_is_written_down_and_read_again_by_another_server() {
         let dir = tempdir();
         let prefs = Prefs::in_state(dir.path());
-        let saved = body_of(
-            prefs.change(br#"{"set":{"ground":"clear","title":"opening","layout":"bento"}}"#),
-        );
+        let saved = body_of(prefs.change(br#"{"set":{"notify":"needed"}}"#));
 
-        assert_eq!(value(&saved, "ground"), "clear");
-        assert_eq!(value(&saved, "title"), "opening");
-        assert_eq!(value(&saved, "layout"), "bento");
+        assert_eq!(value(&saved, "notify"), "needed");
 
         // The revision moved, and the file holds what differs and nothing
         // more.
@@ -460,15 +436,13 @@ mod tests {
         let kept: Value = serde_json::from_str(&text).unwrap();
 
         assert_eq!(kept["rev"], 1);
-        assert_eq!(kept["values"]["ground"], "clear");
-        assert_eq!(kept["values"]["layout"], "bento");
+        assert_eq!(kept["values"]["notify"], "needed");
         assert!(kept["values"].get("theme").is_none(), "{text}");
 
         // Another server of the same directory, and a page that asks again.
         let again = Prefs::in_state(dir.path());
 
-        assert_eq!(value(&again.document(), "ground"), "clear");
-        assert_eq!(value(&again.document(), "layout"), "bento");
+        assert_eq!(value(&again.document(), "notify"), "needed");
     }
 
     #[test]
@@ -495,7 +469,7 @@ mod tests {
         assert_eq!(status, "400 Bad Request");
         assert_eq!(
             why,
-            "unknown field `theme_x`; allowed fields: title, theme, ground, layout, notify"
+            "unknown field `theme_x`; allowed fields: theme, notify"
         );
 
         let (status, why) = refused(prefs.change(br#"{"set":{"theme":"sepia"}}"#));
@@ -506,10 +480,7 @@ mod tests {
         let (status, why) = refused(prefs.change(br#"{"clear":["rail"]}"#));
 
         assert_eq!(status, "400 Bad Request");
-        assert!(
-            why.contains("allowed fields: title, theme, ground, layout, notify"),
-            "{why}"
-        );
+        assert!(why.contains("allowed fields: theme, notify"), "{why}");
 
         let (status, _) = refused(prefs.change(br#"{"set":{"theme":"dark"},"extra":1}"#));
 
@@ -522,24 +493,24 @@ mod tests {
         let dir = tempdir();
         let prefs = Prefs::in_state(dir.path());
 
-        body_of(prefs.change(br#"{"set":{"ground":"clear"}}"#));
+        body_of(prefs.change(br#"{"set":{"notify":"off"}}"#));
 
         // Setting a value back to its default is the same as clearing it:
         // the file holds only what a person meant.
-        let saved = body_of(prefs.change(br#"{"set":{"ground":"solid"}}"#));
+        let saved = body_of(prefs.change(br#"{"set":{"notify":"all"}}"#));
 
-        assert_eq!(value(&saved, "ground"), "solid");
+        assert_eq!(value(&saved, "notify"), "all");
 
         let text = std::fs::read_to_string(dir.path().join("web.json")).unwrap();
 
-        assert!(!text.contains("ground"), "{text}");
+        assert!(!text.contains("notify"), "{text}");
 
         body_of(prefs.change(br#"{"set":{"theme":"dark"}}"#));
 
         let saved = body_of(prefs.change(br#"{"clear":["theme"]}"#));
 
         assert_eq!(value(&saved, "theme"), "system");
-        assert_eq!(value(&saved, "title"), "name");
+        assert_eq!(value(&saved, "notify"), "all");
     }
 
     #[test]
@@ -590,13 +561,13 @@ mod tests {
 
         std::fs::write(
             dir.path().join("web.json"),
-            "{\"rev\":4,\"values\":{\"title\":\"name\"}}",
+            "{\"rev\":4,\"values\":{\"notify\":\"all\"}}",
         )
         .unwrap();
 
         let document = prefs.document();
 
-        assert_eq!(value(&document, "title"), "name");
+        assert_eq!(value(&document, "notify"), "all");
         assert_eq!(serde_json::from_str::<Value>(&document).unwrap()["rev"], 4);
     }
 }

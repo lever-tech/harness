@@ -1942,9 +1942,11 @@ mod tests {
     #[cfg(feature = "web")]
     #[test]
     fn a_bundled_font_is_served_whole_with_the_type_and_the_policy_to_load_it() {
-        let (_, kind, bytes) = assets::BUNDLED
+        let assets::Asset {
+            kind, body: bytes, ..
+        } = assets::BUNDLED
             .iter()
-            .find(|(name, _, _)| *name == "/fonts/Inter.woff2")
+            .find(|asset| asset.path == "/fonts/Inter.woff2")
             .expect("the bundled font");
 
         assert_eq!(*kind, "font/woff2");
@@ -2093,8 +2095,8 @@ mod tests {
         // these files but a get or a head.
         let mine = [
             ("GET /", ""),
-            ("GET /?new", ""),
-            ("GET /web.mjs", ""),
+            ("GET /lh.js", ""),
+            ("GET /lh_bg.wasm", ""),
             ("GET /api/preferences", ""),
             ("PUT /manifest.webmanifest", "Content-Length: 0\r\n"),
             ("POST /icons/icon-192.png", "Content-Length: 0\r\n"),
@@ -2225,7 +2227,7 @@ mod tests {
             told(
                 &served,
                 &format!(
-                    "GET /tokens.css HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer {token}\r\n\r\n"
+                    "GET /page.css HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer {token}\r\n\r\n"
                 )
             )
             .starts_with("HTTP/1.1 401 ")
@@ -2505,7 +2507,7 @@ mod tests {
                 answer.starts_with("HTTP/1.1 200 OK\r\n"),
                 "{path}: {answer}"
             );
-            assert!(answer.contains("\"title\":\"name\""), "{path}: {answer}");
+            assert!(answer.contains("\"notify\":\"all\""), "{path}: {answer}");
             assert!(answer.contains("\"values\""), "{path}: {answer}");
         }
 
@@ -2526,12 +2528,12 @@ mod tests {
 
         let saved = put(
             "Content-Type: application/json\r\n",
-            "{\"set\":{\"ground\":\"clear\"}}",
+            "{\"set\":{\"notify\":\"off\"}}",
         );
 
         assert!(saved.starts_with("HTTP/1.1 200 OK\r\n"), "{saved}");
-        assert!(saved.contains("\"ground\":\"clear\""), "{saved}");
-        assert!(get("/api/preferences").contains("\"ground\":\"clear\""));
+        assert!(saved.contains("\"notify\":\"off\""), "{saved}");
+        assert!(get("/api/preferences").contains("\"notify\":\"off\""));
 
         // A change made against another writing of the settings is refused
         // with the one there is.

@@ -1,11 +1,10 @@
 //! Fixtures: one page and one owner, with no socket, no clock and no
 //! provider.
 //!
-//! The page is driven as a browser drives it — a room, the bytes, the take,
-//! the answer's length and JSON — and the owner is driven as the stream
-//! delivers it: whole lines of the protocol, built by the protocol's own
+//! The page is driven by its actions, written as JSON, and read as the JSON
+//! its answer would be; the owner is driven as the stream delivers it: whole lines of the protocol, built by the protocol's own
 //! types, so that a fixture cannot drift from what `lh serve` writes.
-use crate::abi::{Engine, ROOM_MOST};
+use crate::coordinator::{ANSWER_MOST, Coordinator, commands::listed};
 use lh_client::{
     protocol::{Down, Event, Glance, Live, Offer, Uploaded, UploadedKind, VERSION},
     record::{Accepted, Record, Seq},
@@ -29,57 +28,40 @@ const CLIENT: &str = "0123456789abcdef";
 /// The session the fixtures follow.
 const SESSION: &str = "root01";
 
-/// A page, driven through the room and the take as a browser is.
+/// A page, with what it answers read as JSON.
 struct Page {
-    engine: Engine,
+    core: Coordinator,
 }
 
 impl Page {
     fn new() -> Self {
         Self {
-            engine: Engine::new(),
+            core: Coordinator::new(),
         }
     }
 
     /// A page whose hot mirrors share `pool_bytes`.
     fn with_pool_bytes(pool_bytes: usize) -> Self {
         Self {
-            engine: Engine::with_pool_bytes(pool_bytes),
+            core: Coordinator::with_pool_bytes(pool_bytes),
         }
-    }
-
-    /// One framed input, written into the room and taken: the answer's JSON.
-    fn exchange(&mut self, framed: &[u8]) -> Option<Value> {
-        let len = u32::try_from(framed.len()).expect("a length");
-        let room = self.engine.room(len)?;
-        room.copy_from_slice(framed);
-
-        let answer = self.engine.take(len)?;
-        let size = u32::from_le_bytes(answer[..4].try_into().expect("four bytes"));
-
-        assert_eq!(
-            usize::try_from(size).expect("a size"),
-            answer.len() - 4,
-            "the length is the answer's"
-        );
-
-        serde_json::from_slice(&answer[4..]).ok()
     }
 
     /// One action of the page's.
     fn act(&mut self, action: Value) -> Value {
-        let mut framed = b"!".to_vec();
-        framed.extend_from_slice(action.to_string().as_bytes());
+        let action = serde_json::from_value(action).expect("an action");
 
-        self.exchange(&framed).expect("an action is taken")
+        serde_json::to_value(self.core.apply(action)).expect("JSON")
     }
 
     /// One line of the owner's.
     fn down(&mut self, down: &Down) -> Value {
-        let mut framed = b"+".to_vec();
-        framed.extend_from_slice(serde_json::to_string(down).expect("a line").as_bytes());
+        self.line(serde_json::to_string(down).expect("a line").as_bytes())
+    }
 
-        self.exchange(&framed).expect("a line is taken")
+    /// One line of the owner's, as it came.
+    fn line(&mut self, line: &[u8]) -> Value {
+        serde_json::to_value(self.core.take(line)).expect("JSON")
     }
 }
 
@@ -462,13 +444,9 @@ fn online() -> Page {
     page
 }
 
-/// One action of the page's, exactly as the page writes it: the bytes a
-/// browser sends.
+/// One action of the page's, as text a test can write whole.
 fn raw(page: &mut Page, action: &str) -> Value {
-    let mut framed = b"!".to_vec();
-    framed.extend_from_slice(action.as_bytes());
-
-    page.exchange(&framed).expect("an action is taken")
+    page.act(serde_json::from_str(action).expect("JSON"))
 }
 
 /// The owner asks whether `call` may run in `session`.
@@ -1786,69 +1764,12 @@ fn a_window_past_its_bound_keeps_its_records_and_stops_reading_back() {
 }
 
 #[test]
-fn the_room_and_the_take_refuse_what_is_not_one_input() {
-    let mut engine = Engine::new();
-
-    assert!(engine.room(0).is_none(), "nothing is not a room");
-    assert!(
-        engine.room(ROOM_MOST + 1).is_none(),
-        "past what a line may be"
-    );
-    assert!(
-        engine.room(ROOM_MOST).is_some(),
-        "the bound itself is a room"
-    );
-    assert!(
-        engine.take(ROOM_MOST).is_none(),
-        "a room of nothing but zeroes is no input"
-    );
-    assert!(engine.take(ROOM_MOST).is_none(), "a room is taken once");
-
-    // The room given is the room taken, and it is taken all the same.
-    let room = engine.room(4).expect("a room");
-    room.copy_from_slice(b"!{}x");
-    assert!(engine.take(3).is_none(), "a length that is not the room's");
-    assert!(engine.take(4).is_none(), "the room was taken with it");
-
-    let unknown = b"*lost";
-    let room = engine.room(unknown.len() as u32).expect("a room");
-    room.copy_from_slice(unknown);
-    assert!(engine.take(unknown.len() as u32).is_none(), "no frame");
-
-    let not_json = b"!{\"type\":";
-    let room = engine.room(not_json.len() as u32).expect("a room");
-    room.copy_from_slice(not_json);
-    assert!(engine.take(not_json.len() as u32).is_none(), "unread JSON");
-
-    // An action of a later version is no action of this one.
-    let later = b"!{\"type\":\"fold\",\"block\":\"x\"}";
-    let room = engine.room(later.len() as u32).expect("a room");
-    room.copy_from_slice(later);
-    assert!(
-        engine.take(later.len() as u32).is_none(),
-        "an action nobody asked for"
-    );
-
-    // What is taken is answered, with its length before it.
-    let lost = b"!{\"type\":\"lost\"}";
-    let room = engine.room(lost.len() as u32).expect("a room");
-    room.copy_from_slice(lost);
-    let answer = engine.take(lost.len() as u32).expect("an answer");
-    let size = u32::from_le_bytes(answer[..4].try_into().expect("four bytes"));
-    assert_eq!(usize::try_from(size).expect("a size"), answer.len() - 4);
-
-    let state: Value = serde_json::from_slice(&answer[4..]).expect("JSON");
-    assert_eq!(state["state"]["connection"], "offline");
-    assert_eq!(state["reconnect"], json!(true));
-}
-
-#[test]
 fn an_unrecognized_owner_line_leaves_the_page_and_prompt_intact() {
     let mut page = page([]);
     let sent = page.act(json!({"type": "send", "session": SESSION, "text": "held"}));
     assert!(sent["submitted"].as_bool().unwrap());
 
-    let answer = page.exchange(br#"+{"type":"new_event"}"#).unwrap();
+    let answer = page.line(br#"{"type":"new_event"}"#);
     assert_eq!(answer["up"], json!([]));
     assert_eq!(answer["state"]["connection"], "online");
     assert_eq!(answer["state"]["selected"], SESSION);
@@ -1863,11 +1784,10 @@ fn a_line_may_arrive_with_the_line_feed_of_its_framing() {
     page.act(json!({"type": "connect", "client": CLIENT}));
 
     // A line of the owner's may arrive with the line feed its framing left.
-    let mut framed = b"+".to_vec();
-    framed.extend_from_slice(serde_json::to_string(&hello()).expect("a line").as_bytes());
+    let mut framed = serde_json::to_vec(&hello()).expect("a line");
     framed.extend_from_slice(b"\r\n");
 
-    let answer = page.exchange(&framed).expect("a line is taken");
+    let answer = page.line(&framed);
     assert_eq!(
         sent(&answer, "watch").len(),
         1,
@@ -1883,7 +1803,7 @@ fn a_whole_draft_that_expands_in_json_still_fits_one_answer() {
     let answer = page.act(json!({"type": "send", "session": SESSION, "text": text}));
     assert_eq!(answer["submitted"], true);
     assert_eq!(sent(&answer, "prompt")[0]["text"], text);
-    assert!(serde_json::to_vec(&answer).unwrap().len() <= crate::abi::ANSWER_MOST);
+    assert!(serde_json::to_vec(&answer).unwrap().len() <= ANSWER_MOST);
 }
 
 /// One block of an answer, by the name of the record that made it.
@@ -2866,9 +2786,8 @@ fn a_palette_command_runs_by_name_on_the_session_shown() {
 
 #[test]
 fn the_clipboard_and_the_editor_are_the_terminals_and_are_not_offered() {
-    let offered: Vec<(String, String)> =
-        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
-    let names: Vec<&str> = offered.iter().map(|(name, _)| name.as_str()).collect();
+    let offered: Vec<_> = listed().collect();
+    let names: Vec<&str> = offered.iter().map(|(name, _)| *name).collect();
 
     assert!(!names.contains(&"copy"), "{names:?}");
     assert!(!names.contains(&"read"), "{names:?}");
@@ -2879,24 +2798,22 @@ fn the_clipboard_and_the_editor_are_the_terminals_and_are_not_offered() {
 /// palette lists no command that picks one.
 #[test]
 fn the_palette_lists_no_load_command() {
-    let offered: Vec<(String, String)> =
-        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+    let offered: Vec<_> = listed().collect();
 
     assert!(
-        !offered.iter().any(|(name, _)| name == "load"),
+        !offered.iter().any(|(name, _)| *name == "load"),
         "{offered:?}"
     );
 }
 
 #[test]
 fn every_offered_command_does_something_when_given_nothing() {
-    let offered: Vec<(String, String)> =
-        serde_json::from_slice(&crate::coordinator::commands::commands()).unwrap();
+    let offered: Vec<_> = listed().collect();
 
     for (name, _) in offered {
         let mut page = Page::new();
         reach_head(&mut page, Glance::default(), None);
-        let answer = run(&mut page, &name, None);
+        let answer = run(&mut page, name, None);
 
         let told = !notice_of(&answer).is_empty() || answer.get("ask").is_some();
         let moved = answer["state"]["selected"] != SESSION;
@@ -6717,7 +6634,7 @@ fn a_notice_never_grows_the_answer_past_its_bound() {
     let kept = said["state"]["notices"].as_array().expect("the log");
     assert_eq!(kept.len(), 20, "what is kept is bounded, not what is said");
     assert!(
-        serde_json::to_string(&said).expect("JSON").len() <= crate::abi::ANSWER_MOST,
+        serde_json::to_string(&said).expect("JSON").len() <= ANSWER_MOST,
         "the log is small enough to go in every answer"
     );
 }
@@ -6787,7 +6704,7 @@ fn a_name_a_page_gives_is_not_an_answer_no_page_can_be_told() {
     }
 
     assert!(
-        serde_json::to_string(&last).expect("JSON").len() <= crate::abi::ANSWER_MOST,
+        serde_json::to_string(&last).expect("JSON").len() <= ANSWER_MOST,
         "the log of the longest words there can be still fits one answer"
     );
 }
