@@ -97,19 +97,67 @@
             buildPhase = command;
             installPhase = "touch $out";
           };
+
+      # What the native client opens by name when it starts on Linux, and links
+      # to nothing of: macOS has all of it in the system.
+      drawing = pkgs: pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
+        fontconfig freetype libxkbcommon vulkan-loader wayland
+        libx11 libxcb
+      ]);
+
+      # The native client: `nix run .#desktop`. It carries the `lh` of the same
+      # commit beside it, since the two speak one version of the protocol.
+      desktop = system:
+        let
+          pkgs = pkgsFor system;
+          inherit (pkgs) lib;
+          drawn = drawing pkgs;
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "lh-desktop";
+          inherit version;
+          src = ./.;
+          cargoRoot = "desktop";
+          buildAndTestSubdir = "desktop";
+          cargoLock = {
+            lockFile = ./desktop/Cargo.lock;
+            # Rune is on no registry: its revision is in the lockfile.
+            allowBuiltinFetchGit = true;
+          };
+          nativeBuildInputs = [ pkgs.copyDesktopItems pkgs.makeWrapper pkgs.lld ];
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
+          # The entry a launcher shows, named as the app names itself to the
+          # notification server, which finds the icon by it.
+          desktopItems = [
+            (pkgs.makeDesktopItem {
+              name = "tech.lever.harness";
+              desktopName = "Lever Harness";
+              exec = "lh-desktop";
+              icon = "tech.lever.harness";
+              categories = [ "Development" ];
+            })
+          ];
+          postInstall = ''
+            install -Dm644 desktop/icons/icon.png \
+              $out/share/icons/hicolor/512x512/apps/tech.lever.harness.png
+            wrapProgram $out/bin/lh-desktop \
+              --set-default LH_BIN ${lh system false}/bin/lh ${lib.optionalString (drawn != [ ])
+                "--prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath drawn}"}
+          '';
+          meta = {
+            description = "Lever Harness — the native client";
+            homepage = "https://github.com/lever-tech/harness";
+            license = with lib.licenses; [ mit asl20 ];
+            mainProgram = "lh-desktop";
+          };
+        };
     in {
       devShells = forAll (system:
         let
           pkgs = pkgsFor system;
           inherit (pkgs) lib;
-          # The platform libraries Tauri's `wry` draws through on Linux: the
-          # app links them, and their `.pc` files are what its build scripts
-          # ask `pkg-config` for. macOS draws through the system's `WKWebView`
-          # and needs none of them. Nothing of the workspace's own graph does.
-          gui = lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
-            webkitgtk_4_1 libsoup_3 gtk3 librsvg openssl
-            glib cairo pango gdk-pixbuf atk
-          ]);
+          drawn = drawing pkgs;
         in {
           default = pkgs.mkShell {
             # Each worktree builds in its own `target/`, cargo's default, so
@@ -142,21 +190,18 @@
             CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS = "-Z threads=4";
           };
 
-          # The desktop wrapper, which is no member of the workspace:
-          # `nix develop .#desktop -c cargo build
-          # --manifest-path desktop/src-tauri/Cargo.toml`. The libraries are
-          # carried twice on purpose: once for `pkg-config` at build time, and
-          # once on `LD_LIBRARY_PATH` so the binary the shell built starts from
-          # the same shell.
+          # The native client, which is no member of the workspace:
+          # `nix develop .#desktop -c cargo build --manifest-path
+          # desktop/Cargo.toml`. What it opens at run time is on
+          # `LD_LIBRARY_PATH`, so the binary the shell built starts from it.
           desktop = pkgs.mkShell {
             packages = [
               pkgs.rustc pkgs.cargo pkgs.rustfmt pkgs.clippy pkgs.lld
-            ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ] ++ gui;
+            ];
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
             shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              export PKG_CONFIG_PATH="${lib.makeSearchPathOutput "dev" "lib/pkgconfig" gui}:''${PKG_CONFIG_PATH:-}"
-              export LD_LIBRARY_PATH="${lib.makeLibraryPath gui}:''${LD_LIBRARY_PATH:-}"
+              export LD_LIBRARY_PATH="${lib.makeLibraryPath drawn}:''${LD_LIBRARY_PATH:-}"
             '';
           };
         });
@@ -165,6 +210,7 @@
       # it.
       packages = forAll (system: {
         default = lh system false;
+        desktop = desktop system;
       });
 
       # Checks are derivations: content-hashed and cached in the store.

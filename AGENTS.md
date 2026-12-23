@@ -35,6 +35,6 @@
 - There is no CI: these checks are the only ones, and whoever makes the change runs them.
 - While editing: `nix develop -c cargo clippy --offline --locked --workspace --all-targets -- -D warnings` and `nix develop -c cargo test --offline --locked --workspace`.
 - Before a change lands on `main`: `nix flake check` passes, whole. It adds formatting, the browser build, the JS and Python tests, and a sandbox with none of this machine's programs. A test that fails once in many runs is a failure to explain, never one to run again.
-- The desktop app is outside that gate: a change under `desktop/` also builds with `nix develop .#desktop -c cargo build --manifest-path desktop/src-tauri/Cargo.toml`.
+- The native client is its own Cargo workspace, outside that gate. A change under `desktop/`, or to a crate it uses (`client`, `core`, `web`), also passes, in `nix develop .#desktop`, `cargo clippy --all-targets -- -D warnings` and `cargo test`, both with `--locked --manifest-path desktop/Cargo.toml`.
 - The flake reads only git-tracked files: `git add -N` every new file before a `nix build` or `nix run`, or the build the owner runs (`nix run .# -- serve`) fails while yours passed.
 - Search with `rg`: it skips `target/` and what `.gitignore` names, where `grep -r` walks every build artifact.

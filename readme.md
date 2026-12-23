@@ -6,7 +6,7 @@ _A lean, fast, customizable agent harness_
 
 ## Features
 
-- **Shared daemon:** attach terminal, web, desktop, and mobile clients to the same live sessions.
+- **Shared daemon:** attach terminal, web, and native desktop clients to the same live sessions; a phone uses the web page.
 - **Three tool primitives:** local/remote shells, native stdio/HTTP MCP, and sub-agents.
 - **Out-of-context piping:** chain tool calls with `store` and `load` so large outputs never bloat context.
 - **Self-hosted web & mobile:** `lh serve` embeds the WASM UI and pairs phones over QR/link.
@@ -15,6 +15,16 @@ _A lean, fast, customizable agent harness_
 - **Immutable logs:** append-only history with effect boundaries. Branch, rewind, edit, or compact any turn.
 
 <img src="assets/trust-surface.svg" alt="Production lines of code" width="100%">
+
+## Desktop
+
+`nix run .#desktop` opens the native client, drawn by
+[Rune](https://github.com/anomalyco/rune). `~/.config/lh/desktop.json` may set:
+
+- `width`, `height`: the window's size.
+- `theme`: `system`, `dark` or `light`.
+- `notify`: `all`, `needed` (questions and failures) or `off`.
+- `host`: a command that reaches a daemon elsewhere, as `lh --host` takes it.
 
 ## Orchestration
 

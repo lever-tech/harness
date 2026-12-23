@@ -14,10 +14,5 @@
 /.opencode/
 __pycache__/
 
-# The desktop wrapper's build products: the page `desktop/make-dist` assembles,
-# what the standalone Cargo project in `desktop/src-tauri` leaves behind, and
-# the ACL schemas its build script writes. Its `Cargo.lock` is not one of them:
-# an app's lockfile is what it ships with.
-/desktop/dist/
-/desktop/src-tauri/target/
-/desktop/src-tauri/gen/schemas/
+# The native client is its own Cargo workspace, with its own `target/`.
+/desktop/target/

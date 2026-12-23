@@ -143,13 +143,12 @@ mod tests {
 
     /// The repository states its version once, in the workspace it builds
     /// from: the desktop, which is no member of that workspace and carries its
-    /// own graph, states the same number rather than one of its own. Its files
-    /// are read here and not included, so nothing of the desktop's is this
-    /// crate's to compile.
+    /// own graph, states the same number rather than one of its own. Its
+    /// manifest is read here and not included, so nothing of the desktop's is
+    /// this crate's to compile.
     #[test]
     fn the_desktop_states_the_version_the_workspace_does() {
-        let desktop =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/src-tauri");
+        let desktop = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop");
         let version = env!("CARGO_PKG_VERSION");
 
         let package = read(&desktop.join("Cargo.toml"));
@@ -158,17 +157,6 @@ mod tests {
             Some(version),
             "{}",
             desktop.join("Cargo.toml").display()
-        );
-
-        let config = read(&desktop.join("tauri.conf.json"));
-        let config: serde_json::Value =
-            serde_json::from_str(&config).expect("the desktop's config is JSON");
-
-        assert_eq!(
-            config["version"].as_str(),
-            Some(version),
-            "{}",
-            desktop.join("tauri.conf.json").display()
         );
     }
 
