@@ -167,6 +167,11 @@ fn ensure_config(explicit: Option<&Path>) -> Result<()> {
     Err(missing_config(&path))
 }
 
+/// Whether an owner listens for the state in `state`.
+pub(super) fn owned(state: &Path) -> bool {
+    listening(&state.join(lh_daemon::socket::NAME))
+}
+
 /// Whether an owner listens at `socket`. The name alone proves nothing: an
 /// owner that was killed outright leaves it behind, and a connect to it is
 /// refused. A listener with no room is an owner too, though a connect is then
@@ -179,9 +184,9 @@ fn listening(socket: &Path) -> bool {
 }
 
 /// A missing default config is a setup step, not a typo: say how to make one.
-fn missing_config(path: &Path) -> Error {
+pub(super) fn missing_config(path: &Path) -> Error {
     Error::new("MissingConfiguration").with(Fact::Reason(format!(
-        "no configuration at {}: \"lh config default\" prints one to start from",
+        "no configuration at {}: run \"lh\" in a terminal to make one, or \"lh config default\" prints one to start from",
         lh_host::error::home(path)
     )))
 }

@@ -761,6 +761,44 @@ fn footer_outcomes_and_unpriced_usage() {
     }
 }
 
+/// A failed turn's footer gives the reason beside the error's name when it is
+/// short and one line, and the name alone when it is not.
+#[test]
+fn a_failed_footer_says_a_short_reason() {
+    let key = Key::Footer(Id {
+        seq: 0,
+        part: Part::Turn,
+    });
+    let fits = "r".repeat(120);
+    let over = "r".repeat(121);
+
+    for (detail, said) in [
+        (
+            "KeyFailed: X is not set · exit: 1".to_owned(),
+            "KeyFailed: X is not set".to_owned(),
+        ),
+        (format!("KeyFailed: {fits}"), format!("KeyFailed: {fits}")),
+        (format!("KeyFailed: {over}"), "KeyFailed".into()),
+        ("KeyFailed: one\ntwo".into(), "KeyFailed".into()),
+        ("exit: 1".into(), "KeyFailed".into()),
+    ] {
+        let mirror = mirror(vec![
+            started(1),
+            json!({"type": "done", "turn": 1, "outcome": "failed",
+                "failure": {"error": "KeyFailed", "detail": detail},
+                "timing": {"total_ms": 0, "ended_unix_ms": 0, "by_phase": {}}}),
+        ]);
+        let env = Env::default();
+        let lines = Lines::new(&mirror, &env);
+
+        let footer = words(lines.head(&key, 200, true)).concat();
+        assert!(
+            footer.starts_with(&format!("failed: {said} · 0s")),
+            "{footer}"
+        );
+    }
+}
+
 /// Live reasoning, markdown and queued prompts borrow the mirror's current values.
 #[test]
 fn live_and_queued() {

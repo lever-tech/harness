@@ -116,7 +116,7 @@ fn the_default_is_a_config_that_runs_as_written() {
     std::fs::write(&path, DEFAULT).unwrap();
     let cfg = Config::load(&path, None, None).unwrap();
     assert_eq!(cfg.name, "claude");
-    assert_eq!(cfg.profiles, ["claude", "openrouter"]);
+    assert_eq!(cfg.profiles, ["claude", "openrouter", "chatgpt"]);
     assert_eq!(cfg.prompts.instructions, INSTRUCTIONS);
     assert_eq!(
         cfg.profile.shells,

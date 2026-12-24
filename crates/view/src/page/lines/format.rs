@@ -6,6 +6,7 @@ use lh_client::{
 };
 use lh_core::{
     media::Media,
+    record::Failure,
     usage::{Billing, Rate},
 };
 use lh_front::{
@@ -411,6 +412,27 @@ pub(super) fn refused(refused: &Refused) -> String {
     )
 }
 
+const UNKNOWN: &str = "UnknownError";
+
+/// The longest reason a footer says beside an error's name, in bytes.
+const REASON_LIMIT: usize = 120;
+
+/// What failed: the error's name, with its reason where that is short. The
+/// rest of the detail, and a longer reason, are the ledger's.
+fn cause(failure: &Failure) -> &str {
+    let error = failure.error.as_deref().unwrap_or(UNKNOWN);
+    let detail = failure.detail.as_deref().unwrap_or_default();
+    let head = detail.split(" · ").next().unwrap_or_default();
+    let reason = head
+        .strip_prefix(error)
+        .and_then(|rest| rest.strip_prefix(": "));
+
+    match reason {
+        Some(reason) if reason.len() <= REASON_LIMIT && !reason.contains('\n') => head,
+        _ => error,
+    }
+}
+
 /// The turn's end in one line: its outcome, its recorded total, the local
 /// time it ended and the usage known of it. None until the turn has ended.
 pub(super) fn footer_line(turn: &Turn, billing: Billing, env: &Env) -> Option<(String, Style)> {
@@ -423,11 +445,8 @@ pub(super) fn footer_line(turn: &Turn, billing: Billing, env: &Env) -> Option<(S
         Outcome::Cancelled => parts.push("cancelled".into()),
         Outcome::ApprovalRequired => parts.push("approval required".into()),
         Outcome::Failed => {
-            let error = done
-                .failure
-                .as_ref()
-                .and_then(|failure| failure.error.as_deref());
-            parts.push(format!("failed: {}", error.unwrap_or("UnknownError")));
+            let failure = done.failure.as_ref();
+            parts.push(format!("failed: {}", failure.map_or(UNKNOWN, cause)));
         }
     }
 

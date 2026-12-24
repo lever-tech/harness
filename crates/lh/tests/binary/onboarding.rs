@@ -137,7 +137,7 @@ fn a_run_without_a_configuration_says_how_to_make_one_and_makes_nothing() {
     assert_eq!(text(&refused), "");
     assert_eq!(
         error(&refused),
-        "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n"
+        "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh\" in a terminal to make one, or \"lh config default\" prints one to start from\n"
     );
     // No daemon was started, so no state directory was made to hold a
     // session that would have been empty.
@@ -182,7 +182,7 @@ fn a_prompt_is_free_text_even_when_it_begins_with_two_dashes() {
     assert_eq!(text(&refused), "");
     assert_eq!(
         error(&refused),
-        "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n"
+        "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh\" in a terminal to make one, or \"lh config default\" prints one to start from\n"
     );
     assert!(!dir.join("state/lh").exists());
 }

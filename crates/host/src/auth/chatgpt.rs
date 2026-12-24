@@ -199,6 +199,10 @@ pub fn relogin(error: &Error) -> bool {
             | "InvalidCredential"
     )
 }
+/// Whether a login was saved in `path`; whether it still holds is not asked.
+pub fn saved(path: &Path) -> bool {
+    path.join(FILE).is_file()
+}
 /// A fresh access token, refreshed under the store's lock when it is close
 /// to expiry.
 pub fn credential(client: &Client, path: &Path, flag: &Flag) -> Result<String> {

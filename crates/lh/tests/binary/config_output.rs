@@ -204,7 +204,7 @@ fn a_missing_default_configuration_has_one_message_once() {
         assert_eq!(text(&missing), "");
         assert_eq!(
             error(&missing),
-            "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n"
+            "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh\" in a terminal to make one, or \"lh config default\" prints one to start from\n"
         );
     }
 }

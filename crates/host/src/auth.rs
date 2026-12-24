@@ -106,6 +106,45 @@ pub fn printed(
     executor::output(shell, (limit, timeout), failed, flag, clock)
 }
 
+/// The variable a command of the form `printenv NAME` prints, and only of
+/// that form: any other may hold a key inline, and none of it is shown.
+fn printed_variable(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace();
+    let (program, name) = (words.next()?, words.next()?);
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let named = program == "printenv" && words.next().is_none() && name.bytes().all(plain);
+
+    named.then_some(name)
+}
+
+/// Whether `variables` hold something under `name`.
+fn set(variables: &Variables, name: &str) -> bool {
+    variables
+        .iter()
+        .any(|(variable, value)| variable == name && !value.is_empty())
+}
+
+/// Why `command` cannot give a key, as far as that is seen without running
+/// it: the variable it prints is not set, or no login is saved in `login`.
+pub fn unmet(command: &str, variables: &Variables, login: &Path) -> Option<String> {
+    if command.split_whitespace().eq(["lh", "auth", "token"]) {
+        return (!chatgpt::saved(login)).then(|| "not signed in, run `lh auth login`".into());
+    }
+    let name = printed_variable(command)?;
+
+    (!set(variables, name)).then(|| format!("{name} is not set"))
+}
+
+/// `command` with the `lh` of a login as this very program: a login works
+/// where `lh` is on no `PATH`, and never through another version. A program
+/// replaced since it started is not there to run: the command stays as it is.
+fn own(command: &str, program: &Path) -> Option<String> {
+    let rest = command.trim_start().strip_prefix("lh")?;
+    let program = program.to_str().filter(|_| program.is_file())?;
+
+    login(command).then(|| format!("{}{rest}", lh_core::text::shell_word(program)))
+}
+
 /// The key `command` prints, run on this machine in the config's directory,
 /// for at most `API_KEY_TIMEOUT_S`: never through the environment,
 /// so the key stays here, and never in the project, so a relative helper
@@ -115,18 +154,39 @@ pub fn printed(
 pub fn api_key(cfg: &Config, command: &str, flag: &Flag, clock: &Clock) -> Result<String> {
     let timeout = std::time::Duration::from_secs(lh_config::settings::API_KEY_TIMEOUT_S.into());
     let dir = directory(cfg);
-    command_key_with_environment(command, dir, &cfg.variables, timeout, flag, clock).map_err(
-        |error| {
-            let exit = Fact::Detail("exit", RELOGIN.to_string());
-            match error.name() {
-                Error::CANCELLED => error,
-                "ApiKeyCommandFailed" if login(command) && error.facts().contains(&exit) => {
-                    key_failure(cfg, Error::new("LoginRequired"), true)
-                }
-                _ => key_failure(cfg, error, false),
+    let program = std::env::current_exe().unwrap_or_default();
+    let own = own(command, &program);
+    let run = own.as_deref().unwrap_or(command);
+
+    command_key_with_environment(run, dir, &cfg.variables, timeout, flag, clock).map_err(|error| {
+        let exit = Fact::Detail("exit", RELOGIN.to_string());
+        match error.name() {
+            Error::CANCELLED => error,
+            "ApiKeyCommandFailed" if login(command) && error.facts().contains(&exit) => {
+                key_failure(cfg, Error::new("LoginRequired"), true)
             }
-        },
-    )
+            _ => key_failure(cfg, unset(cfg, command, error), false),
+        }
+    })
+}
+
+/// `error` with the variable that was not there to print, where that is why.
+/// The daemon has the variables it started with, so one set since is seen
+/// only by a daemon started after it.
+fn unset(cfg: &Config, command: &str, error: Error) -> Error {
+    let missing = printed_variable(command).filter(|name| !set(&cfg.variables, name));
+    let Some(name) = missing else {
+        return error;
+    };
+    let reason = format!("{name} is not set where the daemon started");
+    let fix = format!(
+        "set it, leave lh, end the daemon with `kill {}`, and start lh again",
+        std::process::id()
+    );
+
+    error
+        .with(Fact::Reason(reason))
+        .with(Fact::Detail("fix", fix))
 }
 /// The keys key commands printed, each used for `API_KEY_HOLD_S` before its
 /// command runs again, so a request does not wait on a decrypt each time, nor
@@ -241,6 +301,47 @@ pub(crate) fn key_failure(cfg: &Config, error: Error, relogin: bool) -> Error {
 mod tests {
     use super::*;
     use lh_testkit::tempdir;
+
+    #[test]
+    fn what_a_key_command_lacks_is_seen_without_running_it() {
+        let tmp = tempdir();
+        let variables = Variables::new(vec![
+            ("SET".into(), "synthetic".into()),
+            ("EMPTY".into(), "".into()),
+        ]);
+        let unmet = |command: &str| unmet(command, &variables, tmp.path());
+
+        assert_eq!(unmet("printenv SET"), None);
+        assert_eq!(unmet("printenv EMPTY").unwrap(), "EMPTY is not set");
+        assert_eq!(unmet(" printenv  GONE ").unwrap(), "GONE is not set");
+
+        // Nothing is said of a command that is not read whole.
+        for other in ["printenv GONE | tr a b", "printenv sk-inline", "echo GONE"] {
+            assert_eq!(unmet(other), None, "{other}");
+        }
+
+        assert!(unmet("lh auth token").unwrap().contains("lh auth login"));
+        assert_eq!(unmet("lh auth token --auth-dir elsewhere"), None);
+        std::fs::write(tmp.path().join("credentials.json"), "{}").unwrap();
+        assert_eq!(unmet("lh auth token"), None);
+    }
+
+    #[test]
+    fn a_login_runs_this_program_and_every_other_command_as_written() {
+        let tmp = tempdir();
+        let program = tmp.path().join("my lh");
+        let command = "lh auth token --auth-dir x";
+        assert_eq!(own(command, &program), None, "a program that is gone");
+
+        std::fs::write(&program, "").unwrap();
+        assert_eq!(
+            own(command, &program).unwrap(),
+            format!("'{}' auth token --auth-dir x", program.display())
+        );
+        for other in ["/opt/lh auth token", "lhx auth token", "lh auth login"] {
+            assert_eq!(own(other, &program), None, "{other}");
+        }
+    }
 
     #[test]
     fn a_refused_key_names_the_field_never_the_command_and_keeps_the_login_advice() {

@@ -331,3 +331,39 @@ fn run_session_new_deletes_created_session_and_hides_id_when_settle_fails() {
     );
     let _ = peer.stop();
 }
+
+/// The variable a key command prints is named when it is not set, by the
+/// check before anything runs and by the turn that needed it.
+#[test]
+fn a_key_that_is_not_set_is_named_by_the_check_and_by_the_turn() {
+    let tmp = lh_testkit::tempdir();
+    let mut profile = lh_testkit::profile("test-model", "http://127.0.0.1:9/chat/completions");
+    profile["model"]["provider"]["allow_http"] = json!(true);
+    profile["model"]["provider"]["api_key_command"] = json!("printenv LH_TEST_ABSENT");
+    configure(tmp.path(), lh_testkit::single(profile));
+
+    let checked = output(lh(tmp.path()).env_remove("LH_TEST_ABSENT").args([
+        "config",
+        "check",
+        "--config",
+        "config.yaml",
+    ]));
+    assert_eq!(checked.status.code(), Some(0), "{checked:?}");
+    let said = String::from_utf8_lossy(&checked.stdout);
+    assert!(
+        said.ends_with("fixture cannot answer yet: LH_TEST_ABSENT is not set\n"),
+        "{said}"
+    );
+
+    let mut turn = run(tmp.path());
+    turn.env_remove("LH_TEST_ABSENT")
+        .args(["--prompt", "Hello."]);
+    let turn = output(&mut turn);
+    assert_eq!(turn.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&turn.stderr);
+    assert!(
+        said.contains("LH_TEST_ABSENT is not set where the daemon started"),
+        "{said}"
+    );
+    assert!(said.contains("fix"), "{said}");
+}

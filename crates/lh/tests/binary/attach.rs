@@ -1255,3 +1255,67 @@ fn a_session_attach_makes_is_listed_not_archived() {
         .unwrap_or_else(|| panic!("{session} is not listed: {said}"));
     assert!(!row.contains("archived"), "{row}");
 }
+
+/// With no configuration a person is asked what to run on, and lh opens on it
+/// with the file written. The key stays where it was.
+#[test]
+fn the_first_run_writes_the_chosen_provider_and_opens_a_session() {
+    const KEY: &str = "synthetic-first-run-key";
+    let root = tempdir();
+    let state = root.path().join("daemon");
+    let path = root.path().join("config/lh/config.yaml");
+    let env = [("ANTHROPIC_API_KEY", ""), ("OPENROUTER_API_KEY", KEY)];
+
+    let mut tty = Pty::command(root.path(), &state, "", &[], &env);
+    tty.shown("1-3 [2]:");
+    tty.shown("ANTHROPIC_API_KEY is not set");
+    assert!(
+        !path.exists() && !state.exists(),
+        "written before an answer"
+    );
+
+    tty.send(b"\r");
+    tty.session(&state);
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(written.contains("\ndefault: openrouter\n"), "{written}");
+    assert!(!written.contains(KEY) && !tty.screen.text().contains(KEY));
+    tty.quit();
+
+    // The next one has a file, and is asked nothing.
+    let mut tty = Pty::command(root.path(), &state, "", &[], &env);
+    tty.session(&state);
+    assert!(!String::from_utf8_lossy(&tty.output).contains("1-3"));
+    tty.quit();
+
+    daemon::end(
+        &state,
+        lh_testkit::runtime_pid(&state.join("daemon.sock")).unwrap(),
+    );
+}
+
+#[test]
+fn a_first_run_without_the_key_says_which_and_writes_nothing() {
+    let root = tempdir();
+    let state = root.path().join("daemon");
+    let env = [("ANTHROPIC_API_KEY", ""), ("OPENROUTER_API_KEY", "")];
+
+    for (typed, code, said) in [
+        (&b"1\r"[..], 1, "ANTHROPIC_API_KEY is not set. Get a key at"),
+        (&b"\x04"[..], 1, "MissingConfiguration"),
+    ] {
+        let mut tty = Pty::command(root.path(), &state, "", &[], &env);
+        tty.shown("1-3:");
+        tty.send(typed);
+        let mut status = None;
+        tty.until("the first run to end", |tty| {
+            status = tty.child.try_wait().unwrap();
+            status.is_some()
+        });
+        tty.read();
+        assert_eq!(status.unwrap().code(), Some(code));
+        let output = String::from_utf8_lossy(&tty.output);
+        assert!(output.contains(said), "{output}");
+        assert!(!root.path().join("config").exists());
+        assert!(!state.exists());
+    }
+}

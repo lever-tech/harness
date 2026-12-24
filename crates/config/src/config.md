@@ -1,9 +1,11 @@
 # Configuring lh
 
 lh reads one YAML file: `$XDG_CONFIG_HOME/lh/config.yaml`, by default
-`~/.config/lh/config.yaml`, or the file `--config FILE` names. lh never
-writes it: the file is yours, to keep with your other dotfiles. `lh config
-default` prints a commented one that runs as written, to start from:
+`~/.config/lh/config.yaml`, or the file `--config FILE` names. With no file
+yet, `lh` in a terminal asks what to run on and writes the starter with that
+provider as its default. It never changes a file that is there: the file is
+yours, to keep with your other dotfiles. `lh config default` prints the same
+starter, to begin without being asked:
 
 ```text
 mkdir -p ${XDG_CONFIG_HOME:-$HOME/.config}/lh
@@ -22,7 +24,8 @@ lh config path      # the effective source path
 lh config edit      # open it in $VISUAL or $EDITOR, even if it has an error
 lh config default   # the built-in file, comments and all
 lh config show      # effective fields and their file:line origins
-lh config check     # every profile and the agents it reaches, running nothing
+lh config check     # every profile and the agents it reaches, running nothing;
+                    # it also names the keys it can see are missing
 ```
 
 A file is a closed unit. Entries have names from that file's root, and fields

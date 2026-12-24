@@ -3,6 +3,7 @@ mod attach;
 mod clipboard;
 mod daemon;
 mod editor;
+mod first;
 mod grammar;
 mod help;
 mod mcp;
@@ -29,6 +30,7 @@ use lh_host::{
     cancel::{self, Signals},
     clock::Clock,
     config::{Config, Paths},
+    executor::Variables,
     file,
     http::Client,
     output,
@@ -483,8 +485,22 @@ fn config_check(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> 
     let path = config_path(invocation)?;
     let checked = missing(check_config(&path), &path, invocation)?;
     output::text(out, &checked.report(std::env::var_os("LH_DEBUG").is_some()))?;
+    output::text(out, &keyless(&checked.keys, &auth_dir(invocation)?))?;
     out.flush()?;
     Ok(u8::from(!checked.errors.is_empty()))
+}
+
+/// A line for each profile whose key is seen to be missing with nothing run:
+/// no error, since a file may name providers a person does not use.
+fn keyless(keys: &[(String, String)], login: &Path) -> String {
+    let variables = Variables::new(std::env::vars_os().collect());
+
+    keys.iter()
+        .filter_map(|(profile, command)| {
+            let why = auth::unmet(command, &variables, login)?;
+            Some(format!("{profile} cannot answer yet: {why}\n"))
+        })
+        .collect()
 }
 
 /// `config show`: the settings that apply, and where each comes from.

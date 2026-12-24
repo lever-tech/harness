@@ -14,6 +14,8 @@ use std::{
 
 pub struct Check {
     pub errors: Vec<Error>,
+    /// Each profile that reads and its `api_key_command`, in the order checked.
+    pub keys: Vec<(String, String)>,
     checked: usize,
     listed: usize,
 }
@@ -22,6 +24,7 @@ impl Check {
     pub fn failed(error: Error) -> Self {
         Self {
             errors: vec![error],
+            keys: Vec::new(),
             checked: 0,
             listed: 0,
         }
@@ -85,6 +88,7 @@ pub fn check(
     // the order written.
     let mut visited: BTreeMap<String, CheckedProfile<'_>> = BTreeMap::new();
     let mut order = Vec::new();
+    let mut keys = Vec::new();
     // A profile some profile names as an agent is read on the model that edge
     // gives it, so it is read from its writer. The rest are read first, each on
     // its own model. Any still unread after them is read last, on its own.
@@ -111,13 +115,13 @@ pub fn check(
         }
         let shells = match read::inspect(path, tree, &name, at, &listed, edge.as_deref(), &prompts)
         {
-            Ok(cfg) => Some(
-                cfg.profile
-                    .shells
-                    .into_iter()
-                    .map(|shell| shell.name)
-                    .collect(),
-            ),
+            Ok(cfg) => {
+                let command = cfg.profile.api_key_command;
+                keys.extend(command.map(|command| (name.clone(), command)));
+
+                let shells = cfg.profile.shells.into_iter();
+                Some(shells.map(|shell| shell.name).collect())
+            }
             Err(error) => {
                 record(error);
                 None
@@ -183,6 +187,7 @@ pub fn check(
 
     Ok(Check {
         errors,
+        keys,
         checked: visited.len(),
         listed: shown,
     })

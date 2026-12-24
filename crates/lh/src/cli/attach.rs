@@ -5,7 +5,7 @@
 //! to it and does what it asks, so leaving ends the client, never the
 //! session.
 use super::{
-    Invocation, config_path,
+    Invocation, config_path, first,
     resolve::{self, Wanted},
     setup, tell,
 };
@@ -99,7 +99,7 @@ fn slept((counted, wall): (u64, Wall), (counted_now, wall_now): (u64, Wall)) -> 
         .unwrap_or(0)
 }
 
-pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u8> {
+pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8> {
     if invocation.has("session") && invocation.has("auto") {
         // It is what a session is made with, and this one is made.
         let made = "--auto makes a new session: leave --session out";
@@ -118,6 +118,9 @@ pub(super) fn run(invocation: &Invocation<'_>, _out: &mut dyn Write) -> Result<u
 
     // Refuse before starting a daemon or making a session for nobody.
     require_tty()?;
+    if !first::offer(invocation, out)? {
+        return Ok(1);
+    }
     let looks = looks(invocation)?;
     let keymap = keymap(&looks)?;
 

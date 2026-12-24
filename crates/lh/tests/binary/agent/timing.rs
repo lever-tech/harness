@@ -84,7 +84,7 @@ fn a_run_without_config_uses_the_default_one_or_says_how_to_make_it() {
     let output = lh_testkit::output(lh_testkit::lh(env!("CARGO_BIN_EXE_lh"), dir).args(args));
     assert_eq!(output.status.code(), Some(1));
     let stderr = stderr(&output);
-    assert_eq!(stderr, "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: \"lh config default\" prints one to start from\n");
+    assert_eq!(stderr, "lh: MissingConfiguration: no configuration at ~/config/lh/config.yaml: run \"lh\" in a terminal to make one, or \"lh config default\" prints one to start from\n");
     assert!(!dir.join("state/lh").exists());
     let peer = Peer::start(vec![response(&chat(None))]);
     let mut profile = lh_testkit::profile("fixture", &peer.url);
