@@ -48,23 +48,13 @@ fn each_wire_executes_and_continues_with_recorded_output() {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
-        // Tool-only and text replies both transition once, before accounting.
-        let phases: Vec<_> = stdout(&output)
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter_map(|down| match down["event"]["type"].as_str() {
-                Some("status") => down["event"]["data"]["status"]["phase"]
-                    .as_str()
-                    .filter(|phase| ["requested", "generating"].contains(phase))
-                    .map(str::to_owned),
-                Some("record") if down["event"]["data"]["record"]["type"] == "attempt" => {
-                    Some("attempt".into())
-                }
-                _ => None,
-            })
+        // Each request is told before the reply it brought.
+        let told: Vec<_> = crate::command::printed(&output)
+            .into_iter()
+            .map(|event| event["type"].as_str().unwrap().to_owned())
+            .filter(|kind| ["request", "reply"].contains(&kind.as_str()))
             .collect();
-        let phase = ["requested", "generating", "attempt"];
-        assert_eq!(phases, [phase, phase].concat(), "{wire}");
+        assert_eq!(told, ["request", "reply", "request", "reply"], "{wire}");
         let original = read(dir, "session/conversation.jsonl");
         let continued = run(dir, "second user turn");
         lh_testkit::succeeded(&continued);

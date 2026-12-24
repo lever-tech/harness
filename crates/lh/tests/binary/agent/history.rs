@@ -62,24 +62,12 @@ fn fixture(replies: Vec<Vec<u8>>, extra: Value) -> (lh_testkit::TempDir, Peer) {
     configure(tmp.path(), profile);
     (tmp, peer)
 }
+/// How many events of `kind` a run printed.
 fn kinds(output: &Output, kind: &str) -> usize {
-    let downs: Vec<Value> = stdout(output)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    if kind == "dropped" {
-        downs
-            .iter()
-            .filter(|down| {
-                down["event"]["type"] == "live" && down["event"]["data"]["type"] == "dropped"
-            })
-            .count()
-    } else {
-        crate::command::printed(output)
-            .iter()
-            .filter(|record| record["type"] == kind)
-            .count()
-    }
+    crate::command::printed(output)
+        .iter()
+        .filter(|event| event["type"] == kind)
+        .count()
 }
 fn answers(log: &[Value]) -> Vec<&Value> {
     log.iter()

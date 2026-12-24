@@ -36,6 +36,7 @@ web = ["lh-serve/web"]
 
 [dependencies]
 libc = "0.2"
+serde = { workspace = true }
 serde_json = { workspace = true }
 lh-config = { path = "../config" }
 lh-client = { path = "../client" }

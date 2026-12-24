@@ -10,9 +10,11 @@
 //! whichever client asked for the turn. So a turn's end is this run's only
 //! when the log also holds the record that took this run's prompt, in the
 //! order the log keeps them.
-use super::{Invocation, Link, exit_code, finish, printed, uncertain};
+use super::{
+    Invocation, Link, Problem, events::Event as Told, exit_code, finish, printed, uncertain,
+};
 use lh_client::{
-    protocol::{Down, Event, Glance, Live, PAGE_RECORDS, Runtime, Up},
+    protocol::{Delta, Down, Event, Glance, Live, PAGE_RECORDS, Runtime, Up, WireError},
     record::{Record, Seq},
 };
 use lh_core::{
@@ -56,15 +58,15 @@ const TIMEOUT: &str = "Timeout";
 pub(super) fn over_said(session: &str, seconds: u64, timed_out: bool, stopped: bool) -> String {
     match (timed_out, stopped) {
         (true, true) => {
-            format!("lh: {session} is over its {seconds} s: the turn was asked to stop")
+            format!("{session} is over its {seconds} s: the turn was asked to stop")
         }
-        (true, false) => format!("lh: {session} is over its {seconds} s: no stop went in"),
+        (true, false) => format!("{session} is over its {seconds} s: no stop went in"),
         (false, true) => format!(
-            "lh: {session} was asked to stop {} s ago and its turn has not ended",
+            "{session} was asked to stop {} s ago and its turn has not ended",
             STOP_LIMIT.as_secs()
         ),
         (false, false) => format!(
-            "lh: {session} was to be stopped {} s ago: no stop went in",
+            "{session} was to be stopped {} s ago: no stop went in",
             STOP_LIMIT.as_secs()
         ),
     }
@@ -88,6 +90,12 @@ pub(super) struct Mine {
     pub(super) begun: bool,
     /// The reply so far: what the model said since it last called a tool.
     pub(super) answer: String,
+    /// What the last message brought for the reader of `--json`, and whether
+    /// it was told the beginning of a reply no record holds yet.
+    pub(super) events: Vec<Told>,
+    pub(super) partial: bool,
+    /// Why this run failed, once it has.
+    pub(super) problem: Option<Problem>,
     /// The person at the keyboard asked to end it, and when: nothing new goes
     /// in once asked, and a stop nothing answers is bounded by `STOP_LIMIT`.
     pub(super) stopping: bool,
@@ -365,7 +373,7 @@ impl Mine {
 
             // The prompt itself was refused: nothing of it will ever run.
             Down::Failed { tag, error } if tag == self.submit_tag => {
-                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
+                self.failed(&error)?;
 
                 Ok(Step::Done(exit_code(&error.code).max(1)))
             }
@@ -396,8 +404,9 @@ impl Mine {
             Event::Record { seq, record } => self.live(seq, &record, client, session),
 
             // A tree a person attends waits for them, and they are not here.
-            Event::Live(Live::Asked { .. }) if self.taken() => {
+            Event::Live(Live::Asked { call, why, .. }) if self.taken() => {
                 self.answer.clear();
+                self.events.push(Told::Approval { id: call, why });
                 writeln!(
                     std::io::stderr(),
                     "lh: a call waits for approval: answer it with `lh --session {session}`"
@@ -406,13 +415,53 @@ impl Mine {
                 Ok(Step::Done(4))
             }
 
+            Event::Live(live) => {
+                self.arriving(live);
+
+                Ok(Step::Wait)
+            }
+
             Event::Fault(error) => {
-                writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
+                self.failed(&error)?;
 
                 Ok(Step::Done(1))
             }
 
             _ => Ok(Step::Wait),
+        }
+    }
+
+    /// What the session refused or stopped on, said to whoever reads this run.
+    fn failed(&mut self, error: &WireError) -> Result<()> {
+        self.problem = Some(Problem::new(&error.code, Some(error.display_detail())));
+        writeln!(std::io::stderr(), "lh: {}", error.display_detail())?;
+
+        Ok(())
+    }
+
+    /// A piece of the reply that is arriving: this run's to tell once a turn
+    /// has its prompt, and nothing while the log is read back, since what it
+    /// belongs to is not known yet.
+    fn arriving(&mut self, live: Live) {
+        if !self.taken() || self.looking {
+            return;
+        }
+
+        let told = match live {
+            Live::Delta(Delta::Reasoning(text)) => Told::ReasoningDelta { text },
+            Live::Delta(Delta::Text(text)) => Told::TextDelta { text },
+            Live::Dropped => return self.discard(),
+            _ => return,
+        };
+
+        self.partial = true;
+        self.events.push(told);
+    }
+
+    /// Takes back the deltas told since the last reply, where there are any.
+    fn discard(&mut self) {
+        if std::mem::take(&mut self.partial) {
+            self.events.push(Told::Discarded);
         }
     }
 
@@ -455,6 +504,26 @@ impl Mine {
         }
         self.seen = seq + 1;
 
+        let waited = !self.taken();
+        let step = self.fold(seq, record, client, session)?;
+
+        if waited && self.taken() {
+            self.events.push(Told::Started);
+        }
+
+        if self.taken()
+            && let Some(told) = Told::of(record)
+        {
+            // A reply stands for the deltas that brought it.
+            self.partial &= !matches!(told, Told::Reply { .. });
+            self.events.push(told);
+        }
+
+        Ok(step)
+    }
+
+    /// What it says of the prompt, and of the turn that has it.
+    fn fold(&mut self, seq: Seq, record: &Record, client: &str, session: &str) -> Result<Step> {
         match record {
             // The owner has the prompt: this is the record the log names it by.
             Record::Input(input) if input.client == client && input.key == KEY => {
@@ -500,7 +569,15 @@ impl Mine {
             // The first end of a turn after the record that took the prompt is
             // this run's: the records are read in the log's own order, so no
             // earlier end can come after this one.
-            Record::Done(done) if self.ours(seq) => return finish(done, session).map(Step::Done),
+            Record::Done(done) if self.ours(seq) => {
+                self.problem = done.failure.as_ref().map(|failure| {
+                    let name = failure.error.as_deref().unwrap_or("Failed");
+
+                    Problem::new(name, failure.detail.as_deref())
+                });
+
+                return finish(done, session).map(Step::Done);
+            }
 
             _ => {}
         }
@@ -533,6 +610,8 @@ impl Mine {
         // this run knows it has, between the head and the last record it saw.
         let asked = self.asked;
         self.head = Some(next);
+        // The new connection brings the reply that was arriving from its start.
+        self.discard();
         if let Some(from) = asked {
             let carried = from + catchup.len() as Seq;
             // What this run holds whole begins where it already did, or where
@@ -782,20 +861,20 @@ impl Mine {
             return Ok(None);
         }
 
-        writeln!(
-            std::io::stderr(),
-            "{}",
-            over_said(session, seconds, timed_out, self.stopped())
-        )?;
+        let said = over_said(session, seconds, timed_out, self.stopped());
+        writeln!(std::io::stderr(), "lh: {said}")?;
 
         // A run the person's own signal ended, with the stop in the session's
         // hands, leaves as any other cancellation does: the turn is not this
         // run's to wait for any more, and its own time is not what ran out.
         let cancelled = !timed_out && cancel::requested() && self.stopped();
 
-        Ok(Some(match cancelled {
-            true => exit_code(Error::CANCELLED),
-            false => exit_code(TIMEOUT),
-        }))
+        if cancelled {
+            return Ok(Some(exit_code(Error::CANCELLED)));
+        }
+
+        self.problem = Some(Problem::new(TIMEOUT, Some(&said)));
+
+        Ok(Some(exit_code(TIMEOUT)))
     }
 }

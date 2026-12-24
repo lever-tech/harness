@@ -24,7 +24,8 @@ fn a_burst_of_output_is_not_a_measured_decode_rate() {
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
     lh_testkit::joined(serving);
-    let attempt = attempt_event(&output);
+    let log = log(tmp.path());
+    let attempt = of_type(&log, "attempt")[0];
     let decode = &attempt["speed"]["decode"];
     assert_eq!(
         decode,
@@ -44,7 +45,7 @@ fn llama_cpp_timings_give_the_attempt_its_speed() {
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
     assert_eq!(
-        attempt_event(&output)["timings"],
+        of_type(&log(tmp.path()), "attempt")[0]["timings"],
         json!({"encode":{"tokens":100,"ms":125,"measured":false},
             "decode":{"tokens":9,"ms":200,"measured":false}})
     );

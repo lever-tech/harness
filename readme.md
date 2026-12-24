@@ -32,7 +32,8 @@ as a page, whose `theme` and `notify` are in its palette. The window's are in
 
 Drive sessions from ordinary code with the `lh run`, `sessions` and `fork`
 commands. Teams, org charts, routing and review loops stay in user-space code:
-see [external sessions](docs/external-sessions.md) and the
+see [external sessions](docs/external-sessions.md), the
+[events of `lh run --json`](docs/run-json.md) and the
 [Python patterns](examples/orchestration/README.md).
 
 ## License

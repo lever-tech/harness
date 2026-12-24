@@ -197,18 +197,14 @@ fn a_chat_only_turn_refreshes_at_the_next_prompt_without_losing_it() {
         let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire},"compact_threshold":10000}}));
         let first = run(tmp.path(), "first");
         lh_testkit::succeeded(&first);
-        let edits = |output: &Output| {
-            let printed = crate::command::printed(output);
-            printed.iter().filter(|r| r["type"] == "edit").count()
-        };
-        assert_eq!(edits(&first), 0, "nothing to refresh yet: {wire}");
+        assert_eq!(kinds(&first, "refreshed"), 0, "nothing to refresh yet: {wire}");
         // The first turn left the context at the threshold. The next prompt
         // must remain in the context the refresh leaves.
         let second = run(tmp.path(), "second");
         lh_testkit::succeeded(&second);
-        assert_eq!(edits(&second), 1, "{wire}");
+        assert_eq!(kinds(&second, "refreshed"), 1, "{wire}");
         let output = stdout(&second);
-        let answered = output.contains(r#""content":"second answer""#);
+        let answered = output.contains(r#""text":"second answer""#);
         assert!(answered, "the user is answered: {output}");
         let requests = peer.finish();
         assert_eq!(requests.len(), 2, "no request asks for a summary: {wire}");
@@ -245,11 +241,4 @@ fn a_chat_only_turn_refreshes_at_the_next_prompt_without_losing_it() {
             "the user's own prompt asks it, so no resume prompt is sent: {wire}"
         );
     }
-}
-
-fn attempt_event(output: &Output) -> Value {
-    crate::command::printed(output)
-        .into_iter()
-        .find(|event| event["type"] == "attempt")
-        .unwrap()
 }

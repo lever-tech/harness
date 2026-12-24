@@ -193,21 +193,11 @@ fn scripted_interrupt_and_terminate_cancel_the_accepted_root_not_just_its_view()
         assert_eq!(script.wait().code(), Some(130), "{tag}");
         provider.expect_closed();
         assert!(script.owner.alive());
-        let events: Vec<Value> = script
-            .events()
-            .into_iter()
-            .filter_map(|down| {
-                down["event"]["data"]["record"]
-                    .is_object()
-                    .then(|| down["event"]["data"]["record"].clone())
-            })
-            .collect();
-        let done: Vec<_> = events
-            .iter()
-            .filter(|event| event["type"] == "done")
-            .collect();
-        assert_eq!(done.len(), 1, "{tag}");
-        assert_eq!(done[0]["outcome"], "cancelled", "{tag}");
+        let events = script.events();
+        let last = events.last().unwrap();
+        assert_eq!(last["type"], "end", "{tag}");
+        assert_eq!(last["outcome"], "cancelled", "{tag}");
+        assert_eq!(last["exit_code"], 130, "{tag}");
         let records = lh_testkit::records(&session.join("log.jsonl"));
         assert_eq!(
             records

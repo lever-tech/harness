@@ -52,7 +52,7 @@ operation maps to existing `lh` behavior; no daemon messages are sent directly.
 | --- | --- | --- |
 | start or send | `lh run --session ID\|new --prompt-file -` | Spawn one owned `lh run` and return a `Run` handle; `Run.wait()` follows its turn. `new` creates an unattended root, starts the session's shells in the requested working directory, and reports the new id. A new session is archived unless `listed` is requested. An existing session is named by an exact id from a previous result; use exact ids because the adapter does not report a resolved prefix back. |
 | continue | `lh run --session ID --continue` | Ask the session to go on with a turn that failed, was stopped or was cut by a restart. |
-| wait | `Run.wait()` | Block until the owned `lh run` process ends and return one result. There is no separate wait command and no streaming event channel in v0. |
+| wait | `Run.wait()` | Block until the owned `lh run` process ends and return one result. There is no separate wait command and no streaming in the adapter. |
 | status | `lh sessions --json` | Snapshot one exact id from the list. `SessionStatus` exposes `id`, `name`, `profile`, `model`, `archived`, `attended`, `phase`, `turns`, `ended_outcome`, `ended_error`, `fault` and the `running` property; `raw` carries the decoded Brief and is adapter data, not contract. |
 | cancel or stop | signal the owned `lh run` process | `Run.cancel()` sends `SIGINT` and returns; call `wait()` to observe the end. A run cancelled while active withdraws its queued prompt or stops the turn it took, with descendants that turn began, and exits 130; an already finished run is unaffected. It never stops another client's turn. |
 | fork | `lh fork [options] ID` | Copy a session and its descendants as an independent root and return the new id. The copy is archived unless `listed` is requested. |
@@ -147,8 +147,9 @@ point in time, not a wait: a turn may start or end immediately after the read.
 
 - No team, org, roster, workflow or task schema in the harness.
 - No built-in scheduler, workflow graph runtime or durable execution engine.
-- No public streaming event stream. `lh run --json` currently prints the
-  internal `Down` protocol and is not a compatibility promise.
+- No streaming in the adapter: `Run.wait()` returns one result. A program that
+  wants events as they happen reads `lh run --json`, whose
+  [events](run-json.md) are a stable format.
 - No standalone wait or stop for a session the program did not start.
 - No session-to-session messages between independent roots.
 - No ACP editor adapter or A2A task adapter.

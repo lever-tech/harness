@@ -1,7 +1,7 @@
 use super::resume::{Class, KEY, LOOK, SLICE, STOP_LIMIT, SUBMIT, TAIL_PAGES};
 use super::*;
 use lh_client::{
-    protocol::{Event, Glance, PAGE_RECORDS, Runtime, WireError},
+    protocol::{Delta, Event, Glance, Live, PAGE_RECORDS, Runtime, WireError},
     record::{Accepted, Done, Outcome, Record, Seq},
     roster::Ended,
 };
@@ -1095,4 +1095,64 @@ fn a_stop_that_did_not_go_in_is_not_said_to_have() {
         assert_eq!(said.contains("no stop went in"), !stopped, "{said:?}");
         assert_eq!(said.contains("over its 1 s"), timed_out, "{said:?}");
     }
+}
+
+/// A piece of the reply that is arriving.
+fn arriving(live: Live) -> Down {
+    Down::Event {
+        session: SESSION.into(),
+        event: Event::Live(live),
+    }
+}
+
+/// What a run told the reader of `--json` of each message it took.
+fn told(mine: &mut Mine, down: Down) -> Vec<events::Event> {
+    assert!(matches!(mine.take(down, SESSION, CLIENT), Ok(Step::Wait)));
+
+    std::mem::take(&mut mine.events)
+}
+
+#[test]
+fn deltas_are_told_from_the_prompt_on_and_taken_back_where_they_come_again() {
+    let delta = || arriving(Live::Delta(Delta::Text("fin".into())));
+    let shown = || events::Event::TextDelta { text: "fin".into() };
+    let mut mine = begun(Some("go"));
+
+    // Another turn's reply is not this run's.
+    assert_eq!(told(&mut mine, delta()), []);
+
+    let mut began = told(&mut mine, at(4, Record::Input(accepted(1))));
+    began.extend(told(
+        &mut mine,
+        at(
+            5,
+            Record::Started {
+                turn: 1,
+                at_ms: Wall::from_millis(0),
+            },
+        ),
+    ));
+    began.extend(told(&mut mine, at(6, message(Role::User, "go", Some(1)))));
+    assert_eq!(began, [events::Event::Started], "said once");
+
+    // The model begins again: what it said is void, and said so once.
+    assert_eq!(told(&mut mine, delta()), [shown()]);
+    let dropped = || arriving(Live::Dropped);
+    assert_eq!(told(&mut mine, dropped()), [events::Event::Discarded]);
+    assert_eq!(told(&mut mine, dropped()), []);
+
+    // The way back brings the reply that was arriving from its start.
+    assert_eq!(told(&mut mine, delta()), [shown()]);
+    lost(&mut mine);
+    let back = look(7, Vec::new(), Vec::new(), None);
+    assert_eq!(told(&mut mine, back), [events::Event::Discarded]);
+
+    // A reply stands for its deltas: nothing is taken back after it.
+    assert_eq!(told(&mut mine, delta()), [shown()]);
+    let reply = told(&mut mine, at(7, message(Role::Assistant, "finished", None)));
+    assert!(
+        matches!(reply[..], [events::Event::Reply { .. }]),
+        "{reply:?}"
+    );
+    assert_eq!(told(&mut mine, dropped()), []);
 }

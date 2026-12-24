@@ -374,7 +374,13 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             String::from_utf8_lossy(&first.stderr),
         );
         assert_eq!(first.status.code(), Some(code), "{context}");
-        let lines = crate::command::printed(first);
+        let events = crate::command::printed(first);
+        let told: Vec<&Value> = (events.iter())
+            .filter(|event| event["type"] == "request")
+            .collect();
+        // The first run's own records: the second goes on in the same log.
+        let end = played.log.iter().position(|line| line["type"] == "done");
+        let lines = &played.log[..=end.expect("the first turn ended")];
         let kind = |kind: &str| -> Vec<&Value> {
             lines.iter().filter(|line| line["type"] == kind).collect()
         };
@@ -384,7 +390,12 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             (count, 1),
             "{context}"
         );
-        assert_eq!(lines.last().unwrap()["type"], "done", "{context}");
+        assert_eq!(events.last().unwrap()["type"], "end", "{context}");
+        assert_eq!(told.len(), count, "{context}");
+        for (told, attempt) in told.iter().zip(&attempts) {
+            assert_eq!(told["error"]["name"], attempt["error"], "{context}");
+            assert_eq!(told["retry_ms"], attempt["retry_ms"], "{context}");
+        }
         assert_eq!(requests.len(), count + 1, "{context}");
         extends(wire, requests);
         // A retried cut or stall goes again as it was when it showed nothing,
@@ -465,13 +476,6 @@ fn random_provider_faults_end_as_the_retry_rules_say() {
             "Attempt owns failure details"
         );
         // Attempts and bounded explanations are durable, but keys never are.
-        let log = &played.log;
-        let logged: Vec<_> = log
-            .iter()
-            .filter(|r| r["type"] == "attempt")
-            .take(count)
-            .collect();
-        assert_eq!(logged, attempts, "{context}");
         let outputs = [&first.stdout, &first.stderr, &again.stdout, &again.stderr];
         let has =
             |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());

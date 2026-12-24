@@ -129,14 +129,14 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
         Some(id) => (resolve::session(&mut connection, id)?, false),
         None => (
             // Attach shows the session it makes, so that session is listed.
-            resolve::create(&mut connection, invocation, false, |_| Ok(()))?,
+            resolve::create(&mut connection, invocation, false)?,
             true,
         ),
     };
 
     // A session that cannot be what was asked for is said while the
     // screen is still the shell's.
-    if let Err(error) = wanted.settle(&mut connection, &session, made, &mut |_| Ok(())) {
+    if let Err(error) = wanted.settle(&mut connection, &session, made) {
         if made {
             let _ = resolve::delete(&mut connection, &session);
         }

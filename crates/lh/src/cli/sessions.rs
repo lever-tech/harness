@@ -140,7 +140,7 @@ pub(super) fn fork(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u
     )?
     .ok_or_else(|| Error::new("DaemonProtocol"))?;
 
-    if let Err(error) = wanted.settle(&mut connection, &made, false, &mut |_| Ok(())) {
+    if let Err(error) = wanted.settle(&mut connection, &made, false) {
         let _ = apply_on(&mut connection, Change::Delete, &made, false);
         return Err(error);
     }

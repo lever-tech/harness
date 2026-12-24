@@ -7,21 +7,15 @@ fn json_streams_reasoning_records_it_and_replays_it_from_the_session() {
     let (tmp, peer) = fixture(vec![response(&stream), response(&chat(None))], json!({}));
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
-    let events: Vec<Value> = (stdout(&output).lines())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let thought = |e: &Value| {
-        e["event"]["data"]["data"]["type"] == "reasoning"
-            && e["event"]["data"]["data"]["text"] == "weighing options"
-    };
-    assert!(events.iter().any(thought));
-    // `--json` prints the record as the log keeps it.
-    let printed = crate::command::printed(&output);
-    let assistant = printed.iter().find(|e| e["message"]["role"] == "assistant");
-    let assistant = assistant.unwrap();
-    assert_eq!(assistant["message"]["content"], "finished");
-    assert_eq!(assistant["message"]["reasoning"], "weighing options");
-    assert!(log(tmp.path()).contains(assistant));
+    let events = crate::command::printed(&output);
+    let thought = json!({"type":"reasoning_delta","text":"weighing options"});
+    assert!(events.contains(&thought), "{events:?}");
+    let reply = json!({"type":"reply","text":"finished","reasoning":"weighing options"});
+    assert!(events.contains(&reply), "{events:?}");
+    let log = log(tmp.path());
+    let kept = &answers(&log)[0]["message"];
+    assert_eq!(kept["content"], "finished");
+    assert_eq!(kept["reasoning"], "weighing options");
     // The next request replays the recorded trace verbatim.
     assert!(run_in(tmp.path()).status.success());
     let requests = peer.finish();
@@ -108,13 +102,7 @@ fn a_refresh_sends_no_earlier_thinking_back() {
     lh_testkit::succeeded(&run_in(tmp.path()));
     let output = run_in(tmp.path());
     lh_testkit::succeeded(&output);
-    assert_eq!(
-        crate::command::printed(&output)
-            .iter()
-            .filter(|r| r["type"] == "edit")
-            .count(),
-        1
-    );
+    assert_eq!(kinds(&output, "refreshed"), 1);
     lh_testkit::succeeded(&run_in(tmp.path()));
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);

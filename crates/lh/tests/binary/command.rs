@@ -197,8 +197,8 @@ impl Command {
             .stdout
             .split(|b| *b == b'\n')
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find(|value| value["type"] == "created")
-            .and_then(|v| v["session"].as_str().map(str::to_owned))
+            .find(|event| event["type"] == "session" && event["new"] == true)
+            .and_then(|event| event["id"].as_str().map(str::to_owned))
             .or_else(|| {
                 String::from_utf8_lossy(&output.stderr)
                     .lines()
@@ -246,8 +246,8 @@ pub(crate) fn output(command: &mut Command) -> Output {
                 bytes.len() + line.len() <= 32 * 1024 * 1024,
                 "bounded process output"
             );
-            if let Ok(down) = serde_json::from_slice::<Value>(&line)
-                && let Some(delay) = down["event"]["data"]["record"]["retry_ms"].as_u64()
+            if let Ok(event) = serde_json::from_slice::<Value>(&line)
+                && let Some(delay) = event["retry_ms"].as_u64()
             {
                 // Follow the machine's durable retry deadline, never wall time.
                 lh_testkit::advance(&root, std::time::Duration::from_millis(delay));
@@ -337,13 +337,12 @@ pub(crate) fn stop(root: &Path) {
     });
 }
 
+/// The events `lh run --json` printed.
 pub(crate) fn printed(output: &Output) -> Vec<Value> {
     output
         .stdout
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
-        .map(|line| serde_json::from_slice::<Value>(line).unwrap())
-        .filter(|down| down["event"]["type"] == "record")
-        .map(|down| down["event"]["data"]["record"].clone())
+        .map(|line| serde_json::from_slice(line).unwrap())
         .collect()
 }

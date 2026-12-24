@@ -9,12 +9,14 @@
 //! missed, and the turn is followed to its end from there. A turn that ended
 //! while no connection carried this run is read back page by page. Every
 //! retry and every wait is bounded below.
+mod events;
 mod resume;
 
 use super::{
     Invocation, exit_code, invalid, prompt,
     resolve::{self, Wanted},
 };
+use events::{End, Event, Problem};
 use lh_client::{
     protocol::{Down, Loadable, Up},
     record::{Done, Outcome},
@@ -76,7 +78,7 @@ struct Link {
 struct Flags<'a> {
     /// The session to reach, or `new`.
     named: &'a str,
-    /// Every message of the daemon as NDJSON, rather than the reply.
+    /// Every event of the run as NDJSON, rather than the reply.
     json: bool,
     /// The whole seconds this run may take, where it may take no more.
     seconds: Option<u64>,
@@ -132,9 +134,43 @@ pub(super) fn run(invocation: &Invocation<'_>, out: &mut dyn Write) -> Result<u8
     let wanted = Wanted::read(invocation)?;
 
     let _signals = Signals::install()?;
-    let mut running = start(invocation, &flags, wanted, text, out)?;
+    let ran = start(invocation, &flags, wanted, text, out).and_then(|mut running| {
+        let code = follow(invocation, &mut running, &flags, out)?;
 
-    follow(invocation, &mut running, &flags, out)
+        Ok((code, running))
+    });
+
+    if flags.json {
+        return end(ran, out);
+    }
+
+    ran.map(|(code, _)| code)
+}
+
+/// The last line of the stream, whatever ended the run.
+fn end(ran: Result<(u8, Started)>, out: &mut dyn Write) -> Result<u8> {
+    match ran {
+        Ok((code, mut running)) => {
+            let last = Event::End(End::of(&mut running.mine, code));
+
+            match last.write(out) {
+                Err(error)
+                    if matches!(unwritten(&error, cancel::requested()), Unwritten::Failed) =>
+                {
+                    Err(error.into())
+                }
+                _ => Ok(code),
+            }
+        }
+
+        // The failure is what is told, and a line that cannot be written
+        // hides nothing of it.
+        Err(error) => {
+            let _ = Event::End(End::failed(&error)).write(out);
+
+            Err(error)
+        }
+    }
 }
 
 /// Reaches the session and puts the request on the way, subscribing first so
@@ -207,16 +243,11 @@ fn reach(
     connection: &mut Connection,
     out: &mut dyn Write,
 ) -> Result<(String, String)> {
-    let mut seen = |down: &Down| match flags.json {
-        true => line(&mut *out, down).map_err(Error::from),
-        false => Ok(()),
-    };
-
     let (session, made, profile) = match flags.named {
         "new" => {
             // A run puts its session away unless --listed says otherwise.
             let archived = !invocation.has("listed");
-            let session = resolve::create(connection, invocation, archived, &mut seen)?;
+            let session = resolve::create(connection, invocation, archived)?;
             let profile = invocation.get("profile").unwrap_or_default().to_owned();
             (session, true, profile)
         }
@@ -230,14 +261,21 @@ fn reach(
     };
 
     // The prompt goes to the session that was asked for, or not at all.
-    if let Err(error) = wanted.settle(connection, &session, made, &mut seen) {
+    if let Err(error) = wanted.settle(connection, &session, made) {
         if made {
             let _ = resolve::delete(connection, &session);
         }
         return Err(error);
     }
 
-    if made && !flags.json {
+    if flags.json {
+        let first = Event::Session {
+            version: events::VERSION,
+            id: session.clone(),
+            new: made,
+        };
+        first.write(out)?;
+    } else if made {
         writeln!(std::io::stderr(), "session {session}")?;
     }
 
@@ -377,8 +415,11 @@ fn message(
         return Ok(Keep::End(130));
     }
 
+    let step = mine.take(down, session, &link.client);
+    let told = std::mem::take(&mut mine.events);
+
     if flags.json && *printing {
-        match line(out, &down) {
+        match told.iter().try_for_each(|event| event.write(out)) {
             Ok(()) => {}
 
             // A reader that left is no failure: nothing of this run's is
@@ -398,7 +439,7 @@ fn message(
         }
     }
 
-    match mine.take(down, session, &link.client)? {
+    match step? {
         Step::Wait => Ok(Keep::On),
 
         Step::Send(up) => match link.send(invocation, mine, session, &up) {
@@ -581,14 +622,6 @@ fn loadable(connection: &mut Connection, profile: &str) -> Result<Vec<Loadable>>
             _ => None,
         },
     )
-}
-
-/// With `--json`, every message as it came, one a line: the protocol is the schema.
-fn line(out: &mut dyn Write, down: &Down) -> std::io::Result<()> {
-    serde_json::to_writer(&mut *out, down).map_err(std::io::Error::from)?;
-    writeln!(out)?;
-
-    Ok(())
 }
 
 /// The turn's end as an exit code: 0 done, 4 a call needs approval, 130 stopped.

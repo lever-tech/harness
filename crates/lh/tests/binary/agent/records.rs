@@ -98,8 +98,21 @@ fn the_log_numbers_turns_and_carries_the_facts() {
         done["failure"].is_null() && done["timing"]["total_ms"].is_u64(),
         "{done}"
     );
-    // `--json` printed the same records, in the same order.
-    assert_eq!(crate::command::printed(&output), log[4..]);
+    // `--json` tells the same turn, in the same order.
+    let events = crate::command::printed(&output);
+    let told: Vec<_> = (events.iter())
+        .map(|event| event["type"].as_str().unwrap())
+        .filter(|kind| *kind != "text_delta")
+        .collect();
+    let expected = "session started request reply call_ended request reply call_ended call_ended \
+                    request reply end";
+    assert_eq!(told, expected.split_whitespace().collect::<Vec<_>>());
+    let calls: Vec<_> = (events.iter())
+        .filter(|event| event["type"] == "call_ended")
+        .map(|event| json!([event["id"], event["status"], event["exit_code"]]))
+        .collect();
+    let ended = ["call-1", "call-2", "call-3"].map(|id| json!([id, "exited", 0]));
+    assert_eq!(calls, ended);
 }
 
 fn streaming(length: impl std::fmt::Display) -> String {
@@ -143,8 +156,8 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
                 total += count;
                 assert!(total <= 32 * 1024 * 1024);
                 assert!(line.ends_with('\n'), "bounded protocol line");
-                let down: Value = serde_json::from_str(&line).unwrap();
-                if let Some(delay) = down["event"]["data"]["record"]["retry_ms"].as_u64() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if let Some(delay) = event["retry_ms"].as_u64() {
                     lh_testkit::advance(&root, Duration::from_millis(delay));
                 }
                 if send.send(line).is_err() {
@@ -174,8 +187,8 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
                 socket.write_all(piece.as_bytes()).unwrap();
                 // The next gap starts once this piece is through.
                 let text = |line: &str| {
-                    let down: Value = serde_json::from_str(line).unwrap();
-                    down["event"]["data"]["data"]["type"] == "text"
+                    let event: Value = serde_json::from_str(line).unwrap();
+                    event["type"] == "text_delta"
                 };
                 loop {
                     let line = lines
@@ -206,8 +219,8 @@ fn slow_steady_stream_is_not_an_idle_timeout_but_a_stall_is() {
             .read_to_string(&mut stderr)
             .unwrap();
         assert_eq!(status.success(), !stall, "{stderr}");
-        let first = (rest.iter()).find(|line| line.contains(r#""type":"attempt""#));
-        let timed_out = first.is_some_and(|line| line.contains(r#""error":"RequestTimeout""#));
+        let first = (rest.iter()).find(|line| line.contains(r#""type":"request""#));
+        let timed_out = first.is_some_and(|line| line.contains(r#""name":"RequestTimeout""#));
         assert_eq!(timed_out, stall, "{rest:?}");
     }
 }
@@ -249,7 +262,7 @@ fn cancelled_text_is_kept_and_sent_with_the_next_prompt() {
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     // Cancel only after the text has reached the reader.
-    let text = |line: &str| line.contains("\"type\":\"text\"");
+    let text = |line: &str| line.contains("\"type\":\"text_delta\"");
     assert!(lines.by_ref().any(|line| text(&line.unwrap())));
     signal(&child, libc::SIGTERM);
     let rest = thread::spawn(move || lines.for_each(drop));

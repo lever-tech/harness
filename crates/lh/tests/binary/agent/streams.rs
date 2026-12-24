@@ -18,10 +18,10 @@ fn broken_stream_keeps_shown_text_and_retries_from_it_on_every_wire() {
                 let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":wire}}}));
                 let output = run_in(tmp.path());
                 assert!(output.status.success(), "{wire}: {}", stderr(&output));
-                assert_eq!(kinds(&output, "attempt"), 2, "{wire}");
+                assert_eq!(kinds(&output, "request"), 2, "{wire}");
                 let requests = peer.finish();
                 assert_eq!(requests.len(), 2, "{wire}");
-                assert_eq!(kinds(&output, "dropped"), 0, "{wire}");
+                assert_eq!(kinds(&output, "discarded"), 0, "{wire}");
                 assert!(!sent_text(&requests[0]).contains("shown-text"), "{wire}");
                 assert!(sent_text(&requests[1]).contains("shown-text"), "{wire}");
                 assert!(sent_text(&requests[1]).contains(CONTINUED), "{wire}");
@@ -50,7 +50,7 @@ fn a_broken_claude_stream_keeps_each_attempts_text_until_retries_run_out() {
     let (tmp, peer) = fixture(replies, json!({"model":{"provider":{"wire":"anthropic_messages"}}}));
     let output = run_in(tmp.path());
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(kinds(&output, "dropped"), 0, "{}", stdout(&output));
+    assert_eq!(kinds(&output, "discarded"), 0, "{}", stdout(&output));
     let log = log(tmp.path());
     let retried: Vec<_> = (of_type(&log, "attempt").iter())
         .map(|r| !r["retry_ms"].is_null())
@@ -68,7 +68,7 @@ fn reasoning_only_truncation_keeps_the_thought_and_goes_on_from_it() {
     let (tmp, peer) = fixture(vec![response(&truncated), response(&chat(None))], json!({}));
     let output = run_in(tmp.path());
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(kinds(&output, "dropped"), 0);
+    assert_eq!(kinds(&output, "discarded"), 0);
     let requests = peer.finish();
     assert_eq!(requests.len(), 2);
     let retry = lh_testkit::body(&requests[1]);

@@ -171,7 +171,7 @@ fn resolve_accepts_a_unique_beginning_and_reports_ambiguous_and_unknown_ids() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("\"session\":\"beta0001\"")
+            .contains("\"id\":\"beta0001\"")
     );
 
     for (id, expected) in [
@@ -266,8 +266,8 @@ fn a_client_is_one_of_the_daemon_the_command_of_host_reaches() {
     let ran = through(&run, &reach);
     lh_testkit::succeeded(&ran);
     let ran = String::from_utf8(ran.stdout).unwrap();
-    assert!(ran.contains("\"session\":\"beta0001\""), "{ran}");
-    assert!(ran.contains("\"type\":\"done\""), "{ran}");
+    assert!(ran.contains("\"id\":\"beta0001\""), "{ran}");
+    assert!(ran.contains("\"outcome\":\"completed\""), "{ran}");
 
     // A command that reaches nothing says why itself, and is named.
     let nowhere = through(&["sessions"], "echo no route >&2; exit 3");

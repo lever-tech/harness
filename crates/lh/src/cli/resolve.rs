@@ -95,13 +95,11 @@ pub(super) fn wait_for<T>(
     }
 }
 
-/// Makes a new session for `invocation`, put away when `archived` is set, with
-/// `seen` hearing every message that arrives meanwhile.
+/// Makes a new session for `invocation`, put away when `archived` is set.
 pub(super) fn create(
     connection: &mut Connection,
     invocation: &Invocation<'_>,
     archived: bool,
-    seen: impl FnMut(&Down) -> Result<()>,
 ) -> Result<String> {
     let up = Up::Create {
         tag: CREATE,
@@ -119,7 +117,7 @@ pub(super) fn create(
         connection,
         &up,
         Some(client::WAIT),
-        seen,
+        |_| Ok(()),
         |down| match down {
             Down::Created {
                 tag: CREATE,
@@ -163,13 +161,12 @@ impl Wanted {
     /// took the change. One it refuses is an error, and the session is as
     /// it was: nothing goes to a session that is not what was asked for.
     /// A session `made` for this command has its profile, model and shells
-    /// already. `seen` gets each message that comes meanwhile.
+    /// already.
     pub(super) fn settle(
         mut self,
         connection: &mut Connection,
         session: &str,
         made: bool,
-        seen: &mut dyn FnMut(&Down) -> Result<()>,
     ) -> Result<()> {
         if made {
             self.profile = None;
@@ -217,7 +214,7 @@ impl Wanted {
             connection,
             &up,
             Some(client::WAIT),
-            seen,
+            |_| Ok(()),
             |down| match down {
                 Down::Done { tag: SETTLE } => Some(Ok(())),
 
