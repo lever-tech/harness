@@ -44,6 +44,8 @@ pub(super) fn done(mut brief: Brief, seq: u64) -> Brief {
         outcome: Outcome::Completed,
         error: None,
         said: None,
+        resets_ms: None,
+        resume_ms: None,
     });
     brief
 }

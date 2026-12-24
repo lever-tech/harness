@@ -63,6 +63,9 @@ pub enum Action {
     Stop,
     /// Warm the provider's cache for this session's prefix.
     Warm,
+    /// Go on by itself when the limit the last turn failed on resets, or no
+    /// longer.
+    Resume,
     /// Take a queued prompt back before the turn runs it.
     Withdraw,
     Compact,
@@ -252,6 +255,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Warm,
         Argument::None,
         &[(C, "alt+g k")],
+    ),
+    named(
+        "resume",
+        "go on by itself when the limit resets, or no longer",
+        Action::Resume,
+        Argument::None,
+        &[(C, "alt+g r")],
     ),
     named(
         "withdraw",

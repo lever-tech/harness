@@ -309,3 +309,29 @@ fn a_border_never_spends_a_separator_on_nothing() {
     assert_eq!(empty.level(NOW), None);
     assert!(empty.open(NOW).next().is_none());
 }
+
+#[test]
+fn a_refusal_is_over_when_the_window_used_up_resets() {
+    let hour = |hours: u64| NOW.after(hours * 60 * 60 * 1000);
+    let reading = |windows: &[(f64, Option<u64>)]| Limits {
+        windows: (windows.iter())
+            .map(|(used, reset)| Window {
+                label: "w".into(),
+                used: *used,
+                reset_ms: reset.map(hour),
+            })
+            .collect(),
+    };
+    let resets = |windows| reading(windows).resets(NOW);
+
+    // A week that is only nearly used refuses nothing.
+    assert_eq!(resets(&[(1.0, Some(2)), (0.96, Some(90))]), Some(hour(2)));
+    // Both are used up: the later one holds.
+    assert_eq!(resets(&[(1.0, Some(2)), (1.02, Some(90))]), Some(hour(90)));
+    // The reading is from the request before the one refused.
+    assert_eq!(resets(&[(0.98, Some(2)), (0.96, Some(90))]), Some(hour(2)));
+    // One that is not near its limit is not why, and one past its reset or
+    // with none says no time.
+    assert_eq!(resets(&[(0.5, Some(2))]), None);
+    assert_eq!(resets(&[(1.0, Some(0)), (1.0, None)]), None);
+}

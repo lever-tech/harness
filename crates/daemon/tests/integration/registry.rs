@@ -18,6 +18,7 @@ use lh_daemon::{
         agents::{Ask, Reply, Sent},
     },
 };
+use lh_host::clock::Clock;
 use lh_session::machine::Input;
 use std::{
     fs,
@@ -135,6 +136,8 @@ fn done(mark: u64, seq: u64, answer: &str) -> Report {
         outcome: Outcome::Completed,
         error: None,
         said: None,
+        resets_ms: None,
+        resume_ms: None,
     });
     report.answer = Some(Arc::from(answer));
     report
@@ -249,6 +252,7 @@ impl Stage {
                 "continue".into()
             }
             Mail::Input(Input::Stop) => "stop".into(),
+            Mail::Input(Input::Due) => "due".into(),
             Mail::Input(Input::Completed(completion)) => {
                 format!(
                     "completed {} {}\\n{}",
@@ -700,6 +704,74 @@ fn a_shutdown_stops_at_its_deadline_when_a_session_never_does() {
     assert_eq!(stage.mailed(&root), ["close"]);
 }
 
+/// The report of a session that failed on a limit and goes on at `resume`.
+fn limited(mark: u64, clock: &Clock, resume: Option<u64>) -> Report {
+    let mut report = done(mark, 7, "");
+    let ended = report.ended.as_mut().unwrap();
+    let at = |ms| clock.wall().after(ms);
+
+    ended.outcome = Outcome::Failed;
+    ended.resets_ms = Some(at(HOUR));
+    ended.resume_ms = resume.map(at);
+    report
+}
+
+const HOUR: u64 = 60 * 60 * 1000;
+
+fn rests(stage: &mut Stage) -> bool {
+    let (sender, answer) = channel();
+
+    stage.registry.deliver(Post::Rest(sender.into()), at(0));
+    answer.recv().unwrap()
+}
+
+#[test]
+fn a_session_that_waits_for_a_reset_is_called_once_and_keeps_the_owner_here() {
+    let clock = Clock::test(None);
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    stage.registry.wakes_by(&clock);
+
+    stage.says(&root, limited(0, &clock, Some(HOUR)));
+    assert!(!rests(&mut stage), "nobody else would wake it");
+
+    // The wall is looked at now and then: a machine that slept is not late by
+    // as long as it slept.
+    let look = stage.registry.deadline().unwrap();
+    assert!(look.since(clock.moment()) <= 60_000);
+
+    stage.post(Post::Tick);
+    assert!(stage.mailed(&root).is_empty(), "before its time");
+
+    clock.advance(std::time::Duration::from_millis(HOUR));
+    stage.post(Post::Tick);
+    assert_eq!(stage.mailed(&root)[0], "due");
+
+    // One that could not go on says it still waits: it is not called again.
+    let mut same = limited(1, &clock, Some(0));
+    same.ended.as_mut().unwrap().resume_ms = Some(clock.wall());
+    stage.says(&root, same);
+    stage.post(Post::Tick);
+    assert!(stage.mailed(&root).is_empty());
+    assert_eq!(stage.registry.deadline(), None);
+}
+
+#[test]
+fn a_session_no_longer_waiting_is_not_called_and_lets_the_owner_rest() {
+    let clock = Clock::test(None);
+    let mut stage = Stage::new(8);
+    let root = stage.root.clone();
+    stage.registry.wakes_by(&clock);
+
+    stage.says(&root, limited(0, &clock, Some(HOUR)));
+    stage.says(&root, limited(0, &clock, None));
+    clock.advance(std::time::Duration::from_millis(HOUR));
+    stage.post(Post::Tick);
+
+    assert!(stage.mailed(&root).is_empty());
+    assert!(rests(&mut stage));
+}
+
 /// A connection posts a continue and then a stop for one session: the stop
 /// goes in after the continue it followed, whichever of the session's own
 /// states the two find it in.
@@ -759,6 +831,8 @@ fn a_continue_then_a_stop_stops_the_turn_it_began_even_while_the_session_wakes()
         outcome: Outcome::Completed,
         error: None,
         said: None,
+        resets_ms: None,
+        resume_ms: None,
     });
     stage.says(&root, ended);
     stage.post(Post::Stop {

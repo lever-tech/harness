@@ -359,6 +359,11 @@ impl App {
 
             Action::Compact => self.compact(intents),
             Action::Warm => self.warm(intents),
+            Action::Resume => {
+                let asked = self.here().resume(self.tag + 1);
+
+                self.ask_of(asked, intents);
+            }
             Action::Withdraw => self.withdraw(intents),
 
             Action::Sessions => {

@@ -194,10 +194,14 @@ impl App {
         said
     }
 
-    /// What a turn has staged for the next: a compaction, and settings the
-    /// bar says nothing of.
+    /// What waits for the next turn: when it begins by itself, a compaction,
+    /// and settings the bar says nothing of.
     fn staged(&self) -> Vec<String> {
         let mut staged = Vec::new();
+
+        let mirror = &self.view.mirror;
+        let offset = self.env.utc_offset_seconds;
+        staged.extend(lh_view::resuming(mirror, Some(self.wall()), offset));
 
         if self.view.mirror.runtime.pending.compact {
             staged.push("compacting next".into());

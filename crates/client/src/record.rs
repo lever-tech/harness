@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, path::PathBuf};
 
 /// The log format. A change bumps it; there are no converters.
-pub const VERSION: u32 = 36;
+pub const VERSION: u32 = 37;
 
 /// The most of a child answer a completion digest previews.
 pub const PREVIEW_LIMIT: usize = 512;
@@ -131,6 +131,13 @@ pub enum Record {
     Completion(Completion),
     /// A turn ended.
     Done(Done),
+    /// The person had the session go on by itself at `at_ms`, when the limit
+    /// its last turn ended on resets, or took that back. The next turn ends
+    /// the wait, whoever begins it.
+    Resume {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_ms: Option<Wall>,
+    },
 }
 
 impl fmt::Debug for Record {
@@ -332,6 +339,9 @@ pub struct Done {
     /// What failed, for `failed` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// When the limit it failed on resets, where the provider said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_ms: Option<Wall>,
     /// Every millisecond of the turn, in exactly one phase.
     pub timing: Timing,
 }

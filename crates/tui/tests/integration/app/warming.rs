@@ -184,3 +184,38 @@ fn warm_without_a_connection_is_refused_locally() {
         text(&mut app)
     );
 }
+
+#[test]
+fn a_session_stopped_by_a_limit_can_go_on_at_the_reset_and_says_when() {
+    let resets = Wall::from_millis(1_700_000_000_000);
+    let runtime = |resume_ms| lh_client::protocol::Runtime {
+        can_continue: true,
+        ended: Some(lh_client::roster::Ended {
+            seq: 3,
+            outcome: lh_client::record::Outcome::Failed,
+            error: Some("HttpStatus".into()),
+            said: None,
+            resets_ms: Some(resets),
+            resume_ms,
+        }),
+        ..Default::default()
+    };
+    let asked = |intents: Vec<Intent>| {
+        intents.into_iter().find_map(|intent| match intent {
+            Intent::Send(Up::Resume { on, .. }) => Some(on),
+            _ => None,
+        })
+    };
+    let mut app = following();
+
+    states(&mut app, runtime(None));
+    assert!(!text(&mut app).contains("goes on at"));
+    kind(&mut app, "/resume");
+    assert_eq!(asked(enter(&mut app)), Some(true));
+
+    // The same command takes it back.
+    states(&mut app, runtime(Some(resets)));
+    assert!(text(&mut app).contains("goes on at"), "{}", text(&mut app));
+    kind(&mut app, "/resume");
+    assert_eq!(asked(enter(&mut app)), Some(false));
+}

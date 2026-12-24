@@ -371,6 +371,7 @@ fn withheld_and_taken(file: &Media) -> Vec<Record> {
             turn: 1,
             outcome: Outcome::Completed,
             failure: None,
+            resets_ms: None,
             timing: Default::default(),
         }),
     ]);
@@ -493,6 +494,7 @@ fn a_session_a_refusal_bricked_goes_on_after_one_more_refusal() {
                 detail: Some("ProviderRejected · status 400 · invalid PNG image".into()),
                 at: None,
             }),
+            resets_ms: None,
             timing: Default::default(),
         }),
     ]);
@@ -551,6 +553,7 @@ fn another_endpoint_or_model_proves_nothing() {
             turn: 1,
             outcome: Outcome::Completed,
             failure: None,
+            resets_ms: None,
             timing: Default::default(),
         }),
         // The same session, another model, which has read none of it.
@@ -713,6 +716,7 @@ fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
                 turn: 1,
                 outcome: Outcome::Completed,
                 failure: None,
+                resets_ms: None,
                 timing: Default::default(),
             }),
             // A refusal written with no turn open is a row of its own.

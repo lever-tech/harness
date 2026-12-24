@@ -447,6 +447,13 @@ pub(super) fn footer_line(turn: &Turn, billing: Billing, env: &Env) -> Option<(S
         Outcome::Failed => {
             let failure = done.failure.as_ref();
             parts.push(format!("failed: {}", failure.map_or(UNKNOWN, cause)));
+
+            if let Some(at) = done.resets_ms {
+                let ended = Some(done.timing.ended_unix_ms);
+                let at = calendar::near(at, ended, env.utc_offset_seconds);
+
+                parts.push(format!("limit resets {at}"));
+            }
         }
     }
 

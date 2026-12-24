@@ -113,6 +113,7 @@ fn empty(error: Error) -> Exchange {
         reasoning_field: None,
         status: 0,
         retry_after_ms: None,
+        resets_ms: None,
         bytes: 0,
         output_ms: None,
         answer_ms: None,
@@ -260,7 +261,14 @@ fn perform(
     evidence.status = decoded.status;
     evidence.retry_after_ms = decoded
         .retry_after
-        .map(|wait| wait.as_millis().min(u128::from(u64::MAX)) as u64);
+        .map(|wait| wait.as_millis().min(u128::from(u64::MAX)) as u64)
+        // A reset the body names is a wait like any other: a retry before it
+        // would only be refused again.
+        .or_else(|| {
+            let wait = decoded.resets?.since(settings.clock.wall());
+
+            (wait > 0).then_some(wait)
+        });
     evidence.bytes = decoded.bytes;
     evidence.output_ms = decoded.output_ms;
     evidence.answer_ms = decoded.answer_ms;

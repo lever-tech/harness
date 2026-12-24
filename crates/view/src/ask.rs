@@ -98,6 +98,23 @@ impl Here<'_> {
         })
     }
 
+    /// Has the session go on by itself when the limit its last turn failed on
+    /// resets, or, where it already waits, no longer.
+    pub fn resume(&self, tag: u64) -> Result<(Up, Option<Said>), Said> {
+        self.reach("changed")?;
+
+        if crate::resets(self.mirror).is_none() {
+            return Err(Said::info("no limit is waited for here"));
+        }
+        let up = Up::Resume {
+            tag,
+            session: self.session(),
+            on: crate::resumes(self.mirror).is_none(),
+        };
+
+        Ok((up, None))
+    }
+
     /// Takes the newest queued prompt back, and says which it is: the one
     /// that would run next is the last to have waited.
     pub fn withdraw(&self) -> Result<(Up, u64), Said> {

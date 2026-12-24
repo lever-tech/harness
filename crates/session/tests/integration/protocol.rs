@@ -493,6 +493,8 @@ fn every_message_down_reads_back_as_it_was() {
             outcome: Outcome::Completed,
             error: None,
             said: Some("The parser reads".into()),
+            resets_ms: None,
+            resume_ms: None,
         }),
         seen: None,
         fault: None,
@@ -929,7 +931,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     use lh_core::argv::{Argv, InputMode, Shell};
     use std::collections::BTreeMap;
 
-    assert_eq!(VERSION, 41);
+    assert_eq!(VERSION, 42);
 
     // Down::Hello omits config when None and carries it when Some.
     let hello_none = Down::Hello {
@@ -938,7 +940,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_none),
-        json!({"type": "hello", "version": 41})
+        json!({"type": "hello", "version": 42})
     );
 
     let hello_some = Down::Hello {
@@ -947,7 +949,7 @@ fn pending_glance_and_hello_config_round_trip_cleanly() {
     };
     assert_eq!(
         written(&hello_some),
-        json!({"type": "hello", "version": 41, "config": "/etc/lh/config.yaml"})
+        json!({"type": "hello", "version": 42, "config": "/etc/lh/config.yaml"})
     );
 
     // PendingGlance::effort preserves all three states: None, Some(None), Some(Some(e)).

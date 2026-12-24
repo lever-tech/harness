@@ -22,3 +22,14 @@ pub(super) fn datetime(at: Wall, offset_seconds: i32) -> String {
 
     format!("{day} {time}")
 }
+
+/// Show a coming local hour and minute, with its day where that is not the
+/// day of `now`, or where nobody says what day it is.
+pub fn near(at: Wall, now: Option<Wall>, offset_seconds: i32) -> String {
+    let day = |at: Wall| at.civil(offset_seconds).day;
+
+    match now {
+        Some(now) if day(now) == day(at) => time(at, offset_seconds),
+        _ => datetime(at, offset_seconds),
+    }
+}

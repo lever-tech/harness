@@ -25,6 +25,13 @@ pub struct Ended {
     pub error: Option<String>,
     /// How the last thing the model said in that turn begins.
     pub said: Option<String>,
+    /// When the limit the turn failed on resets, where the provider said:
+    /// the session can be told to go on then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_ms: Option<Wall>,
+    /// When the session goes on by itself, as the person had it do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_ms: Option<Wall>,
 }
 
 /// Why a session is where it is in the list: what needs the person first.
@@ -342,6 +349,8 @@ mod tests {
             outcome,
             error: None,
             said: None,
+            resets_ms: None,
+            resume_ms: None,
         })
     }
 

@@ -32,7 +32,7 @@ const REST: f64 = 300.0;
 fn rests(inbox: &Sender<Post>) -> bool {
     let (reply, answer) = channel();
 
-    inbox.send(Post::Yield(reply.into())).is_ok() && answer.recv().unwrap_or(false)
+    inbox.send(Post::Rest(reply.into())).is_ok() && answer.recv().unwrap_or(false)
 }
 
 /// Why the owner stopped serving, as the one line its log keeps.

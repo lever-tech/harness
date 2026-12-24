@@ -164,6 +164,9 @@ impl Coordinator {
                 self.warming_tag = asked.or(self.warming_tag);
             }
             (Action::Withdraw, _) => self.withdraw(session),
+            (Action::Resume, _) => {
+                self.ask_of(|here, tag| here.resume(tag));
+            }
 
             // The profiles are read anew: the reply asks.
             (Action::Profile, None) => {

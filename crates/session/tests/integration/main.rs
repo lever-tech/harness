@@ -14,6 +14,7 @@ mod network;
 mod partial;
 mod protocol;
 mod rest;
+mod resume;
 mod rewind;
 mod settings;
 mod tools;

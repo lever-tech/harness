@@ -18,6 +18,7 @@ mod call;
 mod compact;
 mod go_on;
 mod request;
+mod resume;
 mod rewind;
 pub mod settings;
 mod tools;
@@ -166,6 +167,11 @@ pub enum Input {
     /// Go on with a turn that failed, was stopped or was cut by a restart,
     /// with no new prompt, in a session that is idle.
     Continue { attended: bool },
+    /// Go on by itself when the limit the last turn failed on resets, or,
+    /// with `on` false, no longer.
+    Resume { on: bool },
+    /// The time the session was to go on at by itself came.
+    Due,
     /// A child of this session finished a turn, with its answer already
     /// stored in this session's objects and named by a completion record.
     Completed(Completion),
@@ -238,6 +244,9 @@ pub struct Exchange {
     pub status: u16,
     /// The provider's `Retry-After`.
     pub retry_after_ms: Option<u64>,
+    /// When the plan's window that is used up resets, as the provider last
+    /// said: when a limit ends whose refusal named no wait.
+    pub resets_ms: Option<Wall>,
     pub bytes: usize,
     pub output_ms: Option<Stretch>,
     pub answer_ms: Option<Stretch>,
@@ -487,6 +496,7 @@ impl Machine {
         match input {
             Input::Prompt { .. } => true,
             Input::Continue { .. } => self.resumable(),
+            Input::Due => self.state.resumes().is_some() && self.resumable(),
             Input::Compact => self.state.frame().is_some() && self.has_new_work(),
             Input::Warm => self.warmable(),
             _ => false,
@@ -632,8 +642,10 @@ impl Machine {
         debug_assert!(self.effects.is_empty(), "effects nobody took");
 
         let recovered = self.close_open_turn(now).and_then(|()| {
-            let waits =
-                !self.state.queue().is_empty() || !self.state.unread_completions().is_empty();
+            // One that waits for a limit to reset goes on then.
+            let unread =
+                self.state.resumes().is_none() && !self.state.unread_completions().is_empty();
+            let waits = !self.state.queue().is_empty() || unread;
 
             match waits && self.state.frame().is_some() {
                 true => self.begin(now),
@@ -679,6 +691,8 @@ impl Machine {
                 now,
             ),
             Input::Continue { attended } => self.go_on(attended, now),
+            Input::Resume { on } => self.go_on_at_reset(on),
+            Input::Due => self.due(now),
             Input::Completed(completion) => self.completed(completion, now),
             Input::Withdraw { inputs } => self.withdraw(inputs),
             Input::Steer => self.steer(now),
@@ -715,10 +729,11 @@ impl Machine {
     }
 
     /// Records a child completion, waking an idle session to deliver its digest.
+    /// One that waits for a limit to reset delivers it when it goes on.
     fn completed(&mut self, completion: Completion, now: Now) -> Result<()> {
         self.append(Record::Completion(completion))?;
 
-        if self.is_idle() {
+        if self.is_idle() && self.state.resumes().is_none() {
             self.begin(now)?;
         }
 
@@ -954,6 +969,18 @@ impl Machine {
     }
 
     fn finish(&mut self, outcome: Outcome, error: Option<Error>, now: Now) -> Result<()> {
+        self.finish_until(outcome, error, None, now)
+    }
+
+    /// Ends the turn, on a limit that resets at `resets_ms` when that is
+    /// known.
+    fn finish_until(
+        &mut self,
+        outcome: Outcome,
+        error: Option<Error>,
+        resets_ms: Option<Wall>,
+        now: Now,
+    ) -> Result<()> {
         let turn = self.state.turn().expect("only a running turn ends");
         // A turn cannot end with calls the reply made unanswered: the record
         // that ended it would be one no log folds. What became of them is
@@ -972,6 +999,7 @@ impl Machine {
             turn: turn.number,
             outcome,
             failure: error.map(|error| Failure::of::<()>(&Err(error))),
+            resets_ms,
             timing,
         }))?;
         self.stage = Stage::Idle;

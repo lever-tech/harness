@@ -412,6 +412,25 @@ Examples, and how each was checked:
   endpoint and printing the JSON above. The same holds for any provider
   whose plan is only visible where you logged in.
 
+### Going on when a limit resets
+
+A turn that fails on a limit says when it resets (`limit resets 14:00`),
+where the provider said so: with the refusal, else in the reading above.
+`/resume` (`alt+g r`) then has the session go on by itself at that time, and
+the bar says `goes on at 14:00` until it does. The same command takes it
+back, and so does a prompt. Nothing goes on that nobody asked for.
+
+By then the provider has usually let go of the context. One of more than
+60,000 tokens is therefore refreshed first, as `/compact` does it, rather
+than read again whole at the full price; within `cache_ttl` of the last
+request it is sent as it is.
+
+A yes is good for one time: a session that meets the limit again fails as
+any turn does, and waits for you. The wait is in the session's log, so it
+outlives a restart of the daemon, and a daemon that a session waits in does
+not leave for having no client. The machine has to be on: one that slept
+goes on within a minute of waking.
+
 ## Shells
 
 ```yaml

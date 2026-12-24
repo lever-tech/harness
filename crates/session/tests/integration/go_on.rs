@@ -203,6 +203,7 @@ fn gemini_go_on_builds_on_a_broken_reasoning_only_assistant_turn() {
             detail: None,
             at: None,
         }),
+        resets_ms: None,
         timing: Timing::default(),
     }));
 

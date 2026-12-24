@@ -120,3 +120,76 @@ fn run_goes_on_with_a_failed_turn_and_prints_its_answer() {
     let none = run(&["--session", "new", "--continue"]);
     assert_eq!(none.status.code(), Some(2));
 }
+
+/// A refusal that says when the limit resets in its body alone, two hours
+/// from where the test clock starts.
+fn limited() -> Vec<u8> {
+    let resets = lh_host::clock::Clock::test(None).wall().millis() / 1000 + 7200;
+    let body = format!(r#"{{"error":{{"type":"usage_limit_reached","resets_at":{resets}}}}}"#);
+
+    format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// The person says yes and leaves; the daemon is started anew before the
+/// limit resets, and nobody asks it for the session.
+#[test]
+fn a_session_told_to_go_on_at_the_reset_does_so_in_a_daemon_started_since() {
+    let (asked, came) = std::sync::mpsc::channel();
+    let provider = Peer::serve(2, move |index, stream| {
+        let reply = match index {
+            0 => limited(),
+            _ => response(&chat(None)),
+        };
+
+        stream.write_all(&reply).unwrap();
+        asked.send(index).unwrap();
+    });
+    let root = tempdir();
+    daemon::settings(root.path(), &provider);
+    let (mut owner, mut client) = Owner::start(root.path());
+    let session = daemon::create(&mut client, false);
+
+    client
+        .send(&Up::Prompt {
+            tag: 1,
+            session: session.clone(),
+            key: 1,
+            text: "only-prompt".into(),
+            load: Vec::new(),
+            files: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(ended(&client, &session), Outcome::Failed);
+    assert_eq!(came.recv_timeout(lh_testkit::HANG).unwrap(), 0);
+
+    client
+        .send(&Up::Resume {
+            tag: 2,
+            session: session.clone(),
+            on: true,
+        })
+        .unwrap();
+    loop {
+        match daemon::next(&client) {
+            Down::Done { tag: 2, .. } => break,
+            Down::Failed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+
+    drop(client);
+    owner.stop(libc::SIGTERM);
+    let (_owner, client) = Owner::start(root.path());
+    drop(client);
+
+    lh_testkit::advance(root.path(), std::time::Duration::from_secs(7201));
+    assert_eq!(came.recv_timeout(lh_testkit::HANG).unwrap(), 1);
+
+    let requests = provider.finish();
+    let messages = |request: usize| body(&requests[request])["messages"].clone();
+    assert_eq!(messages(0), messages(1));
+}

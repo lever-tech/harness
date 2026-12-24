@@ -43,6 +43,8 @@ fn ended(seq: Seq) -> Ended {
         outcome: Outcome::Completed,
         error: None,
         said: Some("finished".into()),
+        resets_ms: None,
+        resume_ms: None,
     }
 }
 
@@ -51,6 +53,7 @@ fn done(turn: u64, outcome: Outcome) -> Record {
         turn,
         outcome,
         failure: None,
+        resets_ms: None,
         timing: Timing::default(),
     })
 }
@@ -794,6 +797,7 @@ fn an_interrupted_turn_says_how_to_go_on() {
         turn: 1,
         outcome: Outcome::Failed,
         failure: Some(Failure::of::<()>(&Err(Error::new(CUT)))),
+        resets_ms: None,
         timing: Timing::default(),
     };
 
@@ -803,6 +807,7 @@ fn an_interrupted_turn_says_how_to_go_on() {
 
     let completed = Done {
         failure: None,
+        resets_ms: None,
         outcome: Outcome::Completed,
         ..done
     };

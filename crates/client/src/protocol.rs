@@ -61,7 +61,7 @@ pub enum Live {
 
 /// The version of what goes over a connection: `Up`, `Down` and all they
 /// hold. Owner and client must agree on it.
-pub const VERSION: u32 = 41;
+pub const VERSION: u32 = 42;
 
 /// Reserved client id for a parent session submitting prompts to a child agent.
 pub const PARENT_CLIENT: &str = "0000000000000000";
@@ -497,6 +497,10 @@ pub enum Up {
     /// the model is asked again with the context as it is, and no new
     /// message. `Done` or `Failed` answers by `tag`.
     Continue { tag: u64, session: String },
+    /// Have the session go on by itself when the limit its last turn failed
+    /// on resets, at the `resets_ms` its `Ended` names, or, with `on` false,
+    /// no longer. `Done` or `Failed` answers by `tag`.
+    Resume { tag: u64, session: String, on: bool },
     /// Change the session's settings; what is absent stays. An empty name
     /// clears it, and the effort `default` leaves the choice to the
     /// provider. Name changes commit immediately; while a request or call is

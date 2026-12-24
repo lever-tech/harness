@@ -31,6 +31,8 @@ pub struct Facts {
     pub can_compact: Option<bool>,
     /// Whether the owner would take a warm now.
     pub can_warm: Option<bool>,
+    /// Whether the last turn failed on a limit whose reset can be waited for.
+    pub can_resume: Option<bool>,
     /// Whether a turn or call of the session's runs now.
     pub running: Option<bool>,
     /// Whether a call waits for the person.
@@ -74,6 +76,7 @@ impl Facts {
             queue: Some(glance.queue.len()),
             can_compact: Some(runtime.can_compact),
             can_warm: runtime.can_warm,
+            can_resume: Some(crate::resets(mirror).is_some()),
             running: Some(mirror.status.is_some()),
             asking: Some(asking),
             points: Some(
@@ -138,6 +141,7 @@ impl Facts {
             Action::Withdraw => self.queue.is_none_or(|queue| queue > 0),
             Action::Compact => self.can_compact.unwrap_or(true),
             Action::Warm => self.can_warm.unwrap_or(true),
+            Action::Resume => self.can_resume.unwrap_or(true),
             Action::Timeline => self.points.unwrap_or(true),
             // A turn that does not run has nothing to stop.
             Action::Stop => self.running.unwrap_or(true),
@@ -193,6 +197,7 @@ mod tests {
             queue: Some(0),
             can_compact: Some(false),
             can_warm: Some(false),
+            can_resume: Some(false),
             running: Some(false),
             asking: Some(false),
             points: Some(false),
@@ -341,6 +346,7 @@ mod tests {
                     | Action::Withdraw
                     | Action::Compact
                     | Action::Warm
+                    | Action::Resume
                     | Action::Timeline
                     | Action::Stop
                     | Action::Review

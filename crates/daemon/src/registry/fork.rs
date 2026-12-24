@@ -71,6 +71,11 @@ pub(super) fn copied(
 
     scan::session_until(root, new, inbox, cancel).readable()?;
     unname(new, inbox);
+    let _ = inbox.send(Post::Mail {
+        id: new.into(),
+        // What the original goes on with, the copy does not do again.
+        mail: Mail::Input(Input::Resume { on: false }),
+    });
 
     Ok(())
 }

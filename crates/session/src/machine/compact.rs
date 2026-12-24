@@ -42,7 +42,7 @@ impl Machine {
 
     /// Counts the measured input plus local additions, or estimates the whole
     /// projection when no provider has measured it yet.
-    fn context_tokens(&self) -> u64 {
+    pub(super) fn context_tokens(&self) -> u64 {
         let measured = self.state.measured();
         let start = measured.map_or(0, |_| self.state.measured_len());
         let unmeasured = &self.state.context()[start..];

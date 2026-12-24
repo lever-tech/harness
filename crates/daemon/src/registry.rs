@@ -29,10 +29,11 @@ use lh_core::{
     error::{Error, Fact, Result},
     grant::Grant,
     model::Effort,
-    time::Moment,
+    time::{Moment, Wall},
     value::{Kind, Ref, VALUE_LIMIT},
 };
 use lh_host::{
+    clock::Clock,
     file::{self, Directory},
     objects::Objects,
     session::id,
@@ -64,6 +65,10 @@ pub const CHILDREN: &str = "0000000000000001";
 /// How long a shutdown waits for the sessions to stop before closing what
 /// is left where it is.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// How often the wall clock is looked at while a session waits to go on: a
+/// machine that slept, or whose clock was set, is late by this at most.
+const LOOK_MS: u64 = 60_000;
 
 /// What starts a session's actor.
 pub trait Host {
@@ -236,6 +241,9 @@ pub enum Post {
     /// else is here. With no turn running the owner leaves for it, as on
     /// `Close`. The reply is whether it leaves.
     Yield(Sink<bool>),
+    /// Nobody has been here for a while. The owner leaves as for `Yield`,
+    /// unless a session waits to go on by itself: nobody else would wake it.
+    Rest(Sink<bool>),
     /// Stops turns, then closes all actors: when every turn has stopped,
     /// or when `SHUTDOWN_WAIT` is up.
     Shutdown,
@@ -269,6 +277,14 @@ struct Entry {
     /// The mark of a stop sent to this session because a tree stop named
     /// one of its ancestors. Its cancelled turn is not news to its parent.
     stopped_under_parent: Option<u64>,
+}
+
+/// A session that goes on by itself.
+struct Wait {
+    at: Wall,
+    /// It was called: one that could not start is not called again for the
+    /// same wait, or a session that cannot open would be opened forever.
+    called: bool,
 }
 
 struct Known {
@@ -320,6 +336,11 @@ pub struct Registry<H> {
     /// When the registry stops taking turns and closes what is left: a
     /// shutdown's deadline, and `None` until one begins.
     shutdown_at: Option<Moment>,
+    /// The sessions that go on by themselves.
+    waits: BTreeMap<String, Wait>,
+    /// What tells that the time of one of them came: a registry that runs on
+    /// no clock calls none.
+    clock: Option<Clock>,
     /// Bounded filesystem jobs; cancelled and joined on drop.
     fs: fs::FsJobs,
 }
@@ -403,6 +424,8 @@ impl<H: Host> Registry<H> {
             used: 0,
             asked_seq: 0,
             shutdown_at: None,
+            waits: BTreeMap::new(),
+            clock: None,
             fs,
         };
         (registry, mailbox)
@@ -423,7 +446,41 @@ impl<H: Host> Registry<H> {
 
     /// When the registry wants `Post::Tick` unless other mail comes first.
     pub fn deadline(&self) -> Option<Moment> {
-        self.shutdown_at
+        let woken = self.clock.as_ref().and_then(|clock| {
+            let first = self.waiting().map(|(_, at)| at).min()?;
+            let left = first.since(clock.wall()).min(LOOK_MS);
+
+            Some(clock.moment().after(left))
+        });
+
+        self.shutdown_at.or(woken)
+    }
+
+    /// The sessions still to be called, and when.
+    fn waiting(&self) -> impl Iterator<Item = (&String, Wall)> {
+        (self.waits.iter())
+            .filter(|(_, wait)| !wait.called)
+            .map(|(id, wait)| (id, wait.at))
+    }
+
+    /// Calls each session whose time to go on by itself came. It is called
+    /// once: one that could not start stands as it is.
+    fn call_due(&mut self) {
+        let Some(clock) = &self.clock else {
+            return;
+        };
+        let now = clock.wall();
+        let due: Vec<String> = (self.waiting())
+            .filter(|(_, at)| *at <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        for id in due {
+            if let Some(wait) = self.waits.get_mut(&id) {
+                wait.called = true;
+            }
+            let _ = self.forward(&id, Mail::Input(Input::Due), None);
+        }
     }
 
     /// Begins a shutdown: no more turns are taken, and the sessions have
@@ -440,8 +497,15 @@ impl<H: Host> Registry<H> {
         self.run_paced(mailbox, None, clock);
     }
 
+    /// Has the registry call the sessions that go on by themselves when
+    /// `clock` says it is time.
+    pub fn wakes_by(&mut self, clock: &Clock) {
+        self.clock = Some(clock.clone());
+    }
+
     /// Runs the registry on `clock`, slicing waits when `clock` is synthetic.
-    pub fn run_on(self, mailbox: Receiver<Post>, clock: &lh_host::clock::Clock) {
+    pub fn run_on(mut self, mailbox: Receiver<Post>, clock: &Clock) {
+        self.wakes_by(clock);
         let cap = (!clock.runs()).then_some(std::time::Duration::from_millis(2));
         self.run_paced(mailbox, cap, || clock.moment());
     }
@@ -578,7 +642,11 @@ impl<H: Host> Registry<H> {
 
             Post::Tick => {}
 
-            Post::Yield(mut reply) => {
+            Post::Rest(mut reply) if self.waiting().next().is_some() => {
+                let _ = reply.send(false);
+            }
+
+            Post::Yield(mut reply) | Post::Rest(mut reply) => {
                 let idle = self.live.keys().all(|id| !self.busy(id));
 
                 let _ = reply.send(idle);
@@ -628,6 +696,9 @@ impl<H: Host> Registry<H> {
             }
         }
 
+        if self.shutdown_at.is_none() {
+            self.call_due();
+        }
         self.pump_completions();
         self.trim();
         true
@@ -1062,6 +1133,20 @@ impl<H: Host> Registry<H> {
         } else {
             None
         };
+
+        match brief.ended.as_ref().and_then(|ended| ended.resume_ms) {
+            Some(at) if idle => {
+                let called = self
+                    .waits
+                    .get(id)
+                    .is_some_and(|wait| wait.called && wait.at == at);
+
+                self.waits.insert(id.to_owned(), Wait { at, called });
+            }
+            _ => {
+                self.waits.remove(id);
+            }
+        }
 
         let known = Known {
             brief,

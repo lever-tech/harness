@@ -3,6 +3,7 @@
 use super::{
     Effect, Exchange, Interrupt, Machine, Now, Request, Sent, Stage,
     compact::{After, overflow, paused},
+    resume,
     warm::{self, cut},
 };
 use crate::retry::{self, Retries};
@@ -391,6 +392,7 @@ impl Machine {
             reasoning_field,
             status,
             retry_after_ms,
+            resets_ms,
             bytes,
             output_ms,
             answer_ms,
@@ -599,7 +601,11 @@ impl Machine {
                 }
                 // The provider's window is smaller than the count said.
                 RequestMode::Reply if forced_compact => self.compact_on_overflow(now),
-                RequestMode::Reply => self.finish(Outcome::Failed, Some(error), now),
+                RequestMode::Reply => {
+                    let resets = resume::resets(status, retry_after_ms, resets_ms, now.wall);
+
+                    self.finish_until(Outcome::Failed, Some(error), resets, now)
+                }
             },
         }
     }

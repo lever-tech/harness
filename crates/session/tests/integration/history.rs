@@ -89,6 +89,7 @@ fn done(turn: u64) -> Record {
         turn,
         outcome: Outcome::Completed,
         failure: None,
+        resets_ms: None,
         timing: Timing::default(),
     })
 }
@@ -992,6 +993,7 @@ fn cancelled_attempt_does_not_create_a_duplicate_failure_node() {
             turn: 1,
             outcome: Outcome::Cancelled,
             failure: None,
+            resets_ms: None,
             timing: Timing::default(),
         }),
     ]);
@@ -1019,6 +1021,7 @@ fn terminal_failure_is_not_duplicated_above_footer_while_retried_attempts_stay()
                 detail: detail.map(str::to_owned),
                 at: None,
             }),
+            resets_ms: None,
             timing: Timing::default(),
         })
     };

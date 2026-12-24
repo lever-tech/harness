@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 
 # The log format this auditor reads: `VERSION` in
 # `crates/session/src/record.rs`, which a format change bumps.
-VERSION = 36
+VERSION = 37
 
 # Every record a v30 log may hold, as `Record` names them. One of another type
 # is no record this auditor knows, and is counted rather than read.
@@ -56,6 +56,7 @@ TYPES = frozenset({
     "child",
     "completion",
     "done",
+    "resume",
 })
 
 # The log's name in its session's directory, and where an agent's session

@@ -341,6 +341,7 @@ pub fn exchange(result: Result<ModelResult, Error>, status: u16) -> Exchange {
         reasoning_field: None,
         status,
         retry_after_ms: None,
+        resets_ms: None,
         bytes: 0,
         output_ms: None,
         answer_ms: None,

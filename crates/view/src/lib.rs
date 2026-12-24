@@ -151,6 +151,27 @@ pub fn cache_held_ms(mirror: &Mirror, wall: Wall) -> Option<u64> {
     Some(lifetime.saturating_sub(age))
 }
 
+/// When the limit the session's last turn failed on resets, where the session
+/// could go on then.
+pub fn resets(mirror: &Mirror) -> Option<Wall> {
+    let ended = mirror.runtime.ended.as_ref()?;
+
+    ended.resets_ms.filter(|_| mirror.runtime.can_continue)
+}
+
+/// When the session goes on by itself, as the person had it do.
+pub fn resumes(mirror: &Mirror) -> Option<Wall> {
+    mirror.runtime.ended.as_ref()?.resume_ms
+}
+
+/// What a border says of a session that waits for a limit to reset.
+pub fn resuming(mirror: &Mirror, now: Option<Wall>, utc_offset_seconds: i32) -> Option<String> {
+    let at = resumes(mirror)?;
+    let at = page::lines::calendar::near(at, now, utc_offset_seconds);
+
+    Some(format!("goes on at {at}"))
+}
+
 /// What the cache part says, and how long lh's countdown for it has left.
 enum Warmth {
     /// lh's countdown still has the provider holding it, for this long.

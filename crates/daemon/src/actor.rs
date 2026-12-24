@@ -378,7 +378,7 @@ const BRIEF_LIMIT: usize = crate::log::RECORD_LIMIT + 64 * 1024;
 /// What a `.brief` holds: one more each time what it holds changes, so
 /// that a cache written before is read as stale and replayed rather than
 /// taken without what it lacks.
-const BRIEF_SHAPE: u32 = 2;
+const BRIEF_SHAPE: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct BriefKey {
@@ -1141,7 +1141,24 @@ impl<W: Workers> Actor<W> {
         attached: &[Attached],
         now: Now,
     ) -> Taken {
-        self.refresh(&input, now)?;
+        if let Err(refused) = self.refresh(&input, now) {
+            // Nobody is there to put right what kept it from going on by
+            // itself: it waits no longer, and stands as it failed.
+            if matches!(input, Input::Due) {
+                let effects = self.machine.handle(Input::Resume { on: false }, now);
+                let came = self.perform(effects, now);
+
+                self.finish(came)?;
+            }
+
+            return Err(refused);
+        }
+
+        // A refusal that names no wait may be of a limit the provider names
+        // the reset of elsewhere.
+        if let Input::Replied { exchange, .. } = &mut input {
+            exchange.resets_ms = self.limits().and_then(|limits| limits.resets(now.wall));
+        }
 
         self.opening = self.log.is_draft();
 

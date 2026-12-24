@@ -180,6 +180,24 @@ impl Limits {
         }
     }
 
+    /// When a request refused now is taken again: when the last of the
+    /// windows used up resets. Where the reading has none quite used up, the
+    /// fullest is taken to be the one, if it is at its limit: the reading is
+    /// a request old. A window that is only near its limit refuses nothing,
+    /// and is not waited for.
+    pub fn resets(&self, now: Wall) -> Option<Wall> {
+        let fullest = self.open(now).map(|w| w.used).fold(0.0, f64::max);
+        let full = fullest.min(1.0);
+        if full < OVER {
+            return None;
+        }
+
+        self.open(now)
+            .filter(|window| window.used >= full)
+            .filter_map(|window| window.reset_ms)
+            .max()
+    }
+
     /// How near the limit the fullest window still open is.
     pub fn level(&self, now: Wall) -> Option<Level> {
         let fullest = self.open(now).map(|w| w.used).fold(0.0, f64::max);

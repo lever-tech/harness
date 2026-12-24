@@ -120,6 +120,8 @@ pub struct State {
     /// The request for a reply that last failed in a turn, by its record:
     /// what that reply showed, if it is kept, is the record after it.
     failed_reply: Option<Seq>,
+    /// When the provider last took a request: it keeps the prefix from then.
+    accepted_at: Option<Wall>,
     /// What a reply that broke off had shown: text the model did not end.
     broken: BTreeSet<Source>,
     /// How the last turn ended, while no turn runs.
@@ -194,6 +196,7 @@ impl Default for State {
             proven: BTreeMap::new(),
             pending: None,
             failed_reply: None,
+            accepted_at: None,
             broken: BTreeSet::new(),
             ended: None,
             completions: BTreeMap::new(),
@@ -248,6 +251,16 @@ impl State {
     /// How the last turn ended, while no turn runs.
     pub fn ended(&self) -> Option<&Ended> {
         self.ended.as_ref()
+    }
+
+    /// When the provider last took a request.
+    pub fn accepted_at(&self) -> Option<Wall> {
+        self.accepted_at
+    }
+
+    /// When the session goes on by itself, as the person had it do.
+    pub fn resumes(&self) -> Option<Wall> {
+        self.ended.as_ref().and_then(|ended| ended.resume_ms)
     }
 
     /// The last non-empty assistant answer in the last ended turn.
@@ -678,6 +691,9 @@ impl State {
                 // carried are ones no later refusal can be blamed on. A
                 // summary carries messages the log does not name, so nothing
                 // it took is known from here.
+                if accepted(attempt) {
+                    self.accepted_at = attempt.ended_unix_ms;
+                }
                 if accepted(attempt)
                     && let Some(provider) = self.provider()
                 {
@@ -791,6 +807,14 @@ impl State {
                 // that answers it: nothing said the media was the cause, so
                 // the files go again, as they do when the retry is refused.
                 self.unanswered();
+            }
+
+            Record::Resume { at_ms } => {
+                require(self.turn.is_none())?;
+                let ended = self.ended.as_mut().ok_or_else(invalid)?;
+                require(at_ms.is_none() || ended.resets_ms.is_some())?;
+
+                ended.resume_ms = *at_ms;
             }
         }
 
@@ -980,6 +1004,7 @@ impl State {
         require(done.turn == turn.number && done.timing.valid())?;
         require(self.transcript.pending().is_empty())?;
         require((done.outcome == Outcome::Failed) == done.failure.is_some())?;
+        require(done.resets_ms.is_none() || done.failure.is_some())?;
 
         let answer = self.turn_answer.take();
 
@@ -991,6 +1016,8 @@ impl State {
             outcome: done.outcome,
             error: failure.and_then(|failure| failure.error.clone()),
             said: answer.as_ref().map(begins),
+            resets_ms: done.resets_ms,
+            resume_ms: None,
         });
         self.last_answer = answer;
         self.turn = None;

@@ -513,6 +513,9 @@ impl Connection {
                     Vec::new(),
                 );
             }
+            Up::Resume { tag, session, on } => {
+                self.submit(tag, session, Input::Resume { on }, Vec::new(), Vec::new());
+            }
             Up::Set {
                 tag,
                 session,

@@ -527,6 +527,7 @@ impl Coordinator {
                 .and_then(|now| lh_view::limits(mirror, now))
                 .map(|plan| plan.text),
             (self.zoom != Zoom::default()).then(|| self.zoom.name().to_owned()),
+            lh_view::resuming(mirror, self.wall_ms, self.utc_offset_seconds),
             pending_settings.then(|| "settings pending".to_owned()),
             pending.compact.then(|| "compacting next".to_owned()),
         ];

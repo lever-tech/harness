@@ -55,6 +55,7 @@ fn the_actor_answers_a_probe_from_its_workers() {
         reasoning_field: None,
         status: 0,
         retry_after_ms: None,
+        resets_ms: None,
         bytes: 0,
         output_ms: None,
         answer_ms: None,

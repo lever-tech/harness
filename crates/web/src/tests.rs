@@ -6717,3 +6717,44 @@ fn a_put_away_session_rings_only_inside_the_selected_tree() {
     page.down(&briefs(vec![with("s1/child", Phase::Approval, true)]));
     assert_eq!(rung(&mut page, 10_000, true, "all")["title"], "child");
 }
+
+#[test]
+fn a_session_stopped_by_a_limit_can_be_told_to_go_on_at_the_reset() {
+    let mut page = Page::new();
+    reach_online(&mut page);
+    page.act(json!({"type": "select", "session": SESSION}));
+    let resets = Wall::from_millis(1_700_000_000_000);
+    let head = |resume_ms| {
+        event(
+            SESSION,
+            Event::Head {
+                next: 0,
+                glance: Box::new(Glance::default()),
+                status: None,
+                runtime: lh_client::protocol::Runtime {
+                    can_continue: true,
+                    ended: Some(lh_client::roster::Ended {
+                        seq: 3,
+                        outcome: lh_client::record::Outcome::Failed,
+                        error: Some("HttpStatus".into()),
+                        said: None,
+                        resets_ms: Some(resets),
+                        resume_ms,
+                    }),
+                    ..Default::default()
+                },
+                catchup: Vec::new(),
+            },
+        )
+    };
+
+    let answer = page.down(&head(None));
+    assert!(!inert(&answer).contains(&"resume"));
+    let asked = run(&mut page, "resume", None);
+    assert_eq!(sent(&asked, "resume")[0]["on"], true);
+
+    let answer = page.down(&head(Some(resets)));
+    assert!(answer.to_string().contains("goes on at"), "{answer}");
+    let asked = run(&mut page, "resume", None);
+    assert_eq!(sent(&asked, "resume")[0]["on"], false);
+}

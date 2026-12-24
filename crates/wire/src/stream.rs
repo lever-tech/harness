@@ -9,7 +9,7 @@ use crate::{
     model::Wire,
     record::Frame,
     responses,
-    time::{Moment, Stretch},
+    time::{Moment, Stretch, Wall},
     usage::Usage,
 };
 use std::{
@@ -38,6 +38,9 @@ pub struct Exchange {
     pub status: u16,
     /// How long the provider asked to wait, after a 429 or 5xx.
     pub retry_after: Option<Duration>,
+    /// When a 429 says the limit resets, where its body says it and its head
+    /// named no wait.
+    pub resets: Option<Wall>,
     pub bytes: usize,
     pub output_ms: Option<Stretch>,
     pub answer_ms: Option<Stretch>,
@@ -92,6 +95,7 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         .retry_after
         .filter(|_| diagnostic::honors_retry_after(head.status))
         .map(Duration::from_secs);
+    let mut resets = None;
     let mut shown = (0, 0);
     let mut timed = Timed::default();
     let mut accounted = false;
@@ -147,7 +151,12 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
             let read = reply.take(8 * 1024).read_to_end(&mut bytes);
             let provider = match read {
                 Ok(_) => match json::value(&bytes) {
-                    Ok(value) => diagnostic::Provider::parse(&value),
+                    Ok(value) => {
+                        resets = (status == 429 && retry_after.is_none())
+                            .then(|| resets_at(&value))
+                            .flatten();
+                        diagnostic::Provider::parse(&value)
+                    }
                     Err(_) => diagnostic::Provider {
                         message: plain_body(&bytes),
                         ..Default::default()
@@ -215,12 +224,20 @@ pub fn decode<D: Decode>(mut decoder: D, reply: &mut dyn Reply, started: Moment)
         reasoning_field: decoder.reasoning_field(),
         status: head.status,
         retry_after,
+        resets,
         bytes: Reply::bytes(reply),
         output_ms: ms(timed.any),
         answer_ms: ms(timed.answer),
         request_id: head.request_id,
         affinity: head.affinity,
     }
+}
+/// When a refusal's body says the limit resets: ChatGPT writes it there, in
+/// Unix seconds, and sends no `Retry-After`.
+fn resets_at(body: &serde_json::Value) -> Option<Wall> {
+    let seconds = body.get("error")?.get("resets_at")?.as_u64()?;
+
+    seconds.checked_mul(1000).map(Wall::from_millis)
 }
 /// The final error the provider's own word names, where it names one.
 fn named(provider: &diagnostic::Provider) -> Option<Error> {
@@ -407,6 +424,33 @@ mod tests {
             assert_eq!(exchange.retry_after, None);
             assert_eq!(provider_fact(&err).message.as_deref(), Some(message));
         }
+    }
+
+    #[test]
+    fn a_429_whose_body_says_when_the_limit_resets_is_read_where_the_head_says_nothing() {
+        let read = |status, retry_after, resets_at: serde_json::Value| {
+            let body = json!({"error": {
+                "type": "usage_limit_reached",
+                "message": "The usage limit has been reached",
+                "resets_at": resets_at,
+            }});
+            let body = body.to_string();
+            let head = Head {
+                status,
+                retry_after,
+                ..Head::default()
+            };
+            let mut reply = FakeReply::new(head, body.as_bytes());
+
+            decode(chat::Decoder::default(), &mut reply, Moment::from_millis(0)).resets
+        };
+        let at = Some(Wall::from_millis(1_700_000_000_000));
+
+        assert_eq!(read(429, None, json!(1_700_000_000)), at);
+        assert_eq!(read(429, Some(5), json!(1_700_000_000)), None);
+        assert_eq!(read(500, None, json!(1_700_000_000)), None);
+        assert_eq!(read(429, None, json!("soon")), None);
+        assert_eq!(read(429, None, json!(u64::MAX)), None);
     }
 
     #[test]
