@@ -367,3 +367,75 @@ fn a_key_that_is_not_set_is_named_by_the_check_and_by_the_turn() {
     );
     assert!(said.contains("fix"), "{said}");
 }
+
+/// Every example of the manual that begins at the root of a file is one `lh`
+/// takes: what it copies from there, a person never has refused. An example
+/// may name records it leaves to the reader, which stand in here.
+#[test]
+fn every_example_of_the_manual_is_a_configuration() {
+    const MODEL: &str = "{id: m, provider: {endpoint: 'https://provider.invalid/x'}}";
+    let stand_ins = [
+        (
+            "providers",
+            "openai",
+            "{endpoint: 'https://provider.invalid/x'}",
+        ),
+        ("models", "small", MODEL),
+        ("servers", "files", "{command: [cat]}"),
+        ("profiles", "stand-in", "{model: models/small}"),
+    ];
+
+    let tmp = lh_testkit::tempdir();
+    let dir = tmp.path();
+    for mount in ["skills", "prompts"] {
+        fs::create_dir_all(dir.join(mount)).unwrap();
+    }
+
+    let manual = output(lh(dir).args(["config", "help"]));
+    lh_testkit::succeeded(&manual);
+    let manual = String::from_utf8(manual.stdout).unwrap();
+    let mut examples = 0;
+    let mut failed = Vec::new();
+
+    for part in manual.split("```yaml\n").skip(1) {
+        let (example, _) = part.split_once("```").unwrap();
+
+        // An indented one is a piece of the example before it.
+        if example.starts_with(' ') {
+            continue;
+        }
+
+        examples += 1;
+
+        let mut text = example.to_owned();
+        for (root, name, record) in stand_ins {
+            let line = format!("  {name}: {record}\n");
+            let head = format!("{root}:\n");
+
+            if text.contains(&format!("  {name}: ")) {
+                continue;
+            }
+
+            text = match text.contains(&head) {
+                true => text.replacen(&head, &(head.clone() + &line), 1),
+                false => text + &head + &line,
+            };
+        }
+
+        if !text.contains("default: ") {
+            text += "default: {profile: stand-in, model: models/small}\n";
+        }
+
+        fs::write(dir.join("config.yaml"), &text).unwrap();
+
+        let checked = output(lh(dir).args(["config", "check", "--config", "config.yaml"]));
+        if !checked.status.success() {
+            let told = String::from_utf8_lossy(&checked.stderr);
+
+            failed.push(format!("{text}\n{told}"));
+        }
+    }
+
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(examples >= 15, "{examples}");
+}

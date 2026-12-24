@@ -234,25 +234,21 @@ A provider keeps a prompt it has seen for a while, and a request that finds
 it there costs a fraction (measured: a twentieth to a tenth). No provider
 says whether it still has one. A model's `cache_ttl` is how long it keeps
 one after it last saw it: Claude is asked for it, and of any other it is
-your word. With it, the border of the draft says for how long the provider
+your word. With it, the status bar's `cache` part says for how long the provider
 still has the session's context (`warm 43m`), counted from when the provider
 was given the prompt: the request that measured it began the clock, and its
 own time in flight is already gone from it. `warm` is lh's countdown, not
 the provider's word, so it is right to within a request's length.
 
 When that countdown is out and nothing has measured the cache since, the
-border says `stale`, with what the next request costs if the provider has
+part says `stale`, with what the next request costs if the provider has
 let go (`stale $0.34`, with rates). That cost is a bound; `stale` is lh's
 own countdown being past its end, and whether the provider still holds the
 prompt, nothing says.
 
-A request that comes back says what the provider did, and the border repeats
+A request that comes back says what the provider did, and the part repeats
 that in place of the countdown while lh's countdown for that request has
-anything left. The words are ten columns at most, and `stale $0.34` eleven.
-Where the columns run short a longer word costs the row the count beside the
-person's name a little sooner: `miss:timer` keeps it at 34 columns and loses
-it at 33, `stale $0.34` at 35 and 34, where `miss` keeps it down to 30. The
-cache part itself always goes whole, never cut:
+anything left:
 
 - `warm 43m`: it served part of the prompt from what it kept, or wrote the
   prefix anew (`cache_write_tokens`), so the next request finds one again.
@@ -308,7 +304,7 @@ providers:
            reset: {header: x-codex-secondary-reset-at, form: epoch}}
 ```
 
-Each window is a `label` the border calls it by, 1 to 16 bytes without
+Each window is a `label` the status bar calls it by, 1 to 16 bytes without
 spaces (`5h`), the `used` header, and how that header writes it: `scale:
 percent` for `37`, `scale: fraction` for `0.37`. `reset` names the header
 that says when the window starts again, and how it writes it: `epoch` for
@@ -343,7 +339,7 @@ provider makes a request, in a thread of its own: no turn waits for it. It is
 killed at `timeout_s` (1 to 30, default 5), and of what it prints only the
 first `max_bytes` (512 to 65536, default 16384) are read. What it writes to
 stderr is captured and bounded, and reaches no surface at all: not the
-border, not the model. It runs no earlier than a request: loading, checking
+status bar, not the model. It runs no earlier than a request: loading, checking
 and showing a configuration run no command.
 
 ### The status bar
@@ -404,7 +400,7 @@ Examples, and how each was checked:
   client's own event, which says `used_percent` and `resets_at`. The client
   also carries `x-codex-window-id`, `x-codex-rate-limit-reached-type`,
   `x-codex-promo-message` and `x-codex-credits-{has-credits,unlimited,balance}`,
-  none of which the border shows.
+  none of which the status bar shows.
 - Claude subscriptions: the upstream names are
   `anthropic-ratelimit-unified-*`, unverified: nothing offline here was read
   to confirm them, and a plan's window may not be in them at all. An
@@ -465,8 +461,6 @@ session began; a record written in the file says what it says, and no more.
   built-in description of a shell applies, which a version brings anew.
 - `timeout_s` is the deadline of a call that names no `timeout`, 0 to 86400 (0 for no limit; default 60)
 - `max_timeout_s` is the longest `timeout` a call may ask for, 0 to 86400 (0 for no limit; default 86400)
-- `meter` (on a profile, off by default) appends a customizable status footer to every tool result using `template` (with `{session_id}`, `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`, `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`, `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}`, `{cwd}`), a host `command` that receives the same metrics as JSON on stdin, or both; bounded by `timeout_s` (1 to 30, default 2) and `max_bytes` (64 to 4096, default 512). `{cost}` is the money as every surface writes it (`$0.25`); `{cost_usd}` is the exact spend as a bare number with four decimals (`0.0500`), so a template writes its own sign as `${cost_usd}`. Both are empty for a plan, which has no dollars at all, and empty until a response has a price. `{limits}` is the plan's rate windows as the border says them (`5h 37% · 7d 12%`), and empty where the provider says nothing, no reading has come, or every window has reset. An empty placeholder spends nothing on itself: it takes one separator beside it with it — the first to its right, else the last to its left — where a separator is exactly one space, `·` or `|`, and one space. Placeholders that stand together, with nothing between them but spaces and marks, are one hole: the whole run spends one separator, and a mark between them goes with it. So `ctx 50% · {limits}` reads `ctx 50%` when the plan says nothing, `{limits} | {cost} | ctx` keeps one `|` between what is still said, and `a · {limits}{cost} · b` reads `a · b`. A `·` or `|` written without a space either side is the template's own text, and a hole spends none of it, with two exceptions: a mark standing between two empty placeholders goes with them (`a·{limits}·{cost}·y` reads `a·y`), and two of the same mark hugging a hole are one mark (`x·{limits}·y` reads `x·y`). Where a hole had no separator beside it, the space it stood in closes up; and what the template wrote before its first word stands, since only the end of a footer is closed.
-  seconds, 60 unless said.
 - `output_bytes` is the output the model reads of a call, 1024 to 1048576,
   32768 unless said.
 
@@ -510,7 +504,7 @@ moves, and no other conversation of the profile.
 begins with the profile's own, which is the row that takes the model away; a
 typed name that is no row is sent as the name typed. `/profile` and `/model`
 are the two commands that change what a session runs on; a model change is
-said once the next request is made, not on the border. In the draft, `ctrl+m`
+said once the next request is made, not in the status bar. In the draft, `ctrl+m`
 opens the same choice where the terminal reports Ctrl+M apart from Enter (the
 kitty keyboard protocol); a terminal that cannot sends Enter.
 
@@ -757,49 +751,68 @@ theme:
   not empty no color is used; attributes stay, and a role with a background
   of its own is shown reversed.
 
-## Border
+## Meter
 
-The border of the draft has two ends. At its left it says what the session
-and every agent beneath it has cost, then how much of the model's window the
-provider last counted as used. At its right it always says the session's
-name, after the right's parts and the answers the next key takes:
-
-```text
-─ $1.50 4% 1 agent at work ──────────── fake max y allow n deny esc later root ─
-```
-
-The rule and the space at either end of the border are given up where the
-columns run short and they would cost a word of what it says. Where the
-columns run shortest the name is cut, and the first answer stays whole.
-
-The cost is said once any response has a price, and it is the known sum,
-plainly, with no mark for what a failed call or an unpriced response may have
-spent besides. The context is said once the provider has counted one, against
-the model's `context_tokens` where the profile states a window (`41k` alone
-where it does not). After it, what the provider last said of the plan's rate
-windows, where the provider's record declares `limits`; see Limits.
-
-`border` lists what the border says of the session at its right, in the order
-written. A part with nothing to say is left out, and where the columns run
-short the last parts are: the order is also what matters most to you.
+`meter`, on a profile and off by default, adds a line to the end of every tool
+result: what the model should know of its own budget.
 
 ```yaml
-border: [profile, model, effort, cache]
+profiles:
+  builder:
+    meter: {template: "[ctx {context_pct}% · {limits} · {cost}]"}
 ```
 
-- `zoom`: how the history is shown, when it is not the level your own
-  file opens it at; see Zoom.
-- `profile`, `model`, `effort`: what the session runs on; the effort only
-  when you or the profile chose one.
-- `cache`: for how long the provider still has it, what the last request
-  found of it, or that lh's countdown has run out and what the next request
-  costs for it; see `cache_ttl` under Cost.
+- `template` is the line, 1 to 512 bytes. It may hold `{session_id}`,
+  `{profile}`, `{model}`, `{tool}`, `{turn}`, `{calls}`, `{context_tokens}`,
+  `{context_window}`, `{context_pct}`, `{input_tokens}`, `{cached_tokens}`,
+  `{output_tokens}`, `{cost}`, `{cost_usd}`, `{limits}`, `{elapsed_ms}` and
+  `{cwd}`.
+- `command` is a program here that is given the same values as JSON on its
+  stdin and prints the line. A meter has a template, a command, or both.
+- `timeout_s` is how long the command may take, 1 to 30 seconds, 2 unless said.
+- `max_bytes` cuts the line, 64 to 4096, 512 unless said.
 
-A file with no `border` says the profile and the effort it chose, since the
-model is what the profile names; `border: []` says nothing at its right. Like
-`theme`, the client reads it from its own file when it starts. Where the
-columns run short, the right's parts are kept before the left's cost and
-context.
+`{cost}` is written as everywhere else (`$0.25`), and `{cost_usd}` is the bare
+number (`0.2500`). Both are empty on a plan, and until a response has a price.
+`{limits}` is the plan's rate windows (`5h 37% · 7d 12%`), empty until the
+provider has said them.
+
+An empty value takes one separator beside it along, so `ctx 50% · {limits}`
+reads `ctx 50%`. A separator is a space, `·` or `|`, and a space.
+
+## Status bar
+
+The line under the draft says what the session is and does. The session's name
+stands at its right end, after the answers the next key takes.
+
+`status` lists what each side says, in its order. These are the defaults, and a
+side left out keeps its own:
+
+```yaml
+status:
+  left: [phase, profile, model, effort, context, cost, agents, $cwd]
+  right: [asks, running, plan]
+```
+
+- `phase`: what the session is doing, or when it retries.
+- `profile`, `model`: what the session runs on.
+- `effort`: how hard the model thinks, when the session offers another effort.
+- `context`: how full the context is, as a share of where it is refreshed.
+- `cost`: what the session and every agent beneath it have cost, once a response
+  has a price: the known sum, with no mark for what a failed or an unpriced
+  response may have spent besides.
+- `agents`: how many of the session's agents are at work.
+- `asks`, `running`: how many other sessions wait for you, and how many run.
+- `plan`: what the provider last said of the plan's rate windows; see Limits.
+- `cache`: for how long the provider still has the context; see `cache_ttl`
+  under Cost.
+- `zoom`: how the history is shown, when it is not the level your file opens it
+  at; see Zoom.
+- `$cwd`: where the session's first shell runs. `$NAME` is a variable of that
+  shell's `env`, and `$SHELL.NAME` one of the shell so named.
+
+A part with nothing to say is left out, and `[]` says nothing on that side. Like
+`theme`, the client reads `status` from its own file when it starts.
 
 ## Zoom
 
@@ -821,9 +834,8 @@ A file with no `zoom` opens at the story. One key, `ctrl+t`, goes around the
 three levels and says which you are at; changing level unfolds what you had
 opened by hand, because every block is then as the new level shows it.
 
-`border: [zoom]` says the level at the right of the draft whenever it is not
-the one your file opens at. So the border marks the times you have moved off
-the way you read, and says nothing while you are on it.
+The `zoom` part of the status bar says the level whenever it is not the one your
+file opens at.
 
 ## Notifications and keys
 
@@ -879,7 +891,7 @@ keys:
 ```
 
 A sequence is one key or two, `ctrl+s` or `alt+g t`: the first waits a moment
-for the second, and the border of the draft says which keys are waiting until
+for the second, and the status bar says which keys are waiting until
 it comes or the moment passes. Which commands have two keys, and what reaches
 each, is what the client's help lists under every key.
 
