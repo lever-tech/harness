@@ -88,6 +88,8 @@ pub(super) enum Fetch {
     Page,
     /// Keep fetching until record 0 arrives (`g g`).
     First,
+    /// Keep fetching while the timeline is open.
+    Timeline,
     /// Keep fetching until a prompt before the cursor arrives (`[ [`).
     PrevPrompt,
 }
@@ -103,8 +105,11 @@ pub(super) struct View {
     /// asking session id (`session -> call_id`).
     pub(super) deferred: BTreeMap<String, String>,
     /// A rewind asked for under this key, and the prompt that comes back
-    /// to the draft once the session has gone back.
+    /// to the draft once the session has gone back: empty where none does.
     pub(super) rewinding: Option<(u64, String)>,
+    /// The prompt the last rewind put in the draft. The next one takes it
+    /// out again where nothing of it was changed.
+    given: Option<String>,
     /// What the owner holds of the draft, and when what is typed is saved.
     pub(super) draft: Drafted,
     /// The warm asked for this session and not answered yet.
@@ -140,6 +145,7 @@ impl View {
             composer: Composer::new(),
             deferred: BTreeMap::new(),
             rewinding: None,
+            given: None,
             draft: Drafted::default(),
             warming: None,
             withdrawing: BTreeSet::new(),
@@ -181,9 +187,8 @@ impl View {
             for record in catchup {
                 if matches!(**record, Record::Rewind { .. })
                     && let Some((_, draft)) = self.rewinding.take()
-                    && self.restore_rewound(draft, recalled) == Restored::Unfit
                 {
-                    owed = Some("the prompt is in recall".to_owned());
+                    owed = self.went_back(draft, recalled);
                 }
             }
         }
@@ -202,7 +207,7 @@ impl View {
                 if matches!(**record, Record::Rewind { .. }));
         let mut rewind = None;
         if rewound && let Some((_, draft)) = self.rewinding.take() {
-            rewind = Some(self.restore_rewound(draft, recalled));
+            rewind = self.went_back(draft, recalled);
         }
 
         // Prompts that waited were given back: this client's, or any this
@@ -210,11 +215,7 @@ impl View {
         let mut withdrawn_files = Vec::new();
         let told = match &event {
             Event::Record { record, .. } if in_order_record => match &**record {
-                Record::Rewind { .. } => match rewind {
-                    Some(Restored::After) => Some("rewound: added after the draft".into()),
-                    Some(Restored::Unfit) => Some("the prompt is in recall".into()),
-                    Some(Restored::Alone) | None => None,
-                },
+                Record::Rewind { .. } => rewind,
                 Record::Withdrawn { inputs } => {
                     let given = withdrawn_own(&self.mirror, inputs, client, &self.withdrawing);
 
@@ -375,17 +376,38 @@ impl View {
         None
     }
 
-    /// Gives a prompt the session went back before back to the draft. One
-    /// the owner's recall holds is in the person's hands there: it fills an
-    /// empty draft, and where something is already typed the draft is left as
-    /// it is and the prompt is said to be in recall. One past the recall
-    /// window is nowhere else, so it follows what is typed, as text that was
-    /// never sent does: nothing a person typed is dropped, and nothing is
-    /// said to be somewhere it is not.
-    fn restore_rewound(&mut self, text: String, recalled: &dyn Fn(&str) -> bool) -> Restored {
-        match self.composer.is_empty() || !recalled(&text) {
-            true => self.restore(text),
-            false => Restored::Unfit,
+    /// The conversation stands where a rewind took it, and `text` is the
+    /// prompt that stood there, or nothing. The one an earlier rewind gave
+    /// back goes with the place it stood at, unless the person made it
+    /// theirs. Something else that is written stays: a prompt recall holds
+    /// is left there, and one it does not follows what is written. What the
+    /// person is to read of it is returned.
+    pub(super) fn went_back(
+        &mut self,
+        text: String,
+        recalled: &dyn Fn(&str) -> bool,
+    ) -> Option<String> {
+        if self
+            .given
+            .take()
+            .is_some_and(|given| given == self.composer.text())
+        {
+            self.composer.clear();
+        }
+        if text.is_empty() {
+            return None;
+        }
+        if !self.composer.is_empty() && recalled(&text) {
+            return Some("the prompt is in recall".into());
+        }
+
+        match self.restore(text.clone()) {
+            Restored::Alone => {
+                self.given = Some(text);
+                None
+            }
+            Restored::After => Some("rewound: added after the draft".into()),
+            Restored::Unfit => Some("the prompt is in recall".into()),
         }
     }
 

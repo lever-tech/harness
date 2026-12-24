@@ -5,7 +5,7 @@
 //! told where it cannot, and what it says while it waits are answered here,
 //! so that no two clients differ in what a command does.
 use crate::settings::Change;
-use lh_client::{history::Timeline, mirror::Mirror, protocol::Up, record::Seq};
+use lh_client::{mirror::Mirror, protocol::Up, record::Seq};
 use lh_core::{model::Effort, record::AGENT_MAX_LIMIT, tool::Builtin};
 
 /// Whether a notice says what happened, or that it did not.
@@ -114,26 +114,33 @@ impl Here<'_> {
         Ok((up, last.id))
     }
 
-    /// Stands the conversation at `to` again. Nothing is lost by it, so
-    /// nothing is asked. The words are the prompt's that stood there, which
-    /// are the person's again once the owner has gone back.
-    pub fn rewind(&self, tag: u64, to: Seq) -> Result<(Up, Option<String>), Said> {
+    /// Stands the conversation at the point `to` of the timeline. Nothing is
+    /// lost by it, so nothing is asked.
+    pub fn rewind(&self, tag: u64, to: Seq) -> Result<Back, Said> {
         let timeline = self.mirror.history().timeline();
-        let at = point_at(timeline, to).map_err(Unplaced::said)?;
+        let Some(point) = timeline.point(to) else {
+            let said = "not rewound: that is no point of the session shown";
+            return Err(Said::problem(said));
+        };
 
         if self.mirror.status.is_some() {
             return Err(Said::info("a turn runs: go back when it ends"));
         }
+        if point.here && point.prompt().is_none() {
+            return Err(Said::info("already here"));
+        }
         self.reach("rewound")?;
 
-        let draft = timeline.points()[at].prompt().map(str::to_owned);
-        let up = Up::Rewind {
+        let up = (!point.here).then(|| Up::Rewind {
             tag,
             session: self.session(),
             to,
-        };
+        });
 
-        Ok((up, draft))
+        Ok(Back {
+            up,
+            draft: point.prompt().unwrap_or_default().to_owned(),
+        })
     }
 
     /// Changes what the session is set to, and says where the change waits
@@ -304,57 +311,14 @@ pub fn whole(session: &str) -> Result<(), Said> {
     }
 }
 
-/// Why a point of the timeline is not one to go back to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unplaced {
-    /// The conversation stands there already: going back changes nothing.
-    Here,
-    /// The session holds no such point, or the window cannot place it.
-    Unknown,
-}
-
-impl Unplaced {
-    /// How this refusal reads.
-    pub fn said(self) -> Said {
-        match self {
-            Self::Here => Said::info("already here"),
-            Self::Unknown => Said::problem("not rewound: that is no point of the session shown"),
-        }
-    }
-}
-
-/// Which point of `timeline` going to `to` stands at, or why it is no way
-/// back. Every list of points and every jump keeps this one rule, so that
-/// none offers a jump another refuses.
-///
-/// Every point that names the state is asked, not the first of them alone.
-/// That is defensive: no log written today gives two points one `to` — a
-/// prompt sent where a branch ended takes that end's row rather than standing
-/// beside it — and the walk is what keeps a jump open where one was written
-/// that did.
-pub fn point_at(timeline: &Timeline, to: Seq) -> Result<usize, Unplaced> {
-    let mut why = Unplaced::Unknown;
-
-    for (at, point) in timeline.points().iter().enumerate() {
-        if point.to != to {
-            continue;
-        }
-        // A point the window cannot place is no state to go back to: what
-        // going there leaves is not for it to say.
-        if !timeline.placed(at) {
-            continue;
-        }
-        // The point the conversation is on changes nothing, and neither does
-        // the one on the way to it.
-        if timeline.here(at) || timeline.tip() == Some(at) {
-            why = Unplaced::Here;
-            continue;
-        }
-
-        return Ok(at);
-    }
-
-    Err(why)
+/// A way to a point of the timeline.
+pub struct Back {
+    /// What asks the owner for it: nothing where the conversation stands
+    /// there already.
+    pub up: Option<Up>,
+    /// The prompt that stood there, which is the person's to send again once
+    /// the conversation does. Empty where none did.
+    pub draft: String,
 }
 
 #[cfg(test)]

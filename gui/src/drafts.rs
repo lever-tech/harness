@@ -27,6 +27,8 @@ pub struct Draft {
     tries: u32,
     /// When it is to be saved, on the window's clock.
     due: Option<u64>,
+    /// The prompt the last rewind put here.
+    given: Option<String>,
 }
 
 /// A save to send.
@@ -196,6 +198,27 @@ impl Drafts {
         added
     }
 
+    /// The session went back to where `text` stood, or to no prompt. The
+    /// prompt an earlier rewind gave goes with the place it stood at, unless
+    /// the person made it theirs; what they wrote stays, and one `recalled`
+    /// is left in recall then.
+    pub fn went_back(&mut self, session: &str, text: &str, recalled: bool, now: u64) {
+        let draft = self.of(session);
+
+        if draft.given.take().is_some_and(|given| given == draft.text) {
+            draft.text.clear();
+            draft.caret = 0;
+            draft.due = Some(now + SAVE_MS);
+        }
+        let empty = draft.text.trim().is_empty();
+
+        if text.is_empty() || (recalled && !empty) {
+            return;
+        }
+        draft.given = empty.then(|| text.to_owned());
+        self.give_back(session, text, now);
+    }
+
     /// The draft written before there was a session is `session`'s.
     pub fn settle_new(&mut self, session: &str) {
         let Some(new) = self.0.remove(NEW) else {
@@ -341,6 +364,24 @@ mod tests {
         assert_eq!(drafts.get("a").text, "mine\n\nagain");
         assert!(!drafts.give_back("b", "again", 0));
         assert_eq!(drafts.get("b").text, "again");
+    }
+
+    #[test]
+    fn a_rewound_prompt_goes_with_its_place_and_never_what_is_written() {
+        let mut drafts = Drafts::default();
+
+        drafts.went_back("a", "two", true, 0);
+        assert_eq!(drafts.get("a").text, "two");
+        drafts.went_back("a", "one", true, 0);
+        assert_eq!(drafts.get("a").text, "one");
+        drafts.went_back("a", "", false, 0);
+        assert_eq!(drafts.get("a").text, "");
+
+        drafts.write("a", "mine", 4, 0);
+        drafts.went_back("a", "two", true, 0);
+        assert_eq!(drafts.get("a").text, "mine");
+        drafts.went_back("a", "", false, 0);
+        assert_eq!(drafts.get("a").text, "mine");
     }
 
     #[test]

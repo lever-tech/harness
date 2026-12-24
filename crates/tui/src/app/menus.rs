@@ -3,16 +3,17 @@
 //! A chosen command that needs something opens the next stage on top of the
 //! one it was chosen in, so going back is one stage at a time. One that
 //! needs nothing more runs, and the menu is gone.
-use super::{App, Intent, along};
+use super::{App, Intent, along, recall};
 use crate::{
     composer::{self, Chord},
     menu::{Item, Menu, Reading},
 };
 use lh_client::stats::{fmt_age, fmt_count, fmt_ms, fmt_number, fmt_rate};
 use lh_client::{
-    history::{Id, Node, Point},
+    history::{Id, Node},
     protocol::Up,
     record::Seq,
+    timeline::What,
 };
 use lh_core::tool::Builtin;
 use lh_core::{
@@ -23,11 +24,12 @@ use lh_core::{
 };
 use lh_front::keys::{Code, Key};
 use lh_view::{
-    ask::{AgentSetting, OWN, Standing},
+    ask::{AgentSetting, Back, OWN, Standing},
     command::{Action, Argument, COMMANDS, Command, Focus},
     page,
     settings::Change,
 };
+use std::collections::BTreeSet;
 
 pub(super) struct Stage {
     pub(super) menu: Menu<Choice>,
@@ -36,6 +38,9 @@ pub(super) struct Stage {
 
 pub(super) enum StageKind {
     List,
+    /// It lists where the conversation can stand, and grows as the log is
+    /// read back.
+    Timeline,
     /// The command palette opened by typing `/` on an empty draft.
     SlashPalette,
     /// The command that what is typed is for, when the text is the choice.
@@ -114,11 +119,10 @@ pub(super) enum Choice {
         session: String,
         listed: bool,
     },
-    /// Stand the conversation at a point of the timeline, by its place in
-    /// it: the prompt that was written there comes back to be sent again,
-    /// where one stood there.
+    /// Stand the conversation at the point of the timeline this record
+    /// names: a prompt that stood there comes back to be sent again.
     Point {
-        at: usize,
+        to: Seq,
     },
 }
 
@@ -591,75 +595,112 @@ impl App {
         })
     }
 
-    /// The points of the conversation a person can stand at again, as the
-    /// tree they make: a prompt under the state it was sent from, the calls of
-    /// a reply under the prompt that made it, and where a branch ended under
-    /// the last of them. It reads as the chat does,
-    /// oldest first, with the way to the point the conversation is in open;
-    /// the cursor is on that point, and a state before what the window holds
-    /// is a row of its own. A state that is no point's opens on the point
-    /// before it, and on nothing where it stands before the window's own.
+    /// Where the conversation can stand, as the tree its records make. It
+    /// reads as the chat does, oldest first, and opens on where the
+    /// conversation stands, every branch it left open to sight.
     pub(super) fn timeline(&self) -> Option<Stage> {
-        let timeline = self.view.mirror.history().timeline();
-        let points = timeline.points();
-        let current = timeline.current();
-
-        if points.is_empty() && !timeline.earlier() {
+        let (items, open, now) = self.points();
+        if items.is_empty() {
             return None;
         }
 
-        let mut items: Vec<Item<Choice>> = (points.iter().enumerate())
-            .map(|(index, point)| {
-                let (name, about, aside) = lh_view::point_words(point, current == Some(index));
+        let mut menu = Menu::new("timeline", items).reads(Reading::Down);
+        menu.opening(&open);
+        menu.opens_on(now);
 
-                item(&name, &about, aside, Choice::Point { at: index }).at(point.depth)
-            })
-            .collect();
+        Some(Stage {
+            menu,
+            kind: StageKind::Timeline,
+        })
+    }
 
-        // The conversation is before the first record the window holds: no
-        // point of it says where it is, and the row that does stands where
-        // the history begins.
-        let earlier = timeline.earlier();
-        if earlier {
-            let before = "before the history this window holds";
-            items.insert(0, item("earlier…", before, "now".to_owned(), Choice::None));
+    /// Lists the timeline anew once more of the log is read. Whether one is
+    /// open.
+    pub(super) fn relist_timeline(&mut self) -> bool {
+        let timeline = |stage: &Stage| matches!(stage.kind, StageKind::Timeline);
+        let Some(at) = self.menus.iter().position(timeline) else {
+            return false;
+        };
+        let (items, open, now) = self.points();
+        let menu = &mut self.menus[at].menu;
+        // The cursor is on no point only while the one it is to open on is
+        // still to be read.
+        let unplaced = matches!(menu.chosen(), Some(Choice::None));
+
+        menu.relist(
+            items,
+            |a, b| matches!((a, b), (Choice::Point { to: a }, Choice::Point { to: b }) if a == b),
+        );
+        menu.opening(&open);
+        if unplaced {
+            menu.opens_on(now);
         }
+        true
+    }
 
-        let mut stage = Stage {
-            menu: Menu::new("timeline", items).reads(Reading::Down),
-            kind: StageKind::List,
+    /// The rows of the timeline, those to be open, and the one the
+    /// conversation stands at. A row over them says there is more of the log
+    /// than was read.
+    fn points(&self) -> (Vec<Item<Choice>>, Vec<usize>, usize) {
+        let history = self.view.mirror.history();
+        let timeline = history.timeline();
+        let now = timeline.now();
+        let above = usize::from(history.first() > 0);
+
+        let mut items = Vec::new();
+        let mut open = BTreeSet::new();
+        // The rows on the way to `at` are open.
+        let mut show = |at: usize| {
+            let mut under = timeline.parent(at);
+
+            while let Some(at) = under {
+                open.insert(at + above);
+                under = timeline.parent(at);
+            }
         };
 
-        // Where the conversation is no point's state, the row it opens on is
-        // the end of the way to it: the point before it.
-        if let Some(at) = current.or(timeline.tip()) {
-            stage.menu.opening(&way_to(points, at));
-            stage.menu.opens_on(at);
+        if above > 0 {
+            let about = "before what was read of the log";
+            items.push(item("earlier…", about, String::new(), Choice::None));
         }
-        if earlier {
-            stage.menu.opens_on(0);
+        for (at, point) in timeline.points().iter().enumerate() {
+            let (name, about, aside) = lh_view::point_words(point, now == Some(at));
+
+            items.push(item(&name, &about, aside, Choice::Point { to: point.to }).at(point.depth));
+            // The calls of a turn stay closed under its prompt.
+            if !matches!(point.what, What::Call { .. }) || now == Some(at) {
+                show(at);
+            }
         }
-        Some(stage)
+
+        (
+            items,
+            open.into_iter().collect(),
+            now.map_or(0, |now| now + above),
+        )
     }
 
     /// Stands the conversation where a point of the timeline is. Nothing is
-    /// lost by it, so nothing is asked: a turn at work refuses it, and the
-    /// point the conversation is on changes nothing, whether it is in that
-    /// state or on the way past it.
-    fn back_to(&mut self, at: usize, intents: &mut Vec<Intent>) {
+    /// lost by it, so nothing is asked.
+    fn back_to(&mut self, to: Seq, intents: &mut Vec<Intent>) {
         self.menus.clear();
 
-        let timeline = self.view.mirror.history().timeline();
-        let Some(point) = timeline.points().get(at) else {
-            return;
-        };
-        let to = point.to;
-
         match self.here().rewind(self.tag + 1, to) {
-            Ok((up, draft)) => {
+            Ok(Back {
+                up: Some(up),
+                draft,
+            }) => {
                 self.tag += 1;
                 intents.push(Intent::Send(up));
-                self.view.rewinding = draft.map(|draft| (self.tag, draft));
+                self.view.rewinding = Some((self.tag, draft));
+            }
+            Ok(Back { up: None, draft }) => {
+                let written = &self.written;
+                let told = (self.view).went_back(draft, &|text| recall::recalls(written, text));
+
+                if let Some(told) = told {
+                    self.tell(told);
+                }
             }
             Err(said) => self.say_so(said),
         }
@@ -896,6 +937,7 @@ impl App {
             StageKind::Load
             | StageKind::Explain { .. }
             | StageKind::List
+            | StageKind::Timeline
             | StageKind::SlashPalette
             | StageKind::Sessions
             | StageKind::Search { .. }
@@ -1052,7 +1094,7 @@ impl App {
                 self.detach_all();
             }
 
-            Some(Choice::Point { at }) => self.back_to(at, intents),
+            Some(Choice::Point { to }) => self.back_to(to, intents),
 
             Some(Choice::Archive { session, listed }) => {
                 if listed {
@@ -1303,19 +1345,6 @@ pub(super) fn confirm(
     choice: Choice,
 ) -> Stage {
     listed(title, vec![item(name, about, aside, choice)])
-}
-
-/// The places of the points the way to `current` passes through: the
-/// branches that must be open for it to show.
-fn way_to(points: &[Point], current: usize) -> Vec<usize> {
-    let mut places = Vec::new();
-    let mut at = points[current].parent;
-
-    while let Some(parent) = at {
-        places.push(parent);
-        at = points[parent].parent;
-    }
-    places
 }
 
 /// Find a history node by its stable identity.

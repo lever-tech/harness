@@ -179,10 +179,10 @@ fn the_timeline_lists_the_points_and_going_back_sends_one() {
     assert_eq!(rows.len(), 3, "{rows:?}");
     assert!(rows[0].contains("one"), "{rows:?}");
     assert!(rows[1].contains("two"), "{rows:?}");
-    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert!(rows[2].starts_with("end"), "{rows:?}");
     assert!(rows[2].ends_with("now"), "{rows:?}");
 
-    // The cursor opens on the end of the branch, which is where the
+    // The cursor opens on the end of the conversation, which is where the
     // conversation is: going there sends nothing.
     assert!(enter(&mut app).is_empty());
     assert!(text(&mut app).contains("already here"));
@@ -196,25 +196,58 @@ fn the_timeline_lists_the_points_and_going_back_sends_one() {
 
     // The prompt comes back when the session has gone back, not before.
     app.handle(
-        recorded(8, serde_json::json!({"type": "rewind", "to": 0})),
+        recorded(8, serde_json::json!({"type": "rewind", "to": 4})),
         0,
     );
     assert_eq!(enter(&mut app).len(), 1, "the draft holds the prompt");
 
-    // Where the conversation went is where it stands now: going there again
-    // changes nothing, and says so.
+    // The conversation stands before the prompt now, which is the person's to
+    // send. Asking for it again needs no jump: it is given once more.
     timeline(&mut app);
     let rows = listed(&mut app);
-    assert!(rows[0].ends_with("now"), "{rows:?}");
+    assert!(rows[1].starts_with("two"), "{rows:?}");
+    assert!(rows[1].ends_with("now"), "{rows:?}");
     assert!(enter(&mut app).is_empty());
     assert_eq!(app.focus(), Focus::Composer);
-    assert!(text(&mut app).contains("already here"));
+    assert_eq!(enter(&mut app).len(), 1, "the draft holds the prompt again");
 }
 
 #[test]
-fn a_state_between_points_opens_on_the_point_before_it_and_goes_nowhere() {
-    // A rewind into the middle of a turn: the conversation stands at a state
-    // no point does, and the point before it is the one the way ends at.
+fn going_forward_again_shows_what_was_left_and_takes_the_prompt_back() {
+    let mut app = talked();
+    let to = |seq: u64, to: u64| recorded(seq, serde_json::json!({"type": "rewind", "to": to}));
+
+    // Back before `two`, and from there forward to where it ended.
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(enter(&mut app), rewind(1, 4));
+    app.handle(to(8, 4), 0);
+
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Down));
+    assert_eq!(enter(&mut app), rewind(2, 7));
+    app.handle(to(9, 7), 0);
+
+    // The timeline reads as it did before, and the draft is empty: the prompt
+    // is in the transcript again, and is not there to be sent twice.
+    timeline(&mut app);
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows[2].starts_with("end"), "{rows:?}");
+    assert!(rows[2].ends_with("now"), "{rows:?}");
+    enter(&mut app);
+    assert!(enter(&mut app).is_empty(), "nothing is left in the draft");
+
+    // And back again, as many times as the person likes.
+    timeline(&mut app);
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(enter(&mut app), rewind(3, 0));
+}
+
+#[test]
+fn a_state_no_prompt_stands_at_is_a_row_of_its_own() {
+    // A rewind into the middle of a turn: after `one` and before its answer.
     let mut app = talked();
     app.handle(
         recorded(8, serde_json::json!({"type": "rewind", "to": 1})),
@@ -223,23 +256,17 @@ fn a_state_between_points_opens_on_the_point_before_it_and_goes_nowhere() {
 
     timeline(&mut app);
     let rows = listed(&mut app);
-    assert_eq!(rows, ["▸ one"], "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert_eq!(rows[0], "one");
+    assert!(rows[1].starts_with("end"), "{rows:?}");
+    assert!(rows[1].ends_with("now"), "{rows:?}");
+    assert_eq!(rows[2], "two");
+    assert!(rows[3].starts_with("end"), "{rows:?}");
 
-    // The cursor opens on the point before the state, and no row says the
-    // conversation is on it: going to it would change the conversation.
-    assert!(enter(&mut app).is_empty());
-    assert!(text(&mut app).contains("already here"));
-
-    // The branches it holds are still there to open, and where the last one
-    // ended is a point to go to.
-    timeline(&mut app);
-    press(&mut app, Key::new(Code::Right));
+    // The cursor opens there, and what was left is right below it.
     press(&mut app, Key::new(Code::Down));
-    press(&mut app, Key::new(Code::Right));
     press(&mut app, Key::new(Code::Down));
-    let rows = listed(&mut app);
-    assert_eq!(rows.len(), 3, "{rows:?}");
-    assert_eq!(pointed(&enter(&mut app)), Some(6));
+    assert_eq!(pointed(&enter(&mut app)), Some(7));
 }
 
 /// A conversation whose second call failed: `one`, a reply that ran `ls` and
@@ -286,8 +313,14 @@ fn the_timeline_lists_the_calls_of_a_turn_and_going_before_one_sends_that_point(
     let mut app = ran();
     timeline(&mut app);
 
-    // The calls of the reply stand under the prompt that made it, each with
-    // what running it left, and the end of the branch under the last.
+    // The calls of a turn stay out of the way until they are asked for.
+    let rows = listed(&mut app);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0], "▸ one");
+
+    // They stand under the prompt they answer, each with what running it left.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Right));
     let rows = listed(&mut app);
     assert_eq!(rows.len(), 4, "{rows:?}");
     assert_eq!(rows[0], "▾ one");
@@ -298,9 +331,10 @@ fn the_timeline_lists_the_calls_of_a_turn_and_going_before_one_sends_that_point(
     assert!(rows[3].contains("end"), "{rows:?}");
     assert!(rows[3].ends_with("now"), "{rows:?}");
 
-    // Up from the end to the call that failed: going there is going back to
-    // the state before it, which is the result of the call before.
-    press(&mut app, Key::new(Code::Up));
+    // Down to the call that failed: going there is going back to the state
+    // before it, which is the result of the call before.
+    press(&mut app, Key::new(Code::Down));
+    press(&mut app, Key::new(Code::Down));
     assert_eq!(pointed(&enter(&mut app)), Some(4));
 
     // Nothing typed goes on from there: the call runs again with no prompt of
@@ -344,35 +378,26 @@ fn timeline(app: &mut App) {
 }
 
 #[test]
-fn the_timeline_hangs_each_branch_under_the_point_it_was_sent_from() {
+fn the_timeline_sets_a_way_that_was_left_in_under_what_it_left() {
     let mut app = branched();
     timeline(&mut app);
 
-    // The way to the point the conversation stands at is open, and the
-    // branch it was sent from hangs under the point before it. The branch
-    // the rewind left is closed, and its end with it.
-    let rows = listed(&mut app);
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    assert_eq!(rows[0], "▾ one");
-    assert_eq!(rows[1], "  ▸ two");
-    assert_eq!(rows[2], "  ▾ another");
-    assert!(rows[3].starts_with("      end"), "{rows:?}");
-    assert!(rows[3].ends_with("now"), "{rows:?}");
-
-    // Up to the branch the rewind left, and in under it: what it holds
-    // stands under it, its own end with it.
-    press(&mut app, Key::new(Code::Up));
-    press(&mut app, Key::new(Code::Up));
-    press(&mut app, Key::new(Code::Right));
+    // The conversation reads straight down, and the way the rewind left is in
+    // sight, one step in, after what it left from.
     let rows = listed(&mut app);
     assert_eq!(rows.len(), 5, "{rows:?}");
-    assert_eq!(rows[1], "  ▾ two");
-    assert!(rows[2].starts_with("      end"), "{rows:?}");
+    assert_eq!(rows[0], "▾ one");
+    assert_eq!(rows[1], "    two");
+    assert!(rows[2].starts_with("    end"), "{rows:?}");
     assert!(!rows[2].ends_with("now"), "{rows:?}");
+    assert_eq!(rows[3], "  another");
+    assert!(rows[4].starts_with("  end"), "{rows:?}");
+    assert!(rows[4].ends_with("now"), "{rows:?}");
 
-    // That end is a point of its own, and going there is going back to it.
-    press(&mut app, Key::new(Code::Down));
-    assert_eq!(pointed(&enter(&mut app)), Some(6));
+    // Where it ended is one jump away, however the conversation went on.
+    press(&mut app, Key::new(Code::Up));
+    press(&mut app, Key::new(Code::Up));
+    assert_eq!(pointed(&enter(&mut app)), Some(7));
 }
 
 #[test]

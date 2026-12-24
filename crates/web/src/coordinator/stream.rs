@@ -210,6 +210,7 @@ impl Coordinator {
         // A prompt this page asked to go back to before leaves the
         // transcript with the rewind, and is the person's to send again: it
         // is given back the moment the session went back, not before.
+        let mut went = None;
         let went_back = match &event {
             Event::Record { record, .. } => match **record {
                 Record::Rewind { to } => Some(to),
@@ -232,17 +233,7 @@ impl Coordinator {
             if self.notice.as_ref().map(|notice| notice.text.as_str()) == Some(GOING_BACK) {
                 self.notice = None;
             }
-            // A jump before a call leaves the draft alone: what it puts in the
-            // person's hands is a prompt's, and a call's is nothing.
-            if !text.is_empty() {
-                let recalled = self.recall.iter().any(|held| held.text == text);
-                returned = Some(Returned {
-                    session: session.clone(),
-                    text,
-                    why: "rewound",
-                    recalled: Some(recalled),
-                });
-            }
+            went = Some(text);
         }
 
         let recorded = if is_selected {
@@ -320,6 +311,9 @@ impl Coordinator {
         if let Some(returned) = returned {
             self.returned = Some(returned);
         }
+        if let Some(text) = went {
+            self.went_back(session.clone(), text);
+        }
         if let Some(notice) = withdrawn_notice {
             // What became of the prompt is what happened to it, whichever way
             // it went back: the terminal says both of these as it says what
@@ -363,6 +357,7 @@ impl Coordinator {
                 if is_selected {
                     self.blocks_dirty = true;
                 }
+                self.relist(&session);
             }
             PageOutcome::Disjoint => {
                 if is_selected {

@@ -19,7 +19,7 @@ use lh_client::{
 use lh_core::{conversation::PROMPT_LIMIT, policy::Approval};
 use lh_front::notify::{Need, Notify};
 use lh_view::{
-    ask::{Here, Said, point_at},
+    ask::{Here, Said},
     error_words,
     roster::label,
 };
@@ -455,46 +455,21 @@ impl Coordinator {
         });
     }
 
-    /// Goes back to before the prompt `block` names, once the person
-    /// confirms: the control the transcript draws on a prompt of this
-    /// session. A click that is no longer the control's says why it did
-    /// nothing, rather than nothing at all.
+    /// Goes back to before the prompt `block` names: the control the
+    /// transcript draws on a prompt of this session. A click that is no
+    /// longer the control's says why it did nothing.
     pub(super) fn rewind_block(&mut self, session: &str, block: &str) {
         if self.selected.as_deref() != Some(session) {
             self.tell_problem("not rewound: that is not the session on screen");
             return;
         }
-        if !self.ready() {
-            self.say_so(Said::offline("rewound"));
-            return;
-        }
-        if self.current_mirror().status.is_some() {
-            self.tell("a turn runs: go back when it ends");
-            return;
-        }
 
         // The context a rewind keeps is what was there before the prompt.
         let prompt = blocks::named(block).filter(|id| id.part == Part::User);
-        let Some(to) = prompt.and_then(|id| id.seq.checked_sub(1)) else {
-            self.tell_problem("not rewound: that is not a prompt");
-            return;
-        };
-        // What stands at the point before the prompt is what the confirmation
-        // says: the person's own words, or what a call asks for. A branch end
-        // stands before nothing, and the confirmation says that too.
-        let text = {
-            let timeline = self.current_mirror().history().timeline();
-            point_at(timeline, to).map(|at| lh_view::point_before(&timeline.points()[at]))
-        };
-        let text = match text {
-            Ok(text) => text,
-            Err(why) => {
-                self.say_so(why.said());
-                return;
-            }
-        };
-
-        self.rewind_confirm(session, to, text.as_deref());
+        match prompt.and_then(|id| id.seq.checked_sub(1)) {
+            Some(to) => self.back_to(session.to_owned(), to),
+            None => self.tell_problem("not rewound: that is not a prompt"),
+        }
     }
 
     /// Asks the session to go on with the turn that failed or was stopped,

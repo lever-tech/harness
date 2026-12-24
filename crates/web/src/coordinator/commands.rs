@@ -6,16 +6,16 @@
 use std::collections::BTreeMap;
 
 use super::{CHOICES_MOST, Coordinator};
-use crate::state::Ask;
+use crate::state::{Ask, Returned};
 use lh_client::{
-    history::Timeline,
     protocol::{Offer, Recalled, Up},
     record::Seq,
+    timeline::{Point, Timeline, What},
 };
 use lh_core::tool::Builtin;
 use lh_core::{model::Effort, record::Switch, text::prefix};
 use lh_view::{
-    ask::{OWN, point_at},
+    ask::{Back, OWN},
     command::{Action, COMMANDS, Command},
     roster::label,
     settings::Change,
@@ -33,7 +33,7 @@ const NEST: &str = "\u{a0}\u{a0}";
 /// The deepest nest a row of the timeline shows: a palette's name column is
 /// some twenty characters, and a row set in past this says nothing more by it.
 const NEST_MOST: usize = 4;
-/// The value of the row that stands for the history before the window: a
+/// The value of the row that reads more of the log: a
 /// point of the timeline is named by its number, which no row is.
 const EARLIER: &str = "earlier";
 /// What the page says between a jump and the record of it: the owner's answer
@@ -232,75 +232,20 @@ impl Coordinator {
                 None => self.tell_problem(format!("there is no effort {label}")),
             },
 
-            // Every point of the session's timeline is a point to go back
-            // to: before a prompt, or where a branch ended, as the tree they
-            // make. The conversation stands before what the window holds:
-            // the page before is read now, so that the next look has it, and
-            // a row says so.
-            (Action::Timeline, None) => {
-                let timeline = self.current_mirror().history().timeline();
-                let earlier = timeline.earlier();
-                // The row that says the window begins mid-log keeps its place
-                // at the head of a full list.
-                let room = CHOICES_MOST.saturating_sub(usize::from(earlier));
-                let mut rows = timeline_rows(&session, timeline, room);
-
-                if earlier {
-                    if self.older()
-                        && self.earlier_fits()
-                        && let Some(hot) = self.mirrors.get_mut(&session)
-                        && !hot.mirror.reading()
-                        && !hot.projection_cut
-                    {
-                        hot.further = true;
-                    }
-
-                    let before = "before the history this window holds";
-                    rows.insert(0, (format!("earlier… · {before}"), EARLIER.to_owned()));
-                }
-                if rows.is_empty() {
-                    self.tell("there is no prompt to go back to yet");
-                    return;
-                }
-
-                self.ask(command, None, rows);
+            (Action::Timeline, None) => self.timeline(command, &session),
+            // More of the log is read, and the list then opens again.
+            (Action::Timeline, Some(point)) if point == EARLIER => {
+                self.earlier(&session);
+                self.listing = self.further().then_some(session);
             }
-            // The row that says the conversation stands before the window:
-            // the page before it is read, as the transcript's own control
-            // reads it. `!` marks a jump the transcript confirmed.
             (Action::Timeline, Some(point)) => {
-                if point == EARLIER {
-                    self.earlier(&session);
-                    return;
-                }
-                let to = point.strip_suffix('!').unwrap_or(&point);
-                let to = to.rsplit_once(':').filter(|(of, _)| *of == session);
+                let to = point.rsplit_once(':').filter(|(of, _)| *of == session);
                 let Some(to) = to.and_then(|(_, to)| to.parse::<Seq>().ok()) else {
                     self.tell_problem("not rewound: that is no point of the session shown");
                     return;
                 };
 
-                // Nothing is lost by going back, so nothing is asked of a row
-                // of the palette's own, as in the terminal: it goes at once.
-                // What going there puts in the draft is the person's own
-                // words, where a prompt stands there: a call's row is no
-                // prompt to send again, and the draft is left as it is.
-                let mut draft = None;
-                let asked = self.ask_of(|here, tag| {
-                    let (up, words) = here.rewind(tag, to)?;
-                    draft = words;
-
-                    Ok((up, None))
-                });
-                let Some(tag) = asked else {
-                    return;
-                };
-
-                // The prompt leaves the transcript with the rewind, and is the
-                // person's again once the session went back, and no earlier:
-                // nothing of it goes into the draft before the record says so.
-                self.rewinding = Some((tag, session, to, draft.unwrap_or_default()));
-                self.tell(GOING_BACK);
+                self.back_to(session, to);
             }
 
             (Action::Switch(Builtin::Agent), None) => {
@@ -632,28 +577,79 @@ impl Coordinator {
             text,
             choices,
             hint: None,
+            now: None,
         });
     }
 
-    /// Asks the person to confirm going back to the point `to` of the
-    /// session shown: the one the palette's own `timeline` asks, said once
-    /// for both it and a prompt of the transcript. `text` is what was
-    /// written at the point, where a prompt stood there.
-    pub(super) fn rewind_confirm(&mut self, session: &str, to: Seq, text: Option<&str>) {
-        let Some(command) = COMMANDS
-            .iter()
-            .find(|command| command.action == Action::Timeline)
-        else {
-            self.tell_problem("not rewound: there is no timeline command");
-            return;
-        };
-        let what = match text {
-            Some(text) => format!("back to before: {}", shortened(text)),
-            None => "back to where that branch ended".into(),
-        };
-        let sure = (what, format!("{session}:{to}!"));
+    /// Offers where the conversation can stand, and opens on where it does.
+    fn timeline(&mut self, command: &'static Command, session: &str) {
+        let timeline = self.current_mirror().history().timeline();
+        // The row that reads more of the log keeps its place in a full list.
+        let older = self.older() && self.earlier_fits();
+        let mut rows = timeline_rows(session, &timeline, CHOICES_MOST - usize::from(older));
 
-        self.ask(command, None, vec![sure]);
+        if older {
+            rows.insert(0, ("earlier…".to_owned(), EARLIER.to_owned()));
+        }
+        if rows.is_empty() {
+            self.tell("there is no prompt to go back to yet");
+            return;
+        }
+        // It reads down, as the chat does, and the first choice of a list
+        // stands at its foot.
+        rows.reverse();
+
+        let now = timeline.now().map(|at| &timeline.points()[at]);
+        let now = now.map(|point| format!("{session}:{}", point.to));
+
+        self.ask(command, None, rows);
+        if let Some(ask) = &mut self.ask {
+            ask.now = now;
+        }
+    }
+
+    /// The timeline again, once the page of the log asked for from it came.
+    pub(super) fn relist(&mut self, session: &str) {
+        if self.listing.take_if(|listing| listing == session).is_none() {
+            return;
+        }
+        let command = COMMANDS.iter().find(|one| one.action == Action::Timeline);
+
+        if let Some(command) = command.filter(|_| self.selected.as_deref() == Some(session)) {
+            self.timeline(command, session);
+        }
+    }
+
+    /// Stands the conversation at the point `to` of the session shown.
+    /// Nothing is lost by it, so nothing is asked. What stood there is the
+    /// person's again once the session went back, and no earlier.
+    pub(super) fn back_to(&mut self, session: String, to: Seq) {
+        let tag = self.tag.saturating_add(1);
+
+        match self.here().rewind(tag, to) {
+            Ok(Back {
+                up: Some(up),
+                draft,
+            }) => {
+                self.tag = tag;
+                self.send(up);
+                self.rewinding = Some((tag, session, to, draft));
+                self.tell(GOING_BACK);
+            }
+            Ok(Back { up: None, draft }) => self.went_back(session, draft),
+            Err(said) => self.say_so(said),
+        }
+    }
+
+    /// Gives back the prompt that stood where the session went, or says that
+    /// none did.
+    pub(super) fn went_back(&mut self, session: String, text: String) {
+        self.returned = Some(Returned {
+            session,
+            recalled: Some(self.recall.iter().any(|held| held.text == text)),
+            text,
+            why: "rewound",
+        });
     }
 
     /// Asks which of the prompts written before goes into the draft.
@@ -809,41 +805,29 @@ fn row(name: &str, now: &str) -> String {
     }
 }
 
-/// The rows of the timeline, as the tree the points make: a prompt under the
-/// state it was sent from, the calls of a reply under the prompt that made
-/// them, and where a branch ended under the last of them, oldest first and
-/// set in by how deep they stand. A point `point_at` refuses is no row: going
-/// there changes nothing, or the window cannot say what it would leave. The
-/// list is given room for `room` rows, and says which ones it keeps.
+/// The rows of the timeline, set in by how deep they stand, as many of them
+/// as there is `room` for.
 fn timeline_rows(session: &str, timeline: &Timeline, room: usize) -> Vec<(String, String)> {
     let points = timeline.points();
+    let now = timeline.now();
     let rows: Vec<(usize, String)> = (points.iter().enumerate())
-        .filter(|(index, point)| point_at(timeline, point.to) == Ok(*index))
         .map(|(index, point)| {
-            let (name, about, went) = lh_view::point_words(point, false);
+            let (name, about, went) = lh_view::point_words(point, now == Some(index));
             let said: Vec<String> = [name, about, went]
                 .into_iter()
                 .filter(|part| !part.is_empty())
                 .collect();
             let said = said.join(" · ");
-            // A call row names the prompt it answers: a list set in by depth
-            // has no branch to read it from where that prompt is off the
-            // rows the page has room for.
-            let said = match point.call().is_some() {
-                true => match point
-                    .parent
-                    .and_then(|parent| points.get(parent))
-                    .and_then(|parent| parent.prompt())
-                {
-                    Some(prompt) => format!("{} › {said}", cut(prompt, PROMPT_MOST)),
-                    None => said,
-                },
-                false => said,
+            // A call names the prompt it answers: a list that is searched, or
+            // has no room for that prompt, says so nowhere else.
+            let under = timeline.parent(index).map(|at| &points[at]);
+            let said = match (&point.what, under.and_then(Point::prompt)) {
+                (What::Call { .. }, Some(prompt)) => {
+                    format!("{} › {said}", cut(prompt, PROMPT_MOST))
+                }
+                _ => said,
             };
 
-            // What the row shows is what it is told apart by: two prompts that
-            // differ past the cut read as one row here, and are told apart by
-            // the order they were written in.
             (index, shortened(&said))
         })
         .collect();
@@ -867,8 +851,7 @@ fn timeline_rows(session: &str, timeline: &Timeline, room: usize) -> Vec<(String
             (*index, said)
         })
         .collect();
-    let near = timeline.current().or_else(|| timeline.tip());
-    let rows = spent(rows, room, near);
+    let rows = spent(rows, room, now);
 
     (rows.into_iter())
         .map(|(index, said)| {

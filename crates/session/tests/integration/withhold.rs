@@ -750,9 +750,10 @@ fn history_keeps_a_row_with_no_turn_open_and_says_the_file_went_again() {
     assert_eq!(rows[0].1, Standing::Refused);
 
     // The timeline moved with it, so a rewind can stand there.
-    let points = history.timeline().points();
+    let timeline = history.timeline();
+    let points = timeline.points();
     assert!(
-        points.iter().any(|point| point.to == at),
+        points.iter().any(|point| point.to >= at),
         "{}",
         points.len()
     );

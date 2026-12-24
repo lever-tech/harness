@@ -5,7 +5,7 @@
 //! them: a fact not yet stated — a session whose head has not arrived, a
 //! profile list not read — leaves the command offered as it always was.
 use crate::command::{Action, Command};
-use lh_client::{history::Kind, mirror::Mirror, protocol::Offer};
+use lh_client::{history::Kind, mirror::Mirror, protocol::Offer, record::Record};
 use lh_core::model::Effort;
 use lh_core::tool::Builtin;
 use std::collections::BTreeMap;
@@ -76,7 +76,11 @@ impl Facts {
             can_warm: runtime.can_warm,
             running: Some(mirror.status.is_some()),
             asking: Some(asking),
-            points: Some(!mirror.history().timeline().points().is_empty()),
+            points: Some(
+                mirror.history().first() > 0
+                    || (mirror.history().records().iter())
+                        .any(|record| matches!(**record, Record::Message { .. })),
+            ),
             // A conversation is one a turn has written: a log with a header
             // and a frame and no turn has nothing to edit.
             conversation: Some(

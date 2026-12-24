@@ -565,6 +565,27 @@ fn the_chat_has_no_turn_a_rewind_left_behind() {
 }
 
 #[test]
+fn the_chat_going_forward_has_every_turn_going_back_left() {
+    let mut session = Session::new(auto());
+    session.prompt("first");
+    session.reply(answer("one"));
+    let back = session.log.len() as u64 - 2;
+    session.prompt("second");
+    session.reply(answer("two"));
+    let forward = session.log.len() as u64 - 1;
+    let whole = session.machine.state().chat(None);
+
+    for to in [back, forward, 0, forward] {
+        session.feed(Input::Rewind { to });
+    }
+
+    assert_eq!(session.machine.state().chat(None), whole);
+    assert_eq!(session.machine.state().chat_turns(), [1, 2]);
+    let turn = session.machine.state().chat(Some(2)).unwrap();
+    assert!(!turn.contains("rewound"), "{turn}");
+}
+
+#[test]
 fn compact_refusals_echo_the_sender_without_logging_or_deduplication() {
     let mut session = Session::new(auto());
     let before = session.log.len();

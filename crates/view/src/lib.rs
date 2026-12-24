@@ -27,9 +27,9 @@ mod limits;
 pub use limits::{Plan, limits, next_reset};
 
 use lh_client::{
-    history::{Point, What},
     mirror::Mirror,
     protocol::{CacheOutcome, WireError},
+    timeline::{Point, What},
 };
 use lh_core::time::Wall;
 use lh_core::tool::Builtin;
@@ -67,40 +67,27 @@ pub fn error_words(error: &WireError) -> String {
 }
 
 /// What a point of the timeline says in a list: what stands there, what it
-/// is, and what the right of its row holds — `now` where the conversation is
-/// on it, and how a call went otherwise.
+/// is, and what the right of its row holds: `now` where the conversation is,
+/// and how a call went otherwise.
 pub fn point_words(point: &Point, now: bool) -> (String, String, String) {
-    let aside = |went: String| match now {
-        true => "now".into(),
-        false => went,
-    };
-
-    match &point.what {
-        What::Prompt(text) => (text.clone(), String::new(), aside(String::new())),
-        // The end of a branch the conversation is on needs no words: nothing
-        // else of it is now.
-        What::End if now => ("end".into(), String::new(), "now".into()),
+    let (name, about, went) = match &point.what {
+        What::Prompt(text) => (text.clone(), String::new(), String::new()),
+        What::End if now => ("end".into(), String::new(), String::new()),
         What::End => (
             "end".into(),
             "where that branch ended".into(),
-            aside(String::new()),
+            String::new(),
         ),
-        What::Call(called) => (
+        What::Call { call, result } => (
             "call".into(),
-            crate::page::lines::calls::one_row(&called.call),
-            aside(crate::page::lines::calls::went(called.result.as_ref())),
+            page::lines::calls::one_row(call),
+            page::lines::calls::went(result.as_deref()),
         ),
-    }
-}
+    };
 
-/// What going to a point stands before: the person's own words where a
-/// prompt stands there, and what a call asks for where one stands before it.
-/// None where the point is the end of a branch.
-pub fn point_before(point: &Point) -> Option<String> {
-    match &point.what {
-        What::Prompt(text) => Some(text.clone()),
-        What::Call(called) => Some(crate::page::lines::calls::one_row(&called.call)),
-        What::End => None,
+    match now {
+        true => (name, about, "now".into()),
+        false => (name, about, went),
     }
 }
 

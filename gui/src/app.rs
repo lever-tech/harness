@@ -590,11 +590,19 @@ impl App {
                 self.say("this draft is not saved: the owner did not take it");
             }
         }
+        let (rewound, back): (Option<_>, _) = match returned {
+            Some(one) if one.why == "rewound" => (Some(one), None),
+            other => (None, other),
+        };
+        if let Some(one) = rewound {
+            let recalled = one.recalled == Some(true);
+            self.drafts
+                .went_back(&one.session, &one.text, recalled, self.now);
+            rewritten |= one.session == shown;
+        }
         for (session, text) in [
             refused.map(|refused| (refused.session, refused.text)),
-            returned
-                .filter(|returned| returned.recalled != Some(true) || self.edit.text.is_empty())
-                .map(|returned| (returned.session, returned.text)),
+            back.map(|back| (back.session, back.text)),
         ]
         .into_iter()
         .flatten()
@@ -618,7 +626,8 @@ impl App {
                 "zoom" => Some(self.state.zoom),
                 _ => None,
             });
-            self.palette = Some(Palette::ask(ask, now));
+            let own = ask.now.clone();
+            self.palette = Some(Palette::ask(ask, own.as_deref().or(now)));
         }
         self.rung.extend(notify);
 

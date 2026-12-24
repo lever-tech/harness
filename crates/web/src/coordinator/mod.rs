@@ -234,6 +234,8 @@ pub struct Coordinator {
     /// given back to the draft once the session went back to that point, and
     /// let go where the ask failed.
     rewinding: Option<(u64, String, Seq, String)>,
+    /// The session whose timeline opens again once more of its log is read.
+    listing: Option<String>,
     /// Per-session staged and in-flight uploads, shared with the terminal view.
     tray: lh_view::attachments::Tray,
     /// The tag the next answer carries for the file a page is to upload.
@@ -310,6 +312,7 @@ impl Default for Coordinator {
             refused: None,
             returned: None,
             rewinding: None,
+            listing: None,
             tray: lh_view::attachments::Tray::new(),
             upload_tag: None,
             ask: None,
@@ -543,6 +546,11 @@ impl Coordinator {
     /// There are records before the window shown.
     fn older(&self) -> bool {
         self.ready() && self.current_mirror().history().first() > 0
+    }
+
+    /// More of the log shown is to be read.
+    fn further(&self) -> bool {
+        self.current().is_some_and(|hot| hot.further)
     }
 
     fn earlier_fits(&self) -> bool {

@@ -99,6 +99,7 @@ impl Coordinator {
         // A jump the owner took but did not write is one nothing here can
         // settle: the page waits on it no longer.
         self.rewinding = None;
+        self.listing = None;
         self.review_focus = None;
         self.tray.lost();
         self.blocks_dirty = true;

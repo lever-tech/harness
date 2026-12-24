@@ -238,6 +238,9 @@ pub struct Ask {
     /// nothing to choose from. The page holds it there until something is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<&'static str>,
+    /// The value of the choice to open on, where the list says one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now: Option<String>,
 }
 
 /// One session of the list.
@@ -513,7 +516,8 @@ pub struct RetryOut {
 pub struct Returned {
     pub session: String,
     pub text: String,
-    /// `withdrawn`, `not sent` or `rewound`: text given back unsent is added
+    /// `withdrawn`, `not sent` or `rewound`, whose text is empty where the
+    /// session went to no prompt: text given back unsent is added
     /// below what is already written and said so there, and a prompt the
     /// session went back before is in recall where a draft is begun and the
     /// owner's recall holds it.

@@ -311,6 +311,7 @@ mod tests {
                 .map(|name| ((*name).into(), (*name).into()))
                 .collect(),
             hint: None,
+            now: None,
         }
     }
 

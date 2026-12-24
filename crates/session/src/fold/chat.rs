@@ -2,15 +2,18 @@
 //!
 //! A context is what requests send, and an edit or a refresh may leave
 //! nearly all of the conversation out of it. The chat is what was said and
-//! done whatever the context holds: every turn the log records, less what a
-//! rewind left behind. `lh_core::chat` says how it reads.
+//! done whatever the context holds: every turn on the way to where the
+//! conversation stands ([`Rewinds`]). `lh_core::chat` says how it reads.
 use super::State;
-use lh_client::record::{Entry, Outcome, Seq, Source};
+use lh_client::{
+    path::Rewinds,
+    record::{Entry, Outcome, Seq, Source},
+};
 use lh_core::{
     chat::{self, Item, Progress, Turn},
     conversation::{Message, ToolResult},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 /// What a record put into a turn.
 #[derive(Clone, Copy)]
@@ -23,6 +26,7 @@ enum Part {
     Refreshed,
 }
 
+#[derive(Clone)]
 struct Held {
     number: u64,
     from: Seq,
@@ -33,7 +37,9 @@ struct Held {
 
 #[derive(Default)]
 pub(super) struct Chat {
+    /// Every turn of the log, those a rewind left as well.
     turns: Vec<Held>,
+    rewinds: Rewinds,
 }
 
 impl Chat {
@@ -84,29 +90,32 @@ impl Chat {
         }
     }
 
-    /// The path is again what it was after record `to`: what came later is
-    /// off it, and a turn the rewind stands inside ends there.
+    /// The path is again what it was after record `to`.
     pub(super) fn rewound(&mut self, seq: Seq, to: Seq) {
-        self.turns.retain(|turn| turn.from <= to);
-
-        let Some(turn) = self.turns.last_mut() else {
-            return;
-        };
-
-        turn.parts.retain(|(at, _)| *at <= to);
-
-        if turn.ended.is_none_or(|(at, _)| at > to) {
-            turn.ended = Some((seq, "rewound"));
-        }
+        self.rewinds.push(seq, to);
     }
 
-    /// The turns a reader is shown: those in which something was said or
-    /// done. A turn that only refreshed the context has nothing to read.
-    fn shown(&self) -> Vec<&Held> {
+    /// The turns a reader is shown: those on the path in which something was
+    /// said or done. A turn that only refreshed the context has nothing to
+    /// read, and one the path left before its end stops there.
+    fn shown(&self) -> Vec<Held> {
+        let path = self.rewinds.path(Seq::MAX);
+        let on = |seq: Seq| path.iter().any(|span: &Range<Seq>| span.contains(&seq));
         let said = |(_, part): &(Seq, Part)| !matches!(part, Part::Refreshed);
 
-        self.turns
-            .iter()
+        (self.turns.iter())
+            .filter(|turn| on(turn.from))
+            .map(|turn| {
+                let mut turn = turn.clone();
+
+                turn.parts.retain(|(seq, _)| on(*seq));
+                if let Some((seq, how)) = &mut turn.ended
+                    && !on(*seq)
+                {
+                    *how = "rewound";
+                }
+                turn
+            })
             .filter(|turn| turn.parts.iter().any(said))
             .collect()
     }
@@ -114,7 +123,7 @@ impl Chat {
 
 /// Where the last message somebody sent is among `turns`: the turn that has
 /// it, how many parts of that turn come before it, and its record.
-fn last_sent(turns: &[&Held], typed: impl Fn(Seq) -> bool) -> Option<(usize, usize, Seq)> {
+fn last_sent(turns: &[Held], typed: impl Fn(Seq) -> bool) -> Option<(usize, usize, Seq)> {
     for (at, turn) in turns.iter().enumerate().rev() {
         for (index, (seq, part)) in turn.parts.iter().enumerate().rev() {
             if matches!(part, Part::Message) && typed(*seq) {
@@ -175,7 +184,7 @@ impl State {
             return settled;
         };
 
-        let held = shown[at];
+        let held = &shown[at];
         let mut before = self.turn_of(held, ..index).items;
         let mut after = self.turn_of(held, index + 1..).items;
 

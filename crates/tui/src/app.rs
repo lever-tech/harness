@@ -1843,6 +1843,12 @@ impl App {
                 }
             }
 
+            view::Fetch::Timeline => {
+                if !self.relist_timeline() || first == 0 {
+                    self.view.fetch = view::Fetch::None;
+                }
+            }
+
             view::Fetch::PrevPrompt => {
                 self.lay();
 

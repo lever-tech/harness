@@ -8,7 +8,10 @@
 //! the log, not of the context: an edit or compaction keeps them, and a rewind
 //! restores the bindings of the record it returns to.
 use super::Slot;
-use lh_client::record::{Seq, Source};
+use lh_client::{
+    path::Rewinds,
+    record::{Seq, Source},
+};
 use lh_core::{
     conversation::{CHAT, LOG, Message, ROOT, chat, listed, mounted, number, store_named},
     media::Media,
@@ -55,8 +58,6 @@ struct Produced {
 enum Change {
     Bind(String, Ref),
     Attach(String, Media),
-    /// A rewind: the bindings are again what they were after this record.
-    Restore(Seq),
 }
 
 #[derive(Default)]
@@ -73,6 +74,7 @@ pub(super) struct Names {
 
     /// Every change of a binding, in log order.
     changes: Vec<(Seq, Change)>,
+    rewinds: Rewinds,
     bound: BTreeMap<String, Ref>,
 
     /// Every loadable attachment bound by the log, by name.
@@ -156,7 +158,7 @@ impl Names {
         let (bound, attachments) = self.state_at(to);
         self.bound = bound;
         self.attachments = attachments;
-        self.changes.push((seq, Change::Restore(to)));
+        self.rewinds.push(seq, to);
         self.edited(seq, slots);
     }
 
@@ -294,37 +296,14 @@ impl Names {
 
     /// Every stored binding and attachment binding as they were after record `seq`.
     fn state_at(&self, seq: Seq) -> (BTreeMap<String, Ref>, BTreeMap<String, Media>) {
-        // Walk back through the rewinds: each one says where the bindings
-        // before it came from. Their destinations only decrease.
-        let mut spans = Vec::new();
-        let mut upto = seq;
-
-        loop {
-            let end = self.changes.partition_point(|(at, _)| *at <= upto);
-            let restore = (self.changes[..end].iter())
-                .rposition(|(_, change)| matches!(change, Change::Restore(_)));
-
-            match restore {
-                Some(index) => {
-                    spans.push((index + 1, end));
-
-                    let Change::Restore(to) = self.changes[index].1 else {
-                        unreachable!("found by its kind");
-                    };
-                    upto = to;
-                }
-                None => {
-                    spans.push((0, end));
-                    break;
-                }
-            }
-        }
-
         let mut bound = BTreeMap::new();
         let mut attachments = BTreeMap::new();
 
-        for (start, end) in spans.into_iter().rev() {
-            for (_, change) in &self.changes[start..end] {
+        for span in self.rewinds.path(seq.saturating_add(1)) {
+            let from = self.changes.partition_point(|(at, _)| *at < span.start);
+            let to = self.changes.partition_point(|(at, _)| *at < span.end);
+
+            for (_, change) in &self.changes[from..to] {
                 match change {
                     Change::Bind(name, value) => {
                         bound.insert(name.clone(), value.clone());
@@ -332,7 +311,6 @@ impl Names {
                     Change::Attach(name, file) => {
                         attachments.insert(name.clone(), file.clone());
                     }
-                    Change::Restore(_) => {}
                 }
             }
         }

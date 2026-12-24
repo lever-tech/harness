@@ -17,6 +17,7 @@ use crate::{
 };
 use lh_client::{
     approvals::relative_child,
+    history::Kind,
     mirror::Mirror,
     protocol::UploadedKind,
     record::Seq,
@@ -136,24 +137,18 @@ impl Coordinator {
             && self.current_mirror().runtime.can_continue
     }
 
-    /// The prompts of the transcript whose going back changes something: the
-    /// rows that draw the way back to the point before them, on the one rule
-    /// the palette's own rows keep. A turn at work or a window that has said
-    /// nothing draws none: a control that is no way back is no control.
+    /// The prompts of the transcript, each of which draws the way back to
+    /// before it, while no turn runs to refuse it.
     fn rewindable(&self) -> Vec<String> {
         if !self.ready() || self.current_mirror().status.is_some() {
             return Vec::new();
         }
-        let timeline = self.current_mirror().history().timeline();
-        let ids = (timeline.points().iter().enumerate())
-            .filter(|(at, point)| {
-                point.prompt().is_some() && lh_view::ask::point_at(timeline, point.to) == Ok(*at)
-            })
-            .filter_map(|(_, point)| Some(format!("{}:user", point.to.checked_add(1)?)));
-        // A page draws the newest blocks and no older one: a prompt past them
-        // is no row this list is read for, and the state says no more than
-        // the blocks it is sent beside can use.
-        let ids: Vec<String> = ids.collect();
+        let ids: Vec<String> = (self.current_mirror().history().nodes().iter())
+            .flat_map(|turn| &turn.children)
+            .filter(|node| matches!(node.kind, Kind::User(_)))
+            .map(|node| name(&Key::Node(node.id)))
+            .collect();
+        // A page draws the newest blocks and no older one.
         let past = ids.len().saturating_sub(BLOCKS_MOST);
 
         (ids.into_iter()).skip(past).collect()

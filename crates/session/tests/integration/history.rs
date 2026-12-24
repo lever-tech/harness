@@ -1,8 +1,9 @@
 //! The tree a log folds to, from records written by hand: the fold checks
 //! nothing, so each test says exactly what it is about.
 use lh_client::{
-    history::{End, History, Id, Kind, Node, What},
-    record::{Done, Edit, EditKind, Entry, Outcome, Record, Source},
+    history::{End, History, Id, Kind, Node},
+    record::{Done, Edit, EditKind, Entry, Outcome, Record, Seq, Source},
+    timeline::What,
 };
 use lh_core::time::Wall;
 use lh_core::{
@@ -183,48 +184,30 @@ fn named(history: &History) -> BTreeSet<Id> {
     distinct
 }
 
-/// One line per point of the timeline: its place, how deep it stands, what
-/// it is, and the point it hangs under.
+/// One line per point of the timeline, set in as it stands, and which one
+/// the conversation is at.
 fn timeline(history: &History) -> Vec<String> {
-    let points = history.timeline().points();
+    let timeline = history.timeline();
 
-    (points.iter().enumerate())
+    (timeline.points().iter().enumerate())
         .map(|(index, point)| {
             let what = match &point.what {
                 What::Prompt(text) => format!("{text:?}"),
                 What::End => "end".to_owned(),
-                What::Call(called) => {
-                    let state = called
-                        .result
-                        .as_ref()
-                        .map_or_else(|| "-".to_owned(), |result| result.headline());
+                What::Call { call, result } => {
+                    let went = (result.as_ref()).map_or("-".into(), |result| result.headline());
 
-                    format!(
-                        "call {}:{} {state}",
-                        called.call.id, called.call.function.name
-                    )
+                    format!("call {} {went}", call.id)
                 }
             };
-            let under = point
-                .parent
-                .map_or_else(|| "-".into(), |parent| parent.to_string());
+            let now = match timeline.now() == Some(index) {
+                true => " now",
+                false => "",
+            };
 
-            format!("{}{index} {what} under {under}", "  ".repeat(point.depth))
+            format!("{}{what} at {}{now}", "  ".repeat(point.depth), point.to)
         })
         .collect()
-}
-
-/// What stands at the point the conversation is in: a prompt's words, or
-/// the end of the branch it is on.
-fn current(history: &History) -> Option<&str> {
-    let points = history.timeline().points();
-    let current = history.timeline().current()?;
-
-    Some(match &points[current].what {
-        What::Prompt(text) => text.as_str(),
-        What::End => "end",
-        What::Call(called) => called.call.id.as_str(),
-    })
 }
 
 fn two_turns() -> Vec<Arc<Record>> {
@@ -352,12 +335,17 @@ fn an_edit_is_a_node_and_takes_nothing_away() {
     named(&history);
 }
 
+/// `records` with a rewind to each of `tos` after them.
+fn went(mut records: Vec<Arc<Record>>, tos: &[Seq]) -> Vec<Arc<Record>> {
+    records.extend(tos.iter().map(|to| Arc::new(Record::Rewind { to: *to })));
+    records
+}
+
 #[test]
 fn a_rewind_leaves_the_path_the_conversation_is_on() {
-    let mut records = two_turns();
     // Back to where the first two calls had their results.
-    records.push(Arc::new(Record::Rewind { to: 8 })); // 20
-    records.extend(log(vec![started(3), user("other way")]));
+    let mut records = went(two_turns(), &[8]); // 20
+    records.extend(log(vec![started(3), user("other way")])); // 21, 22
 
     let history = History::of(0, &records);
 
@@ -377,86 +365,94 @@ fn a_rewind_leaves_the_path_the_conversation_is_on() {
         ]
     );
     named(&history);
-
-    // The timeline keeps it: the calls of the turn as points of their own
-    // under its prompt, where the branch it left ended, and the prompt that
-    // went another way from the call before it.
-    assert_eq!(
-        timeline(&history),
-        [
-            "0 \"list\" under -",
-            "  1 call a:shell exit 0 under 0",
-            "  2 call b:shell exit 0 under 0",
-            "  3 call c:shell exit 0 under 0",
-            "    4 \"thanks\" under 3",
-            "      5 end under 4",
-            "    6 \"other way\" under 2",
-            "      7 end under 6",
-        ]
-    );
-    // The end the branch it left stood at is no end of the conversation's:
-    // the row `other way` goes on from is a branch's, and the end of the
-    // branch the conversation is on is the one it stands in.
-    assert_eq!(current(&history), Some("end"));
-
-    // Every end the tree held was after the point it went to: none of them
-    // stands in it now.
     assert_eq!(history.last_done(), None);
-}
 
-#[test]
-fn going_back_to_the_end_of_a_branch_stands_the_conversation_there() {
-    let mut records = two_turns();
-    records.push(Arc::new(Record::Rewind { to: 8 })); // 20
-    records.extend(log(vec![started(3), user("other way")])); // 21, 22
-    // Back to where the branch the first rewind left ended.
-    records.push(Arc::new(Record::Rewind { to: 19 })); // 23
-
-    let history = History::of(0, &records);
-
+    // The way it left stands one step in, right after what it left from, and
+    // the way it is on goes on straight down.
     assert_eq!(
         timeline(&history),
         [
-            "0 \"list\" under -",
-            "  1 call a:shell exit 0 under 0",
-            "  2 call b:shell exit 0 under 0",
-            "  3 call c:shell exit 0 under 0",
-            "    4 \"thanks\" under 3",
-            "      5 end under 4",
-            "    6 \"other way\" under 2",
-            "      7 end under 6",
-        ]
-    );
-    // The point it went to is the one the conversation stands at, and the
-    // state it left is a branch of its own.
-    assert_eq!(history.timeline().current(), Some(5));
-    assert_eq!(current(&history), Some("end"));
-    // The end it stands at is a point of the timeline already: the one the
-    // conversation went to, and no other.
-    assert_eq!(history.timeline().points().len(), 8);
-    assert_eq!(
-        outline(history.nodes()),
-        [
-            "0 turn 1 cut",
-            "  1 user list",
-            "  2 work",
-            "    2 failure Overloaded",
-            "    4 thought hm",
-            "    4 call a decided ran",
-            "    4 call b decided ran",
+            "\"list\" at 0",
+            "  call a exit 0 at 4",
+            "  call b exit 0 at 7",
+            "    call c exit 0 at 10",
+            "  \"thanks\" at 15",
+            "  end at 19",
+            "\"other way\" at 21",
+            "end at 22 now",
         ]
     );
 }
 
 #[test]
-fn branches_of_a_branch_hang_where_they_were_sent_from() {
-    // One, two, three: each prompt after the answer to the one before, and
-    // a rewind from the middle of the chain.
-    let records = log(vec![
+fn going_forward_shows_all_that_going_back_left() {
+    let whole = History::of(0, &two_turns());
+
+    // Back and forward once, twice, and by way of the very beginning.
+    for tos in [&[8, 19][..], &[8, 19, 1, 19], &[15, 0, 19]] {
+        let mut history = History::of(0, &two_turns());
+        for record in went(Vec::new(), tos) {
+            history.push(&record);
+        }
+
+        assert_eq!(outline(history.nodes()), outline(whole.nodes()), "{tos:?}");
+        assert_eq!(history.last_done(), whole.last_done());
+        assert_eq!(timeline(&history), timeline(&whole), "{tos:?}");
+
+        // Folded at once it is what it was record by record.
+        let folded = History::of(0, &went(two_turns(), tos));
+        assert_eq!(outline(folded.nodes()), outline(whole.nodes()));
+    }
+}
+
+#[test]
+fn a_timeline_lists_the_same_points_wherever_the_conversation_stands() {
+    let points = |tos: &[Seq]| {
+        let mut points = timeline(&History::of(0, &went(two_turns(), tos)));
+        for point in &mut points {
+            *point = point.trim_end_matches(" now").to_owned();
+        }
+        points
+    };
+
+    let before = points(&[]);
+    for to in [0, 4, 7, 10, 15, 19] {
+        assert_eq!(points(&[to]), before, "from record {to}");
+        assert_eq!(points(&[to, 19]), before, "back from record {to}");
+    }
+}
+
+#[test]
+fn a_path_through_both_ways_is_told_apart_from_the_way_it_left() {
+    let mut records = went(two_turns(), &[8]); // 20
+    records.extend(log(vec![started(3), user("other way")])); // 21, 22
+    let records = went(records, &[19]); // 23
+
+    // The conversation is on the first way again: the other one is the one
+    // that stands in.
+    assert_eq!(
+        timeline(&History::of(0, &records)),
+        [
+            "\"list\" at 0",
+            "  call a exit 0 at 4",
+            "  call b exit 0 at 7",
+            "  \"other way\" at 21",
+            "  end at 22",
+            "  call c exit 0 at 10",
+            "\"thanks\" at 15",
+            "end at 19 now",
+        ]
+    );
+}
+
+/// Three turns, a second way from after the first, two turns long, and a
+/// third way from the same place.
+fn three_ways() -> Vec<Arc<Record>> {
+    log(vec![
         started(1),
         user("one"),
         reply("", "first", &[]),
-        done(1),
+        done(1), // 3
         started(2),
         user("two"),
         reply("", "second", &[]),
@@ -464,8 +460,7 @@ fn branches_of_a_branch_hang_where_they_were_sent_from() {
         started(3),
         user("three"),
         reply("", "third", &[]),
-        done(3),
-        // Back to before `two`, then another way from there, and deeper.
+        done(3), // 11
         Record::Rewind { to: 4 },
         started(4),
         user("another"),
@@ -474,229 +469,172 @@ fn branches_of_a_branch_hang_where_they_were_sent_from() {
         started(5),
         user("deeper"),
         reply("", "deep", &[]),
-        done(5),
-        // Back to before `another`: a branch of the branch that went deeper.
+        done(5), // 20
         Record::Rewind { to: 13 },
         started(6),
-        user("third way"),
-    ]);
+        user("third way"), // 23
+    ])
+}
 
-    let history = History::of(0, &records);
+#[test]
+fn prompts_sent_from_one_state_stand_side_by_side() {
+    let history = History::of(0, &three_ways());
 
     assert_eq!(
         timeline(&history),
         [
-            "0 \"one\" under -",
-            "  1 \"two\" under 0",
-            "    2 \"three\" under 1",
-            "      3 end under 2",
-            "  4 \"another\" under 0",
-            "    5 \"deeper\" under 4",
-            "      6 end under 5",
-            "  7 \"third way\" under 0",
-            "    8 end under 7",
+            "\"one\" at 0",
+            "  \"two\" at 4",
+            "  \"three\" at 8",
+            "  end at 11",
+            "  \"another\" at 13",
+            "  \"deeper\" at 17",
+            "  end at 20",
+            "\"third way\" at 22",
+            "end at 23 now",
         ]
     );
-    assert_eq!(current(&history), Some("end"));
+    named(&history);
+    // The turns a rewind left before anything was said in them are none.
+    assert_eq!(
+        outline(history.nodes()),
+        [
+            "0 turn 1 done",
+            "  1 user one",
+            "  2 text first",
+            "22 turn 6 open",
+            "  23 user third way",
+        ]
+    );
 }
 
 #[test]
-fn a_window_that_begins_mid_log_marks_no_state_it_cannot_place() {
-    let mut records = two_turns();
-    // Back to before the first prompt, which the window does not hold.
-    records.push(Arc::new(Record::Rewind { to: 1 }));
+fn the_prompt_gone_back_to_is_the_one_the_conversation_is_at() {
+    // Three prompts were sent from one state: going to before any of them is
+    // the same state, and the one named is the one it is at.
+    for (to, at) in [
+        (4, "\"two\" at 4 now"),
+        (13, "\"another\" at 13 now"),
+        (22, "\"third way\" at 22 now"),
+    ] {
+        let history = History::of(0, &went(three_ways(), &[to]));
+        let timeline = timeline(&history);
 
-    // The window begins inside the first turn. The state `thanks` was sent
-    // from is no record of it, so that point stands at a state the window
-    // cannot place: no row says the conversation is there.
-    let window = History::of(9, &records[9..]);
-    assert_eq!(
-        timeline(&window),
-        ["0 \"thanks\" under -", "  1 end under 0"]
-    );
-    assert_eq!(window.timeline().current(), None);
-    assert!(
-        window.timeline().earlier(),
-        "the state is before the window"
-    );
-    for index in 0..window.timeline().points().len() {
-        assert!(!window.timeline().here(index), "point {index} is placed");
+        assert_eq!(
+            timeline.iter().filter(|row| row.ends_with("now")).count(),
+            1
+        );
+        assert!(timeline.iter().any(|row| row == at), "{timeline:?}");
+        assert!(history.timeline().point(to).unwrap().here);
     }
 }
 
 #[test]
-fn a_window_places_a_point_the_records_it_holds_say() {
-    let mut records = two_turns();
-    records.push(Arc::new(Record::Rewind { to: 1 })); // 20
-    // A turn of its own where the conversation went, which begins with the
-    // note that says what it works with: a record the window holds.
-    records.push(Arc::new(Record::Started {
-        turn: 3,
-        at_ms: Wall::from_millis(1),
-    })); // 21
-    records.push(Arc::new(said(Message::note("these tools".into())))); // 22
-    records.push(Arc::new(user("third"))); // 23
-
+fn a_window_that_begins_mid_log_says_what_stands_before_it() {
+    // Back to before the first prompt, which the window does not hold.
+    let records = went(two_turns(), &[1]);
     let window = History::of(9, &records[9..]);
 
-    // `thanks` is still unplaced; `third` was sent from the note's state,
-    // which the window holds, so it hangs under `thanks` and is where the
-    // conversation stands.
+    assert_eq!(
+        timeline(&window),
+        ["  call c exit 0 at 10", "\"thanks\" at 15", "end at 19"]
+    );
+    assert!(window.timeline().earlier());
+    assert!(window.nodes().is_empty());
+
+    // Another way from there is one the window holds, beside the one it
+    // began in.
+    let mut records = records;
+    records.extend(log(vec![
+        started(3),                                // 21
+        said(Message::note("these tools".into())), // 22
+        user("third"),                             // 23
+    ]));
+    let window = History::of(9, &records[9..]);
+
     assert_eq!(
         timeline(&window),
         [
-            "0 \"thanks\" under -",
-            "  1 end under 0",
-            "  2 \"third\" under 0",
-            "    3 end under 2",
+            "    call c exit 0 at 10",
+            "  \"thanks\" at 15",
+            "  end at 19",
+            "\"third\" at 22",
+            "end at 23 now",
         ]
     );
-    assert_eq!(current(&window), Some("end"));
     assert!(!window.timeline().earlier());
+    assert_eq!(
+        outline(window.nodes()),
+        ["21 turn 3 open", "  23 user third"]
+    );
 }
 
 #[test]
-fn a_branch_that_goes_on_takes_the_row_its_end_stood_at() {
+fn a_way_gone_back_to_goes_on_where_it_ended() {
     let records = log(vec![
-        started(1),               // 0
-        user("one"),              // 1
-        reply("", "first", &[]),  // 2
-        done(1),                  // 3
-        started(2),               // 4
-        user("two"),              // 5
-        reply("", "second", &[]), // 6
-        done(2),                  // 7
-        Record::Rewind { to: 4 }, // 8
-        Record::Rewind { to: 7 }, // 9
-        Record::Started {
-            turn: 3,
-            at_ms: Wall::from_millis(1),
-        }, // 10
+        started(1),                                // 0
+        user("one"),                               // 1
+        reply("", "first", &[]),                   // 2
+        done(1),                                   // 3
+        started(2),                                // 4
+        user("two"),                               // 5
+        reply("", "second", &[]),                  // 6
+        done(2),                                   // 7
+        Record::Rewind { to: 4 },                  // 8
+        Record::Rewind { to: 7 },                  // 9
+        started(3),                                // 10
         said(Message::note("these tools".into())), // 11
-        user("again"),            // 12
+        user("again"),                             // 12
     ]);
-
     let history = History::of(0, &records);
 
-    // The branch ended where it stood when the first rewind left it, and the
-    // conversation went back there. What goes on from that end is the branch
-    // going on: the row that said it ended is no end any more, and the
-    // prompt takes its place under the branch's last prompt.
     assert_eq!(
         timeline(&history),
         [
-            "0 \"one\" under -",
-            "  1 \"two\" under 0",
-            "    2 \"again\" under 1",
-            "      3 end under 2",
+            "\"one\" at 0",
+            "\"two\" at 4",
+            "\"again\" at 11",
+            "end at 12 now",
         ]
     );
-    assert_eq!(current(&history), Some("end"));
-    let current = history.timeline().current().unwrap();
-    assert!(
-        history.timeline().here(current),
-        "the end is where it stands"
-    );
-
-    // The prompt stands where the end it went on from stood: under the
-    // branch's last prompt, at the depth that end had.
-    let again = &history.timeline().points()[2];
     assert_eq!(
-        (again.prompt(), again.parent, again.depth),
-        (Some("again"), Some(1), 2)
-    );
-}
-
-#[test]
-fn a_turn_s_calls_are_points_of_their_own_under_its_prompt() {
-    let history = History::of(0, &two_turns());
-    let timeline = history.timeline();
-
-    // Each call the reply made is a point before it, hung at one depth under
-    // the prompt: the first at the state the reply left, and each after it at
-    // the state the call before left. The branch ends where the conversation
-    // stands, a row of its own under the last of them.
-    assert_eq!(
-        self::timeline(&history),
+        outline(history.nodes()),
         [
-            "0 \"list\" under -",
-            "  1 call a:shell exit 0 under 0",
-            "  2 call b:shell exit 0 under 0",
-            "  3 call c:shell exit 0 under 0",
-            "    4 \"thanks\" under 3",
-            "      5 end under 4",
+            "0 turn 1 done",
+            "  1 user one",
+            "  2 text first",
+            "4 turn 2 done",
+            "  5 user two",
+            "  6 text second",
+            "10 turn 3 open",
+            "  12 user again",
         ]
-    );
-    assert_eq!(current(&history), Some("end"));
-    assert!(timeline.here(5));
-
-    // The call a point stands before comes back with what it left.
-    let called = timeline.points()[3].call().expect("a point before a call");
-    assert_eq!(called.call.id.as_str(), "c");
-    assert_eq!(
-        called.result.as_ref().map(|result| result.headline()),
-        Some("exit 0".into())
     );
 }
 
 #[test]
 fn going_back_before_a_call_stands_the_conversation_there() {
-    // The first reply made two calls, and a rewind goes back to the reply: the
-    // point before its first call is where the conversation stands, and the
-    // ones after it are still rows to go to.
-    let mut records = two_turns();
-    records.push(Arc::new(Record::Rewind { to: 4 }));
-
-    let history = History::of(0, &records);
+    let history = History::of(0, &went(two_turns(), &[4]));
 
     assert_eq!(
         timeline(&history),
         [
-            "0 \"list\" under -",
-            "  1 call a:shell exit 0 under 0",
-            "  2 call b:shell exit 0 under 0",
-            "  3 call c:shell exit 0 under 0",
-            "    4 \"thanks\" under 3",
-            "      5 end under 4",
+            "\"list\" at 0",
+            "  call a exit 0 at 4 now",
+            "  call b exit 0 at 7",
+            "  call c exit 0 at 10",
+            "\"thanks\" at 15",
+            "end at 19",
         ]
     );
-    assert_eq!(current(&history), Some("a"));
-    assert!(history.timeline().here(1));
-    // The call it stands before is the one the turn goes on with, and its
-    // result is what the log says came of it.
-    let called = history.timeline().points()[1]
-        .call()
-        .expect("a point before a call");
-    assert_eq!(called.call.id.as_str(), "a");
-    assert!(called.result.is_some());
-}
-
-#[test]
-fn a_state_between_points_stands_the_point_before_it() {
-    // A rewind into the middle of a turn: the state is no point's, and the
-    // point before it is the one the way ends at.
-    let mut records = two_turns();
-    records.push(Arc::new(Record::Rewind { to: 8 }));
-
+    // The turn that runs it writes its result to the reply that made it.
+    let mut records = went(two_turns(), &[4]); // 20
+    records.extend(log(vec![started(3), allowed("a"), result("a")]));
     let history = History::of(0, &records);
-    let timeline = history.timeline();
 
-    assert_eq!(timeline.points().len(), 6);
-
-    // No row says the conversation is on it: it is past the point before it,
-    // the last call the reply made, and going there would change the
-    // conversation. `here` and `current` agree of every row there is, and
-    // that row is the one the timeline opens on.
-    assert_eq!(timeline.current(), None);
-    let tip = timeline.tip().unwrap();
-    let called = timeline.points()[tip]
-        .call()
-        .expect("a point before a call");
-    assert_eq!(called.call.id.as_str(), "b");
-    for index in 0..timeline.points().len() {
-        assert!(!timeline.here(index), "point {index} is where it stands");
-        assert_ne!(timeline.current(), Some(index), "point {index}");
-    }
+    assert!(outline(history.nodes()).contains(&"    4 call a decided ran".to_owned()));
+    assert!(history.waiting("a").is_none());
+    assert!(history.waiting("b").is_some());
 }
 
 mod mirror {

@@ -373,10 +373,10 @@ impl App {
             // These say what they need in the menu, and run from there.
             Action::Timeline => match self.timeline() {
                 Some(stage) => {
-                    // The conversation stands before what the window holds:
-                    // read the rest of the log, so that the next look has it.
-                    if self.view.mirror.history().timeline().earlier() {
-                        self.view.fetch = Fetch::First;
+                    // The way anywhere is in the whole log: what was not
+                    // read of it is read now, under the open list.
+                    if self.view.mirror.history().first() > 0 {
+                        self.view.fetch = Fetch::Timeline;
                     }
                     self.menus.push(stage);
                 }

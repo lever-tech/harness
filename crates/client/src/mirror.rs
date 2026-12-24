@@ -15,11 +15,7 @@ use crate::{
 };
 use lh_core::status::{Phase, Status};
 use serde::Serialize;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    io,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, io, sync::Arc};
 
 /// Encoded bytes a window keeps unless its client bounds it tighter.
 const WINDOW_BYTES: usize = 128 * 1024 * 1024;
@@ -175,8 +171,6 @@ pub struct Mirror {
     page: usize,
     max_records: usize,
     max_bytes: usize,
-    /// Records `history.first()..history.next()`.
-    records: VecDeque<Arc<Record>>,
     history: History,
     pub glance: Glance,
     pub status: Option<Status>,
@@ -207,7 +201,6 @@ impl Mirror {
             page: PAGE_RECORDS,
             max_records: usize::MAX,
             max_bytes: WINDOW_BYTES,
-            records: VecDeque::new(),
             history: History::new(0),
             glance: Glance::default(),
             status: None,
@@ -420,10 +413,8 @@ impl Mirror {
                     self.settle_inputs(&catchup, client);
                     for record in catchup {
                         self.history.push(&record);
-                        self.records.push_back(record);
                     }
                 } else {
-                    self.records.clear();
                     self.history = History::new(next);
                     self.bytes = WindowBytes::default();
                     self.trimmed = false;
@@ -475,7 +466,6 @@ impl Mirror {
                     self.fault = None;
                 }
                 self.history.push(&record);
-                self.records.push_back(record);
                 None
             }
 
@@ -557,10 +547,8 @@ impl Mirror {
         }
 
         self.bytes.add(first - 1, bytes);
-        for record in records.into_iter().rev() {
-            self.records.push_front(record);
-        }
-        self.history = History::of(from, self.records.make_contiguous());
+        let held = [&records[..], self.history.records()].concat();
+        self.history = History::of(from, &held);
         self.trim(self.max_bytes);
 
         let advanced = self.history.first() < first;
@@ -648,8 +636,8 @@ impl Mirror {
             return false;
         }
 
-        self.records.drain(..(keep - first) as usize);
-        self.history = History::of(keep, self.records.make_contiguous());
+        let kept = &self.history.records()[(keep - first) as usize..];
+        self.history = History::of(keep, kept);
         self.resume = self.resume.map(|resume| resume.max(keep));
         self.trimmed = true;
         self.capped = true;

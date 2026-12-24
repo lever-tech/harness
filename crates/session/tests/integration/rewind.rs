@@ -1,10 +1,10 @@
 //! Going back to an earlier context, and forward again.
 use super::common::*;
 use lh_client::{
-    history::History,
+    history::{History, Kind},
     record::{Record, Seq, Source},
 };
-use lh_core::conversation::End;
+use lh_core::conversation::{End, Message};
 use lh_session::{
     fold::{Slot, State},
     machine::{Effect, Input},
@@ -98,23 +98,13 @@ fn a_rewind_restores_an_earlier_context_and_a_later_one_goes_forward_again() {
 }
 
 /// The timeline of a session says the conversation is at a point exactly
-/// when the fold's own context there is the one in force: where the timeline
-/// places a point and where the fold does cannot disagree.
+/// when the fold's own context there is the one in force, and always has one
+/// point it is at.
 fn placed(session: &Session) {
-    let state = session.machine.state();
-    let now = sources(state.context());
-    let history = folded(session);
+    placed_in_window(session, 0);
+    let timeline = folded(session).timeline();
 
-    for (index, point) in history.timeline().points().iter().enumerate() {
-        let then = (state.context_at(point.to)).map(|slots| sources(&slots));
-
-        assert_eq!(
-            history.timeline().here(index),
-            then.as_ref() == Some(&now),
-            "point {index} at record {}",
-            point.to
-        );
-    }
+    assert!(timeline.points().is_empty() || timeline.now().is_some());
 }
 
 /// The calls of the context that have no result yet, in order.
@@ -124,10 +114,8 @@ fn pending(session: &Session) -> Vec<String> {
     (calls.iter()).map(|call| call.id.to_string()).collect()
 }
 
-/// The same, for a window of the log that begins at record `first`: a point
-/// the window places is where the conversation stands exactly when the fold's
-/// own context there is the one in force, and one it cannot place is never
-/// where it is. How many points the window places.
+/// The same, for a window of the log that begins at record `first`. How many
+/// points it has.
 fn placed_in_window(session: &Session, first: Seq) -> usize {
     let state = session.machine.state();
     let now = sources(state.context());
@@ -136,38 +124,23 @@ fn placed_in_window(session: &Session, first: Seq) -> usize {
         .cloned()
         .map(Arc::new)
         .collect();
-    let history = History::of(first, &records);
-    let timeline = history.timeline();
+    let timeline = History::of(first, &records).timeline();
 
-    let mut placed = 0;
-
-    for (index, point) in timeline.points().iter().enumerate() {
+    for point in timeline.points() {
         let then = (state.context_at(point.to)).map(|slots| sources(&slots));
 
-        match timeline.placed(index) {
-            true => {
-                placed += 1;
-
-                assert_eq!(
-                    timeline.here(index),
-                    then.as_ref() == Some(&now),
-                    "point {index} of the window from {first}"
-                );
-            }
-            false => assert!(
-                !timeline.here(index),
-                "point {index} of the window from {first} is where it stands"
-            ),
+        assert!(then.is_some(), "record {} names no context", point.to);
+        // A state from before the window is said to be nobody's.
+        if point.here || !timeline.earlier() {
+            assert_eq!(
+                point.here,
+                then.as_ref() == Some(&now),
+                "the point at record {} of the window from {first}",
+                point.to
+            );
         }
     }
-
-    // A state the window cannot place is on no row: none says it is where the
-    // conversation stands.
-    if timeline.earlier() {
-        assert_eq!(timeline.current(), None);
-    }
-
-    placed
+    timeline.points().len()
 }
 
 /// The records a context holds, by the record each came from.
@@ -196,14 +169,13 @@ fn going_to_where_a_branch_ended_restores_its_context() {
     assert_eq!(context(&session), ["one", "first"]);
 
     let history = folded(&session);
-    let points = history.timeline().points();
+    let timeline = history.timeline();
+    let points = timeline.points();
     let ended = points.last().filter(|point| point.prompt().is_none());
-    let ended = ended.expect("the branch the rewind left has an end");
-    let (to, parent) = (ended.to, ended.parent);
+    let to = ended.expect("the way the rewind left has an end").to;
 
-    // It hangs under the prompt whose branch it ends.
-    let under = parent.map(|parent| &points[parent]);
-    assert_eq!(under.and_then(|point| point.prompt()), Some("two"));
+    // It stands under the prompt it goes on from.
+    assert_eq!(points[points.len() - 2].prompt(), Some("two"));
 
     // Going there restores exactly what that branch's last request sent.
     rewind(&mut session, to);
@@ -221,8 +193,11 @@ fn going_to_where_a_branch_ended_restores_its_context() {
         );
     }
     let history = folded(&session);
-    let current = history.timeline().current().expect("a point is current");
-    assert_eq!(history.timeline().points()[current].prompt(), None);
+    let now = history
+        .timeline()
+        .now()
+        .expect("the conversation is at a point");
+    assert_eq!(history.timeline().points()[now].prompt(), None);
 }
 
 #[test]
@@ -485,4 +460,90 @@ fn rewind_clears_stale_ended_and_last_answer() {
     let replayed = lh_session::fold::State::replay(&session.log).unwrap();
     assert_eq!(replayed.ended(), None);
     assert_eq!(replayed.last_answer(), None);
+}
+
+/// Wherever the conversation went before, every other point the timeline has
+/// is one the session goes to, and there the context, the transcript and the
+/// timeline are what they were.
+#[test]
+fn every_point_can_be_gone_to_however_the_conversation_came_here() {
+    fn transcript(history: &History) -> Vec<String> {
+        let nodes = history.nodes().iter().flat_map(|turn| &turn.children);
+
+        nodes
+            .filter_map(|node| match &node.kind {
+                Kind::User(said) => Some(said.content()?.to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn prompts(session: &Session) -> Vec<String> {
+        let slots = session.machine.state().context().iter();
+        let user = slots.filter(|slot| matches!(&*slot.message, Message::User(_)));
+
+        texts(user.map(|slot| &*slot.message))
+    }
+
+    for seed in 1..=20u64 {
+        let mut session = Session::new(auto());
+        let mut random = seed;
+        let mut next = |below: usize| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) as usize % below
+        };
+
+        for step in 0..14 {
+            if step == 0 || next(2) == 0 {
+                let waiting = pending(&session);
+                session.effects.clear();
+                session.prompt(&format!("prompt {step}"));
+
+                // A prompt sent before calls still to come runs them first.
+                for call in &waiting {
+                    session.ran(call, End::exited(0));
+                }
+                if next(2) == 0 {
+                    let (a, b) = (format!("a{step}"), format!("b{step}"));
+
+                    session.reply(calls(&[(&a, "one"), (&b, "two")]));
+                    session.ran(&a, End::exited(0));
+                    session.ran(&b, End::exited(0));
+                }
+                session.reply(answer(&format!("answer {step}")));
+            }
+
+            let before = folded(&session).timeline();
+            let others = || before.points().iter().filter(|point| !point.here);
+            let count = others().count();
+            assert!(count > 0);
+            let to = others().nth(next(count)).expect("a point").to;
+
+            session.effects.clear();
+            rewind(&mut session, to);
+
+            let refusals = (session.effects.iter())
+                .filter(|effect| matches!(effect, Effect::Refused(_)))
+                .count();
+            assert_eq!(refusals, 0, "seed {seed}, step {step}: to {to}");
+            placed(&session);
+
+            // Nothing is off the list for having been left, and where the
+            // conversation stands is where it was asked to.
+            let history = folded(&session);
+            let after = history.timeline();
+            let now = after.now().expect("a point it stands at");
+            assert_eq!(after.points()[now].to, to, "seed {seed}, step {step}");
+            for point in before
+                .points()
+                .iter()
+                .filter(|point| point.prompt().is_some())
+            {
+                assert!(after.points().iter().any(|held| held.to == point.to));
+            }
+            assert_eq!(transcript(&history), prompts(&session));
+        }
+        assert!(State::replay(&session.log).is_ok());
+    }
 }
