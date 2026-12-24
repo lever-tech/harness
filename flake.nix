@@ -28,11 +28,12 @@
       # `meta.mainProgram` is what `nix run` execs. Tests are off unless a
       # build asks for them: they spawn the binary and bind loopback, which
       # the sandbox allows.
-      lh = system: doCheck:
-        let
-          pkgs = pkgsFor system;
-          inherit (pkgs) lib;
-        in
+      lh = system: doCheck: lhWith { inherit system doCheck; pkgs = pkgsFor system; };
+
+      # `pkgs` is what it is built for and `system` what builds it; `release`
+      # stamps the workspace's version as the tag's.
+      lhWith = { system, pkgs, doCheck, release ? false }:
+        let inherit (pkgs) lib; in
         pkgs.rustPlatform.buildRustPackage {
           pname = "lh";
           inherit version;
@@ -47,11 +48,12 @@
           # `lastModifiedDate` carries a time the version does not show.
           LH_GIT_DATE = builtins.substring 0 8 (self.lastModifiedDate or "");
           LH_GIT_DIRTY = if gitDirty then "1" else "";
+          LH_RELEASE = lib.optionalString release "1";
           cargoBuildFlags = [ "-p" "lh" "--bin" "lh" ]
             ++ lib.optionals (!doCheck) [ "--features" "web" ];
           # Every workspace crate's tests.
           cargoTestFlags = [ "--workspace" ];
-          nativeBuildInputs = [ pkgs.installShellFiles pkgs.lld ];
+          nativeBuildInputs = [ pkgs.buildPackages.installShellFiles pkgs.buildPackages.lld ];
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=lld";
           LH_WEB_DIR = lib.optionalString (!doCheck) "${page system}";
@@ -122,6 +124,91 @@
           dontInstall = true;
           dontFixup = true;
         };
+
+      # The targets one machine makes archives for: Linux makes both of its own,
+      # and a Mac the one it is. Linked statically, one Linux binary runs on
+      # every distribution.
+      releases = system:
+        let pkgs = pkgsFor system; in
+        if pkgs.stdenv.hostPlatform.isLinux then {
+          linux-x86_64 = pkgs.pkgsCross.musl64.pkgsStatic;
+          linux-aarch64 = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic;
+        } else {
+          "macos-${pkgs.stdenv.hostPlatform.parsed.cpu.name}" = pkgs.pkgsStatic;
+        };
+
+      # The licences of everything in a release's binary, which those licences
+      # ask to go with it: each crate's own, the page's, and the C library's.
+      notices = system:
+        let
+          pkgs = pkgsFor system;
+          vendored = pkgs.rustPlatform.importCargoLock;
+          lock = builtins.fromTOML (builtins.readFile ./gui/Cargo.lock);
+          rune = pkgs.lib.findFirst (crate: crate.name == "rune") null lock.package;
+          runeRev = pkgs.lib.last (pkgs.lib.splitString "#" rune.source);
+          runeSource = builtins.fetchGit {
+            url = "https://github.com/anomalyco/rune";
+            rev = runeRev;
+            allRefs = true;
+          };
+        in
+        pkgs.runCommand "lh-notices" { } ''
+          say() { printf '\n=== %s ===\n\n' "$1"; cat "$2"; }
+          {
+            echo "lh carries the work of others, under these licences."
+            for crate in ${vendored { lockFile = ./Cargo.lock; }}/*/ ${vendored guiLock}/*/; do
+              name=$(basename "$crate")
+              case " $seen " in *" $name "*) continue ;; esac
+              seen="$seen $name"
+              # Rune's crates name their licence, and its text is the project's.
+              case "$name" in rune-*|procwatch-*) continue ;; esac
+              found=
+              for file in "$crate"/*; do
+                case $(basename "$file" | tr a-z A-Z) in
+                  LICENSE*|LICENCE*|COPYING*|NOTICE*|UNLICENSE*|COPYRIGHT*)
+                    test -f "$file" || continue
+                    say "$name: $(basename "$file")" "$file"
+                    found=1
+                    ;;
+                esac
+              done
+              test -n "$found" || { echo "$name has no licence file" >&2; exit 1; }
+            done
+            say "Rune" ${runeSource}/LICENSE
+            say "Rune: third parties" ${runeSource}/THIRD_PARTY_NOTICES.md
+            say "Rune: highlighting" ${runeSource}/crates/rune-highlights/vendor/LICENSE.md
+            say "Inter" ${./gui/page/fonts/LICENSE-Inter.txt}
+            say "JetBrains Mono" ${./gui/page/fonts/LICENSE-JetBrainsMono.txt}
+            tar -xzOf ${pkgs.musl.src} --wildcards '*/COPYRIGHT' > musl
+            say "musl" musl
+          } > $out
+        '';
+
+      # What a release publishes: an archive for each target and its checksum,
+      # by the names `install.sh` asks for.
+      release = system:
+        let
+          pkgs = pkgsFor system;
+          inherit (pkgs) lib;
+          archive = target: targetPkgs: ''
+            name=lh-${version}-${target}
+            mkdir -p $name
+            install -m755 ${lhWith { inherit system; pkgs = targetPkgs; doCheck = false; release = true; }}/bin/lh $name/lh
+            cp lh.1 $name/lh.1
+            cp ${./LICENSE-MIT} $name/LICENSE-MIT
+            cp ${./LICENSE-APACHE} $name/LICENSE-APACHE
+            cp ${notices system} $name/NOTICES
+            chmod -R u+w $name
+            tar --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner -cf - $name |
+              gzip -9n > $out/$name.tar.gz
+            (cd $out && sha256sum $name.tar.gz > $name.tar.gz.sha256)
+          '';
+        in
+        pkgs.runCommand "lh-release-${version}" { } ''
+          mkdir -p $out
+          ${lh system false}/bin/lh --man > lh.1
+          ${lib.concatStrings (lib.mapAttrsToList archive (releases system))}
+        '';
 
       # What the native client opens by name when it starts on Linux, and links
       # to nothing of: macOS has all of it in the system.
@@ -234,6 +321,8 @@
         default = lh system false;
         desktop = desktop system;
         page = page system;
+        # The archives a release publishes: `docs/releasing.md`.
+        release = release system;
       });
 
       # Checks are derivations: content-hashed and cached in the store.

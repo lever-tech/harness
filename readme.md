@@ -1,41 +1,111 @@
-<img src="assets/tui.svg" alt="Lever Harness TUI" width="100%">
+<img src="assets/tui.svg" alt="Lever Harness in a terminal" width="100%">
 
-**Lever Harness**
+# Lever Harness
 
-_A lean, fast, customizable agent harness_
+**Agents that live on your machine, reachable from every screen.**
 
-## Features
+`lh` is a coding agent whose sessions belong to a small daemon on your machine
+and not to the window you started them in. Give one a task in the terminal and
+close it. Approve its next command from your phone. Open the terminal again,
+and the session is where it would have been had you stayed.
 
-- **Shared daemon:** attach terminal, desktop, browser, and phone clients to the same live sessions.
-- **Three tool primitives:** local/remote shells, native stdio/HTTP MCP, and sub-agents.
-- **Out-of-context piping:** chain tool calls with `store` and `load` so large outputs never bloat context.
-- **Self-hosted web & mobile:** `lh serve` hands out the desktop client as a page and pairs phones over QR/link.
-- **Live control:** steer mid-stream, queue follow-ups, and approve tool calls from any attached client.
-- **Explicit boundaries:** per-command policies and scoped mounts gate what the model can read or run.
-- **Immutable logs:** append-only history with effect boundaries. Branch, rewind, edit, or compact any turn.
+## Install
 
-<img src="assets/trust-surface.svg" alt="Production lines of code" width="100%">
+On Linux and macOS, x86-64 and ARM64. It is one binary, and needs nothing else.
 
-## Desktop
+```sh
+curl -fsSL https://raw.githubusercontent.com/lever-tech/harness/main/install.sh | sh
+```
 
-`nix run .#desktop` opens the graphical client in a window, drawn by
-[Rune](https://github.com/anomalyco/rune). `lh serve` hands out the same client
-as a page, whose `theme` and `notify` are in its palette. The window's are in
-`~/.config/lh/desktop.json`, which may set:
+It goes to `~/.local/bin`; run the same line again to update. With Nix:
 
-- `width`, `height`: the window's size.
-- `theme`: `system`, `dark` or `light`.
-- `notify`: `all`, `needed` (questions and failures) or `off`.
-- `host`: a command that reaches a daemon elsewhere, as `lh --host` takes it.
+```sh
+nix profile add github:lever-tech/harness
+```
 
-## Orchestration
+## Start
 
-Drive sessions from ordinary code with the `lh run`, `sessions` and `fork`
-commands. Teams, org charts, routing and review loops stay in user-space code:
-see [external sessions](docs/external-sessions.md), the
-[events of `lh run --json`](docs/run-json.md) and the
-[Python patterns](examples/orchestration/README.md).
+```sh
+cd your/project
+lh
+```
+
+The first time, `lh` asks what to run on: an Anthropic or OpenRouter key from
+your environment, or a ChatGPT login. It writes `~/.config/lh/config.yaml`, which
+is yours from then on. Any other provider that speaks one of their protocols,
+a local one too, is a few lines there.
+
+Out of the box every command asks before it runs. A
+[policy](docs/concepts.md#policy) says what need not ask.
+
+| Key | |
+| --- | --- |
+| `ctrl+p` | everything you can do, by name |
+| `alt+g h` | every key |
+| `ctrl+s` | your sessions, those that need you first |
+| `ctrl+t` | see more or less of what the agent did |
+| `esc esc` | go back to an earlier point of the conversation |
+| `ctrl+q` | leave; the session goes on |
+
+## What it does
+
+- **Sessions outlive their windows.** Terminals, browsers and phones share the
+  same live session. Steer it mid-reply, queue what comes next, or answer its
+  question from whichever is at hand.
+- **Large outputs stay out of the context.** The model stores what one call
+  printed and feeds it to the next, so a long log is filtered without being
+  read, or paid for.
+- **Nothing is overwritten.** A session is an append-only log. Go back to any
+  point, take another way, and go forward again to the one you left.
+- **It works where your code is.** A shell can be this machine, a container or
+  a host over `ssh`, side by side in one session.
+- **Three kinds of tool:** shells, [MCP](https://modelcontextprotocol.io)
+  servers, and other agents.
+
+## From another screen
+
+`lh serve` prints an address that opens your sessions in a browser on this
+machine. To reach them from a phone, put a proxy or a tunnel with `https` in
+front, and tell `lh` its address:
+
+```sh
+lh serve --public-url https://box.example.com
+```
+
+It draws a code; the phone that scans it is paired. `lh` itself listens on
+this machine only.
+
+From another computer with `lh`, `ssh` is enough:
+
+```sh
+lh --host 'ssh box lh pipe'
+```
+
+There is also a [desktop window](docs/desktop.md).
+
+## From a script
+
+```sh
+lh run --session new --prompt "Run the tests and say what fails" --json
+```
+
+The [events it prints](docs/run-json.md) are stable, and there are
+[patterns in Python](examples/orchestration/README.md) for running many
+sessions at once.
+
+## Documentation
+
+- [Concepts](docs/concepts.md): sessions, profiles, tools, policy.
+- Configuration: `lh config help`, or
+  [the same manual here](crates/config/src/config.md).
+- Commands: `lh help`.
+- [Driving sessions from a program](docs/external-sessions.md)
+- [Architecture](docs/architecture.md), for working on `lh` itself.
+
+`lh` is before 1.0. From 0.1.0 on, each release opens the sessions of every
+release before it.
 
 ## License
 
-MIT OR Apache-2.0. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE).
+MIT OR Apache-2.0. See [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE).
