@@ -110,6 +110,12 @@ impl State {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
+    /// Whether the message from `source` is a note that says what the
+    /// session works with.
+    pub(super) fn tells(&self, source: Source) -> bool {
+        (self.notes.get(&source)).is_some_and(|facts| !facts.is_empty())
+    }
+
     /// The note that brings the conversation up to date, when it is not.
     pub fn note(&self) -> Option<String> {
         self.note_in(self.sources())

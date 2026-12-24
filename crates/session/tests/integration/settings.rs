@@ -1093,13 +1093,14 @@ fn a_context_a_refresh_begins_says_what_the_session_works_with_now() {
 
     // The notes that said what the shell was, and that it changed, went
     // with the context: the one a refresh begins says what holds now, as a
-    // conversation's first does, before the conversation.
+    // conversation's first does, before the messages it keeps.
     session.feed(Input::Compact);
 
     let told = prompts(&session);
-    let [works, conversation] = told.as_slice() else {
-        panic!("two notes: {told:?}")
+    let [works, conversation, second] = told.as_slice() else {
+        panic!("two notes, then what was sent: {told:?}")
     };
+    assert_eq!(second, "second");
     assert!(
         works.starts_with("[`shell`: commands run as the last argument of `bash -c`"),
         "{works}"

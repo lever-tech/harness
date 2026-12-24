@@ -93,8 +93,9 @@ fn signed(captured: &lh_testkit::Captured) -> Vec<bool> {
         .collect()
 }
 
-/// A refresh keeps no reply from before it, so none of that thinking is
-/// sent again; a reply after it goes back with its own.
+/// A refresh puts other messages before the replies it keeps, and signed
+/// thinking goes back only after what it came after: a kept reply goes
+/// without its own, and a reply made since goes with it.
 #[test]
 fn a_refresh_sends_no_earlier_thinking_back() {
     let text = |text: &str| json!({"delta":{"content":text},"finish_reason":"stop"});
@@ -117,10 +118,8 @@ fn a_refresh_sends_no_earlier_thinking_back() {
     lh_testkit::succeeded(&run_in(tmp.path()));
     let requests = peer.finish();
     assert_eq!(requests.len(), 3);
-    // The request after the refresh holds no reply at all; the one after
-    // that, the reply made since, with its thinking.
-    assert_eq!(signed(&requests[1]), [false; 0]);
-    assert_eq!(signed(&requests[2]), [true]);
+    assert_eq!(signed(&requests[1]), [false]);
+    assert_eq!(signed(&requests[2]), [false, true]);
 }
 
 /// A provider's wait after 429 or 5xx: a retry waits at least that long; a wait

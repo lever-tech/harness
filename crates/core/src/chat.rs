@@ -8,11 +8,11 @@
 //! budget; a turn (`/chat/N`) has its messages whole and a line for each
 //! call; a call's number gives its output.
 //!
-//! A refresh writes none of it into the context it begins: it says that the
-//! earlier messages are out of view and where they are, and whoever goes on
-//! reads what the work needs. No model writes any of it either: the text is
-//! the record, cut, so it costs no request, cannot fail and says nothing
-//! the log does not.
+//! A refresh writes none of it into the context it begins: it keeps the
+//! newest messages as they were, says that the earlier ones are out of view
+//! and where they are, and whoever goes on reads what the work needs. No
+//! model writes any of it either: the text is the record, cut, so it costs
+//! no request, cannot fail and says nothing the log does not.
 use crate::{conversation::ToolResult, text, tool::Builtin};
 use serde_json::Value;
 use std::fmt::Write;
@@ -108,6 +108,9 @@ pub struct Progress {
 const REFRESHED: &str = "Context was refreshed";
 const LEFT: &str =
     "the earlier messages are no longer in view, and the workspace is as the work left it.";
+/// The same, where the newest messages stay in view after the note.
+const FOLLOWED: &str = "the earlier messages are no longer in view, but for the newest, which \
+    follow this note as they were, and the workspace is as the work left it.";
 const HOW: &str = "They are read with a shell call's `read` parameter, not as files: `/chat` is \
     the conversation so far, cut to fit;";
 const CALL: &str = "a call's number is its output.";
@@ -117,10 +120,16 @@ const RECORDS: &str = "The records say what was so when they were written: check
 /// are out of view, and what reads them. `progress` is the task it
 /// interrupted, where it interrupted one: the note then names the turns of
 /// that task as `read` takes them, so going on needs no search for them.
-pub fn refreshed(progress: Option<&Progress>) -> String {
+/// `follows` says whether the newest messages stay in view after the note.
+pub fn refreshed(progress: Option<&Progress>, follows: bool) -> String {
+    let left = match follows {
+        true => FOLLOWED,
+        false => LEFT,
+    };
+
     let Some(Progress { from, to, calls }) = progress else {
         return format!(
-            "{REFRESHED}: {LEFT} {HOW} `/chat/N` is turn N whole, with a line for each call; \
+            "{REFRESHED}: {left} {HOW} `/chat/N` is turn N whole, with a line for each call; \
              {CALL} {RECORDS}"
         );
     };
@@ -131,7 +140,7 @@ pub fn refreshed(progress: Option<&Progress>) -> String {
     };
 
     format!(
-        "{REFRESHED} while this task was in progress: {LEFT} {HOW} {turns} whole, with a line \
+        "{REFRESHED} while this task was in progress: {left} {HOW} {turns} whole, with a line \
          for each call, {calls} so far; {CALL} {RECORDS}"
     )
 }

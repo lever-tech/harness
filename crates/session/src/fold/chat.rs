@@ -4,7 +4,7 @@
 //! nearly all of the conversation out of it. The chat is what was said and
 //! done whatever the context holds: every turn on the way to where the
 //! conversation stands ([`Rewinds`]). `lh_core::chat` says how it reads.
-use super::State;
+use super::{Slot, State};
 use lh_client::{
     path::Rewinds,
     record::{Entry, Outcome, Seq, Source},
@@ -157,28 +157,72 @@ impl State {
         self.chat.shown().iter().map(|turn| turn.number).collect()
     }
 
-    /// The context a refresh begins: what the session works with, then
-    /// where the conversation is. Where the conversation ends on an answer
-    /// nothing is unfinished, and that is all of it. Where it does not, the
-    /// last message somebody sent follows as it was sent.
-    pub fn refresh(&self) -> Vec<Entry> {
-        let (text, keep) = self.refreshed();
+    /// The context a refresh begins: what the session works with, where the
+    /// conversation is, then the newest messages within `budget` tokens as
+    /// they were. Where the conversation does not end on an answer, the last
+    /// message somebody sent stands before them if it is not among them,
+    /// whatever its size.
+    pub fn refresh(&self, budget: u64) -> Vec<Entry> {
+        let tail = self.tail(budget);
+        let (text, sent) = self.refreshed(!tail.is_empty());
+        let sent = sent.filter(|sent| !tail.contains(sent));
         let note = |text: String| Entry::New(Box::new(Message::note(text)));
 
         let mut entries = Vec::new();
 
-        entries.extend(self.note_in(keep).map(note));
+        // Of what it keeps nothing says what the session works with: this
+        // note says all of it.
+        entries.extend(self.note_in([]).map(note));
         entries.push(note(text));
-        entries.extend(keep.map(Entry::Keep));
+        entries.extend(sent.into_iter().chain(tail).map(Entry::Keep));
 
         entries
     }
 
-    /// What a refresh writes, and the message it keeps.
-    fn refreshed(&self) -> (String, Option<Source>) {
+    /// The newest messages of the context within `budget` tokens, the
+    /// oldest first. A reply comes with the results of all its calls or not
+    /// at all. What a refresh writes anew is left out: what the session
+    /// works with, and where the conversation was.
+    fn tail(&self, budget: u64) -> Vec<Source> {
+        let anew = |slot: &Slot| match &*slot.message {
+            Message::Checkpoint(_) => true,
+            Message::Note(_) => slot.source.entry > 0 || self.tells(slot.source),
+            _ => false,
+        };
+
+        let mut left = budget;
+        let mut tail = Vec::new();
+        // The results met before the reply that asked for them.
+        let mut results = Vec::new();
+        let mut tokens = 0_u64;
+
+        for slot in self.context().iter().rev().filter(|slot| !anew(slot)) {
+            results.push(slot.source);
+            tokens = tokens.saturating_add(slot.tokens);
+
+            if matches!(&*slot.message, Message::Tool(_)) {
+                continue;
+            }
+
+            let Some(rest) = left.checked_sub(tokens) else {
+                break;
+            };
+
+            left = rest;
+            tail.append(&mut results);
+            tokens = 0;
+        }
+
+        tail.reverse();
+        tail
+    }
+
+    /// What a refresh writes, and the message its task is for. `follows`
+    /// says whether the newest messages stay in view after it.
+    fn refreshed(&self, follows: bool) -> (String, Option<Source>) {
         let shown = self.chat.shown();
         let typed = |seq| self.message_at(seq).is_some_and(Message::typed);
-        let settled = (chat::refreshed(None), None);
+        let settled = (chat::refreshed(None, follows), None);
 
         let Some((at, index, seq)) = last_sent(&shown, typed) else {
             return settled;
@@ -209,7 +253,7 @@ impl State {
         // A message that begins a turn nothing was done for yet interrupts
         // no task: it is the next thing asked.
         if index == 0 && !after.iter().any(worked) {
-            return (chat::refreshed(None), keep);
+            return (chat::refreshed(None, follows), keep);
         }
 
         before.extend(after);
@@ -220,7 +264,7 @@ impl State {
             calls: before.iter().filter(|item| called(item)).count(),
         };
 
-        (chat::refreshed(Some(&progress)), keep)
+        (chat::refreshed(Some(&progress), follows), keep)
     }
 
     fn message_at(&self, seq: Seq) -> Option<&Message> {

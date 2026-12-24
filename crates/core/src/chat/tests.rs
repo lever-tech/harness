@@ -225,7 +225,7 @@ fn what_a_refresh_writes_says_what_it_is_and_what_reads_the_rest() {
 
     // No task in progress: only what reads the conversation.
     assert_eq!(
-        refreshed(None),
+        refreshed(None, false),
         format!(
             "Context was refreshed: {left} `/chat/N` is turn N whole, with a line for each \
              call; {records}"
@@ -240,7 +240,7 @@ fn what_a_refresh_writes_says_what_it_is_and_what_reads_the_rest() {
         calls: 14,
     };
     assert_eq!(
-        refreshed(Some(&one)),
+        refreshed(Some(&one), false),
         format!(
             "Context was refreshed while this task was in progress: {left} `/chat/7` is the \
              turn in progress whole, with a line for each call, 14 so far; {records}"
@@ -254,12 +254,26 @@ fn what_a_refresh_writes_says_what_it_is_and_what_reads_the_rest() {
         calls: 1,
     };
     assert!(
-        refreshed(Some(&more)).contains(
+        refreshed(Some(&more), false).contains(
             " `/chat/7` to `/chat/9` are the turns in progress whole, with a line for each \
              call, 1 so far; "
         ),
         "{}",
-        refreshed(Some(&more))
+        refreshed(Some(&more), false)
+    );
+}
+
+#[test]
+fn a_refresh_that_keeps_the_newest_messages_says_that_they_follow() {
+    let note = refreshed(None, true);
+
+    assert!(
+        note.starts_with(
+            "Context was refreshed: the earlier messages are no longer in view, but for the \
+             newest, which follow this note as they were, and the workspace is as the work left \
+             it. They are read with"
+        ),
+        "{note}"
     );
 }
 
@@ -277,7 +291,7 @@ fn the_notes_name_a_parameter_of_the_shell() {
         calls: 4,
     };
 
-    for note in [refreshed(None), refreshed(Some(&progress))] {
+    for note in [refreshed(None, false), refreshed(Some(&progress), true)] {
         let mut named = note.split('`').skip(1).step_by(2);
 
         let parameter = named.next().unwrap();

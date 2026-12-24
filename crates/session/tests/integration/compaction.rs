@@ -126,16 +126,18 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
     assert!(edit.frame.is_none());
 
     // What the session works with, where the conversation is, and the
-    // prompt as it was sent: nothing of what was said or done.
-    let [works, wrote, kept] = edit.entries.as_slice() else {
-        panic!("three entries: {:?}", edit.entries)
+    // newest messages as they were: here all there are.
+    let [works, wrote, kept, reply, result] = edit.entries.as_slice() else {
+        panic!("five entries: {:?}", edit.entries)
     };
+    assert!(matches!([reply, result], [Entry::Keep(_), Entry::Keep(_)]));
     assert_eq!(note(works), told);
     assert_eq!(*kept, Entry::Keep(prompt));
     assert_eq!(
         note(wrote),
         "Context was refreshed while this task was in progress: the earlier messages are no \
-         longer in view, and the workspace is as the work left it. They are read with a shell \
+         longer in view, but for the newest, which follow this note as they were, and the \
+         workspace is as the work left it. They are read with a shell \
          call's `read` parameter, not as files: `/chat` is the conversation so far, cut to \
          fit; `/chat/1` is the turn in progress whole, with a line for each call, 1 so far; \
          a call's number is its output. The records say what was so when they were written: \
@@ -149,8 +151,9 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
 
     let sent = said(request.messages.iter().map(|message| &**message));
     assert_eq!(sent, context(&session));
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 5);
     assert_eq!(sent[2], "task");
+    assert_eq!(sent[3], "looking");
 
     // Nothing in the refreshed context is new work: the turn goes on.
     send(&mut session, id, answer("done"));
@@ -164,7 +167,7 @@ fn a_refresh_at_the_threshold_is_one_edit_and_no_request() {
     // The log replays to the same context, and a rewind to the prompt has
     // the context that prompt had.
     let mut state = State::replay(&session.log).unwrap();
-    assert_eq!(state.context().len(), 4);
+    assert_eq!(state.context().len(), 6);
     state.apply(&Record::Rewind { to: prompt.seq }).unwrap();
     assert_eq!(state.context().len(), 2);
     assert_eq!(state.context()[1].source, prompt);
@@ -207,7 +210,7 @@ fn a_prompt_nothing_was_done_for_follows_a_note_of_no_task() {
 }
 
 #[test]
-fn a_refresh_nobody_waits_on_keeps_nothing_and_ends_its_turn() {
+fn a_refresh_nobody_waits_on_names_no_task_and_ends_its_turn() {
     let mut session = Session::resumed(auto(), history());
     assert!(session.machine.runtime().can_compact);
     session.feed(Input::Compact);
@@ -276,11 +279,90 @@ fn a_message_sent_while_working_is_the_one_kept() {
         ),
         "{wrote}"
     );
-    assert_eq!(edit.entries.len(), 3);
-    assert_eq!(context(&session)[2], "also the tests");
+    // Each message is there once, in the order they were.
+    let context = context(&session);
+    assert_eq!(edit.entries.len(), 6);
+    assert_eq!([&context[2], &context[5]], ["task", "also the tests"]);
 
     let chat = session.machine.state().chat(None).unwrap();
     assert!(chat.starts_with("[1] user: task\n"), "{chat}");
+}
+
+/// A turn of calls, each giving `bytes` of output, until the refresh.
+fn worked(cfg: Config, outputs: &[usize]) -> Session {
+    let mut session = Session::new(cfg);
+    session.prompt("task");
+
+    for (index, bytes) in outputs.iter().enumerate() {
+        let id = session.request();
+        let call = format!("call-{index}");
+
+        let mut reply = Assistant::text("x".repeat(*bytes));
+        reply.tool_calls = vec![Call::shell(call.clone(), r#"{"command":"true"}"#.into())];
+        send(&mut session, id, super::common::said(reply));
+        session.ran(&call, End::exited(0));
+    }
+
+    session
+}
+
+/// How many messages the newest refresh kept as they were.
+fn kept(session: &Session) -> usize {
+    let edits = edits(session);
+    let entries = &edits.last().expect("a refresh").entries;
+
+    entries
+        .iter()
+        .filter(|entry| matches!(entry, Entry::Keep(_)))
+        .count()
+}
+
+#[test]
+fn a_refresh_keeps_the_newest_replies_whole_up_to_a_quarter_of_the_context() {
+    let mut session = worked(at(20_000), &[6000; 10]);
+    assert_eq!(edits(&session).len(), 1);
+
+    // About 5,000 tokens of 20,000: two replies of 2,000, each with its
+    // result, after the prompt they are for.
+    assert_eq!(kept(&session), 1 + 2 * 2);
+    let context = context(&session);
+    assert_eq!(context[2], "task");
+    assert!(context[1].contains("10 so far"), "{}", context[1]);
+
+    // A second refresh leaves out what the first wrote, and says it anew.
+    let id = session.request();
+    session.feed(Input::Compact);
+    send(&mut session, id, calls(&[("more", "make")]));
+    session.ran("more", End::exited(0));
+    assert_eq!(edits(&session).len(), 2);
+
+    let notes = |slot: &&lh_session::fold::Slot| matches!(*slot.message, Message::Note(_));
+    let context = session.machine.state().context();
+    assert_eq!(context.iter().filter(notes).count(), 2);
+    assert_eq!(
+        context.iter().filter(|slot| slot.message.typed()).count(),
+        1
+    );
+    assert_eq!(session.machine.state().note(), None);
+}
+
+#[test]
+fn a_refresh_keeps_no_more_than_its_limit_however_large_the_context() {
+    // 30,000 tokens at most, of 200,000: 14 replies of just over 2,000.
+    let session = worked(at(200_000), &[6000; 100]);
+    assert_eq!(edits(&session).len(), 1);
+    assert_eq!(kept(&session), 1 + 14 * 2);
+}
+
+#[test]
+fn a_newest_reply_too_large_to_keep_leaves_the_message_it_was_for() {
+    let session = worked(at(20_000), &[6000, 60_000]);
+    assert_eq!(edits(&session).len(), 1);
+
+    // Nothing older is kept in its place: that would read as the newest.
+    assert_eq!(kept(&session), 1);
+    assert_eq!(context(&session).len(), 3);
+    assert!(!context(&session)[1].contains("follow this note"));
 }
 
 #[test]
@@ -438,12 +520,12 @@ fn a_refresh_asked_for_during_the_answer_is_made_before_the_turn_ends() {
     assert_eq!(outcome(&session), Outcome::Completed);
     assert!(!session.has(|effect| matches!(effect, Effect::Request { .. })));
 
-    // The turn ended on its answer: nothing is kept.
+    // The turn ended on its answer: no task is in progress.
     let all = edits(&session);
     let [edit] = all.as_slice() else {
         panic!("one edit: {all:?}")
     };
-    assert_eq!(edit.entries.len(), 2);
+    assert_eq!(context(&session)[2..], ["done"]);
     assert!(!note(&edit.entries[1]).contains("in progress"));
     assert_eq!(
         session.machine.state().chat(None).unwrap(),
@@ -485,10 +567,8 @@ fn a_reply_that_broke_off_is_no_answer_to_settle_on() {
         panic!("one edit: {all:?}")
     };
 
-    // The prompt is kept: what was shown of the reply is work for it,
-    // and the turn has it.
-    assert_eq!(edit.entries.len(), 3);
-    assert_eq!(context(&session)[2], "task");
+    // The prompt is kept: what was shown of the reply is work for it.
+    assert_eq!(context(&session)[2..], ["task", "the first half of"]);
     let wrote = note(&edit.entries[1]);
     assert!(
         wrote.contains(

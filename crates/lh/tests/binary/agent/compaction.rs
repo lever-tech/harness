@@ -20,16 +20,17 @@ fn a_threshold_refresh_asks_no_model_and_the_turn_goes_on() {
         let requests = peer.finish();
         assert_eq!(requests.len(), 3, "{wire}");
         // The request after the refresh: where the conversation is, then
-        // the user's message as it was typed, once. Nothing of the work.
+        // the messages as they were, the user's as it was typed, once.
         let refreshed = sent(wire, &requests[1]);
         let typed = |(role, text): &&(String, String)| role == "user" && text == "first";
         assert_eq!(refreshed.iter().filter(typed).count(), 1, "{wire}: {refreshed:?}");
-        assert_eq!(refreshed.last(), Some(&said("user", "first")), "{wire}");
-        let (role, note) = &refreshed[refreshed.len() - 2];
+        let typed_at = refreshed.iter().position(|said| typed(&said)).unwrap();
+        let (role, note) = &refreshed[typed_at - 1];
         assert_eq!(role, "user", "{wire}");
         assert!(note.contains("`/chat/1` is the turn in progress whole, with a line for each call, 1 so far;"), "{wire}: {note}");
-        let gone = |(_, text): &(String, String)| text.contains("tool-output");
-        assert!(!refreshed.iter().any(gone), "{wire}: {refreshed:?}");
+        // Read from the body: `sent` has no results of the Responses wire.
+        let whole = body(&requests[1]).to_string();
+        assert!(whole.contains("tool-output"), "{wire}: {whole}");
         // The second turn extends what the refresh left.
         assert_prefix_stable(wire, &requests[1..]);
         let mut expected = refreshed.clone();
@@ -44,9 +45,12 @@ fn a_threshold_refresh_asks_no_model_and_the_turn_goes_on() {
         // conversation is, and the message by its record.
         let kept = edits[0]["entries"].as_array().unwrap();
         let notes: Vec<bool> = kept.iter().map(|e| e["prompt"] == "note").collect();
-        assert_eq!(notes, [true, true, false], "{wire}: {kept:?}");
-        assert!(kept[2].is_u64(), "a kept message is named by its record: {}", kept[2]);
-        assert_eq!(unsent(dir), [0, 0, 0], "{wire}");
+        assert_eq!(notes, [true, true, false, false, false], "{wire}: {kept:?}");
+        assert!(kept[2..].iter().all(Value::is_u64), "a kept message is named by its record: {kept:?}");
+        // Claude's thinking holds for the context it was thought in: the
+        // reply a refresh kept goes without it.
+        let kept_without = u64::from(wire == "anthropic_messages");
+        assert_eq!(unsent(dir), [0, kept_without, kept_without], "{wire}");
     }
 }
 
@@ -217,15 +221,15 @@ fn a_chat_only_turn_refreshes_at_the_next_prompt_without_losing_it() {
             1,
             "the next prompt must survive verbatim exactly once: {wire}: {continued:?}"
         );
-        // The note the refresh wrote says where the turn before it is and
-        // holds none of it, and the prompt is the last thing said: nothing
-        // was done for it yet.
+        // The note the refresh wrote says where the conversation is, the
+        // turn before stays as it was, and the prompt is the last thing
+        // said: nothing was done for it yet.
         let noted = |(role, text): &(String, String)| {
             role == "user" && text.starts_with("Context was refreshed: ") && text.contains("`/chat`")
         };
         assert!(continued.iter().any(noted), "{wire}: {continued:?}");
-        let first = |(_, text): &(String, String)| text.contains("first");
-        assert!(!continued.iter().any(first), "{wire}: {continued:?}");
+        let first = |(role, text): &&(String, String)| role == "user" && text == "first";
+        assert_eq!(continued.iter().filter(first).count(), 1, "{wire}: {continued:?}");
         assert_eq!(continued.last(), Some(&said("user", "second")), "{wire}");
         let log = log(tmp.path());
         let has = |key: &str, value: &str| log.iter().any(|r| r["message"][key] == value);
