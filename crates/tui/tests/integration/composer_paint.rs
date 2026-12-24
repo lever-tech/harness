@@ -69,19 +69,19 @@ fn the_bottom_takes_a_third_of_the_screen_at_most() {
     let mut editor = Composer::new();
 
     // An empty draft is one row under its border.
-    let frame = bottom(&mut editor, 20, 9, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 9, &empty, &empty, None);
     assert_eq!(words(&frame), ["────────────────────", ""]);
     assert_eq!(frame.cursor, Some((1, 0)));
 
     // What it needs, while that is under a third of nine rows.
     editor.set("one\ntwo".into()).unwrap();
-    let frame = bottom(&mut editor, 20, 9, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 9, &empty, &empty, None);
     assert_eq!(words(&frame), ["────────────────────", "one", "two"]);
 
     // A third of six rows is two: the rest of the draft scrolls, and the
     // caret comes with it. What stays out of sight above is counted.
     editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["─────────↑3─────────", "four", "five"]);
     assert_eq!(frame.cursor, Some((2, 4)));
 }
@@ -95,12 +95,12 @@ fn a_clipped_draft_counts_what_it_hides_and_what_fits_says_nothing() {
     editor.set("one\ntwo\nthree\nfour\nfive".into()).unwrap();
 
     // The caret is at the end: three rows stand above what shows.
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["─────────↑3─────────", "four", "five"]);
 
     // One row back, and the row below is counted too.
     assert!(editor.scroll(false));
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["───────↑2 ↓1────────", "three", "four"]);
 
     // The caret stays where it was: the window moved, not the draft.
@@ -108,15 +108,15 @@ fn a_clipped_draft_counts_what_it_hides_and_what_fits_says_nothing() {
 
     // Two rows back, the whole draft is below.
     assert!(editor.scroll(false));
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["───────↑1 ↓2────────", "two", "three"]);
     assert!(editor.scroll(false));
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["─────────↓3─────────", "one", "two"]);
 
     // What fits whole has nothing to count.
     editor.set("one\ntwo".into()).unwrap();
-    let frame = bottom(&mut editor, 20, 6, &empty, &empty);
+    let frame = bottom(&mut editor, 20, 6, &empty, &empty, None);
     assert_eq!(words(&frame), ["────────────────────", "one", "two"]);
 }
 

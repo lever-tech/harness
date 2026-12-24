@@ -154,6 +154,7 @@ fields!(THEME {
     fault: "LOOK" => "What went wrong.",
     selection: "LOOK" => "The block or menu row under the cursor.",
     match: "LOOK" => "The parts of a menu row that answer what was typed.",
+    misspelled: "LOOK" => "A word of the draft that no dictionary has.",
     shine_base: "LOOK" => "A header's words while the shine of running work sweeps over them.",
     shine_edge: "LOOK" => "The edge either side of the shine's crown.",
     shine_core: "LOOK" => "The crown of the shine: its one brightest cell.",
@@ -177,6 +178,10 @@ fields!(NOTIFY {
     report: "[status | resume...]" => "What the terminal is told of the client: what it does (OSC 7501), and the command that reopens it (OSC 7577); default both.",
 });
 
+fields!(SPELL {
+    dictionaries: "[NAME...]" => "Hunspell dictionaries to check by, 1 to 8, each a file name without its ending; unset takes those of your locale, English, and any in another alphabet.",
+});
+
 fields!(ROOT {
     profiles: "map of NAME: Profile" => "The entries a person starts; `default` names one, a short name leaves `profiles` out.",
     models: "map of NAME: Model" => "The model axis: provider, id, window, efforts and the effort it carries when a role asks for none.",
@@ -189,6 +194,7 @@ fields!(ROOT {
     status: "{left: [PART...], right: [PART...]}" => "What each side of the status bar under the draft says; a side left out keeps its default. A part is a name the manual lists, or a variable of a shell: `$cwd`, `$NAME`, or `$SHELL.NAME`.",
     notify: "boolean or Notify" => "What the terminal client tells you when a session you are not looking at needs you, and how; default true.",
     zoom: "story | steps | everything" => "How much of a session the terminal client shows when it opens: the story is prompts and answers, steps a line for each call, everything every output and thought; default story.",
+    spell: "boolean or Spell" => "Whether the terminal client marks misspelled words of the draft, and by which dictionaries; default true.",
     keys: "text map" => "Key sequences of one key or two, each bound to a command of the terminal client; a command name of nothing unbinds the sequence.",
     default: "PROFILE name or {profile, model}" => "What a command starts when it names no profile: the profile, and the model it runs on.",
 });
@@ -212,6 +218,7 @@ pub(crate) const RECORDS: &[(&str, &[Field])] = &[
     ("Agent selection", AGENT_SELECTION),
     ("Theme", THEME),
     ("Notify", NOTIFY),
+    ("Spell", SPELL),
     ("Look", LOOK),
 ];
 

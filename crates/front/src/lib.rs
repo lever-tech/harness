@@ -6,6 +6,7 @@ pub mod line;
 pub mod markdown;
 pub mod notify;
 pub mod source;
+pub mod spell;
 pub mod theme;
 pub mod width;
 pub mod zoom;

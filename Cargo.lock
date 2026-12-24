@@ -53,6 +53,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e0f1c7c3a72c66fd80abe965175f7523475c0489a87d3ff9d6e8c87d87a9d2d"
 
 [[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
 name = "getrandom"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -62,6 +68,12 @@ dependencies = [
  "libc",
  "wasi",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "httparse"
@@ -87,6 +99,7 @@ dependencies = [
  "lh-host",
  "lh-looks",
  "lh-serve",
+ "lh-spell",
  "lh-terminal",
  "lh-testkit",
  "lh-tui",
@@ -204,6 +217,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lh-spell"
+version = "0.0.0"
+dependencies = [
+ "spellbook",
+]
+
+[[package]]
 name = "lh-terminal"
 version = "0.0.0"
 dependencies = [
@@ -228,6 +248,7 @@ dependencies = [
  "lh-client",
  "lh-core",
  "lh-front",
+ "lh-spell",
  "lh-view",
  "serde_json",
 ]
@@ -469,6 +490,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "spellbook"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
+dependencies = [
+ "foldhash",
+ "hashbrown",
+]
 
 [[package]]
 name = "subtle"

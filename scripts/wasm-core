@@ -11,6 +11,7 @@ exec cargo check --offline --locked \
   -p lh-front \
   -p lh-looks \
   -p lh-session \
+  -p lh-spell \
   -p lh-view \
   -p lh-tui \
   -p lh-web \

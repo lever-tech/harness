@@ -425,7 +425,7 @@ fn the_manual_says_nothing_warms_a_session_on_its_own() {
 
 #[test]
 fn what_a_client_reads_is_a_root_field_and_none_of_a_profile() {
-    for name in ["theme", "status", "notify", "zoom", "keys"] {
+    for name in ["theme", "status", "notify", "zoom", "spell", "keys"] {
         let mut fields = serde_json::Map::new();
         fields.insert(name.into(), json!(null));
 

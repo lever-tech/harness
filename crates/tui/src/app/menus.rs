@@ -3,7 +3,7 @@
 //! A chosen command that needs something opens the next stage on top of the
 //! one it was chosen in, so going back is one stage at a time. One that
 //! needs nothing more runs, and the menu is gone.
-use super::{App, Intent, along, recall};
+use super::{App, Intent, along, recall, spelling::Misspelled};
 use crate::{
     composer::{self, Chord},
     menu::{Item, Menu, Reading},
@@ -109,6 +109,13 @@ pub(super) enum Choice {
     DetachAll,
     /// This text, into the draft.
     Text(std::sync::Arc<str>),
+    /// This word in place of the misspelled one.
+    Correct {
+        wrong: Misspelled,
+        with: String,
+    },
+    /// The misspelled word, among the person's own from now on.
+    Learn(String),
     /// Put this session away, from the list or the screen.
     Archive {
         session: String,
@@ -221,7 +228,11 @@ impl App {
         facts.previous = Some(self.last_shown().is_some());
         let attached = !self.detach_items().is_empty();
         let named = COMMANDS.iter().filter(|command| {
-            let local = command.action != Action::Detach || attached;
+            let local = match command.action {
+                Action::Detach => attached,
+                Action::Spell => self.speller.is_some(),
+                _ => true,
+            };
 
             !command.name.is_empty() && local && lh_view::acts::acts(command, &facts)
         });
@@ -1067,6 +1078,16 @@ impl App {
             Some(Choice::Text(text)) => {
                 self.menus.clear();
                 self.write(&text);
+            }
+
+            Some(Choice::Correct { wrong, with }) => {
+                self.menus.clear();
+                self.correct(&wrong, &with);
+            }
+
+            Some(Choice::Learn(word)) => {
+                self.menus.clear();
+                self.learn(word, intents);
             }
 
             Some(Choice::File(name)) => {

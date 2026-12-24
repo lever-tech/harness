@@ -170,6 +170,13 @@ impl Default for Theme {
                 ..plain
             },
         );
+        theme.set(
+            Style::Misspelled,
+            Look {
+                underline: true,
+                ..Look::fg(1)
+            },
+        );
         // The shine of work still going: a header's words left dim, an edge
         // either side of a crown at full brightness. Bright black through
         // white to bright white is in every terminal's first sixteen, and a

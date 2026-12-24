@@ -1077,6 +1077,8 @@ mod cost;
 /// The prompts of every session, recalled in a draft.
 mod recalling;
 
+mod spelling;
+
 /// Warming the provider's cache from the palette.
 mod warming;
 

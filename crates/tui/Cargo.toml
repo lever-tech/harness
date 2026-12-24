@@ -15,6 +15,7 @@ doctest = false
 lh-client = { path = "../client" }
 lh-core = { path = "../core" }
 lh-front = { path = "../front" }
+lh-spell = { path = "../spell" }
 lh-view = { path = "../view" }
 serde_json = { workspace = true }
 

@@ -6,7 +6,9 @@ mod undo;
 use lh_core::{conversation::PROMPT_LIMIT, text::Texts};
 use lh_front::Line;
 use lh_front::keys::{Code, Key};
-use std::sync::Arc;
+use lh_front::line::Style;
+use lh_spell::Speller;
+use std::{ops::Range, sync::Arc};
 use undo::Undo;
 
 pub(crate) const RECALL_BYTES: usize = 1024 * 1024;
@@ -456,9 +458,35 @@ impl Composer {
         true
     }
 
+    /// Puts `text` in place of `range` as one step of undo. The caret stays
+    /// where it was in the text around it, and behind the new one where it
+    /// stood in the old.
+    pub fn put(&mut self, range: Range<usize>, text: &str) -> Result<(), Refused> {
+        self.check(self.text.len() - range.len() + text.len())?;
+        self.stop();
+        self.free = false;
+        self.commit_recall();
+        self.undo.record(&self.text, self.cursor, false);
+
+        let end = range.start + text.len();
+        let caret = match self.cursor {
+            before if before <= range.start => before,
+            after => end + after.saturating_sub(range.end),
+        };
+
+        self.text.replace_range(range, text);
+        self.cursor = motion::ceil(&self.text, caret);
+        Ok(())
+    }
+
     /// Lay out with the same wrapped rows used by vertical motion, keeping
     /// the caret visible unless the viewport itself was moved.
     pub fn lay(&mut self, width: u16, rows: u16) -> Laid {
+        self.lay_checked(width, rows, None)
+    }
+
+    /// The same, with the misspelled words in sight marked.
+    pub fn lay_checked(&mut self, width: u16, rows: u16, speller: Option<&mut Speller>) -> Laid {
         if self.width != Some(width) {
             self.goal = None;
         }
@@ -484,11 +512,20 @@ impl Composer {
             self.scroll = self.scroll.max((position.0 + 1).saturating_sub(height));
             self.scroll = self.scroll.min(total_rows.saturating_sub(height));
         }
-        let lines = wrapped
-            .into_iter()
+        let shown: Vec<_> = (wrapped.into_iter())
             .skip(self.scroll)
             .take(height)
-            .map(|row| row.line)
+            .collect();
+        let marked = match (speller, shown.first(), shown.last()) {
+            (Some(speller), Some(first), Some(last)) => {
+                let within = first.source().start..last.source().end;
+
+                speller.misspelled(&self.text, within, Some(self.cursor))
+            }
+            _ => Vec::new(),
+        };
+        let lines = (shown.into_iter())
+            .map(|row| row.marked(&marked, Style::Misspelled))
             .collect();
         let cursor = position
             .0

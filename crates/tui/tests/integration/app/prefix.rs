@@ -94,15 +94,15 @@ fn a_key_no_sequence_names_ends_it_without_being_typed() {
     kind(&mut app, "hi");
     press_at(&mut app, key("alt+g"), 1_000);
 
-    assert!(press_at(&mut app, char('z'), 1_100).is_empty());
+    assert!(press_at(&mut app, char('q'), 1_100).is_empty());
 
     let said = border_at(&mut app, 1_100);
-    assert!(said.contains("alt+g z: no command"), "{said:?}");
+    assert!(said.contains("alt+g q: no command"), "{said:?}");
 
-    // `z` was the second key of a sequence, not text in the draft.
+    // `q` was the second key of a sequence, not text in the draft.
     let draft = text(&mut app);
     assert!(draft.contains("hi"), "{draft:?}");
-    assert!(!draft.contains("hiz"), "{draft:?}");
+    assert!(!draft.contains("hiq"), "{draft:?}");
 }
 
 #[test]

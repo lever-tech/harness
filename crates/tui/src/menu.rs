@@ -810,7 +810,7 @@ impl<T> Menu<T> {
                 Line::default()
             }
         };
-        let typed = composer_paint::bottom(&mut self.query, width, height, &badge, &aside);
+        let typed = composer_paint::bottom(&mut self.query, width, height, &badge, &aside, None);
 
         let (width, height) = (usize::from(width), usize::from(height));
 

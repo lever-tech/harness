@@ -1,6 +1,6 @@
 //! What a configuration file says of a client: how it looks, how much of a
-//! session it shows, whether it notifies, the keys it binds, and what the
-//! status bar says.
+//! session it shows, whether it notifies, whether spelling is checked, the
+//! keys it binds, and what the status bar says.
 //!
 //! The file is one, and `lh-config` reads its tree and owns its vocabulary.
 //! What a value means to a screen is read here, by clients alone: the owner
@@ -9,6 +9,7 @@
 
 mod keys;
 mod notify;
+mod spell;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ mod zoom;
 
 use lh_config::tree::Tree;
 use lh_core::error::{Error, Result};
-use lh_front::{border::Status, notify::Notify, theme::Theme, zoom::Zoom};
+use lh_front::{border::Status, notify::Notify, spell::Spell, theme::Theme, zoom::Zoom};
 use std::collections::BTreeMap;
 
 /// What a file says of a client. A field the file leaves out has the value
@@ -30,6 +31,7 @@ pub struct Looks {
     /// Each key sequence as the client reads it, and the command it runs.
     pub keys: BTreeMap<String, String>,
     pub zoom: Zoom,
+    pub spell: Spell,
 }
 
 impl Looks {
@@ -41,6 +43,7 @@ impl Looks {
             notify: notify::notify(tree)?,
             keys: keys::keys(tree)?,
             zoom: zoom::zoom(tree)?,
+            spell: spell::spell(tree)?,
         })
     }
 }
@@ -58,6 +61,7 @@ pub fn check(
         status::status(tree).err(),
         notify::notify(tree).err(),
         zoom::zoom(tree).err(),
+        spell::spell(tree).err(),
         keys.err(),
     ]
     .into_iter()

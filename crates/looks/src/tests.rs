@@ -1,6 +1,7 @@
 //! The fields as read from text, with no file read.
 mod keys;
 mod notify;
+mod spell;
 mod status;
 mod theme;
 mod zoom;

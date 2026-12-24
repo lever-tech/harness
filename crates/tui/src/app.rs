@@ -17,6 +17,7 @@ mod review;
 mod search;
 mod select;
 mod sessions;
+mod spelling;
 mod start;
 mod view;
 
@@ -47,6 +48,7 @@ use lh_front::{
     notify::{Notify, Record, Ring, State},
     width::columns,
 };
+use lh_spell::Speller;
 use lh_view::{
     alert,
     ask::{Here, Said, Severity},
@@ -138,6 +140,12 @@ pub enum Occurrence {
     Edited(Result<String, String>),
     /// The person's editor closed after editing the session's conversation.
     ContextEdited(ContextEdit),
+    /// The dictionaries are read: what checks the draft from here on, if
+    /// anything does, and what was wrong with one the person named.
+    Speller {
+        speller: Option<Speller>,
+        problem: Option<String>,
+    },
     /// A local OS clipboard read finished on a background worker.
     Clipboard {
         id: u64,
@@ -217,6 +225,8 @@ pub enum Intent {
     /// Put text the person selected on the clipboard: a block's fully opened
     /// text, or what a drag across the history crossed.
     Copy(String),
+    /// Keep a word the person added to their own.
+    Learn(String),
     /// Give the draft to the person's own editor. `Edited` answers.
     Edit(String),
     /// Give the session's active context to the person's own editor.
@@ -430,6 +440,8 @@ pub struct App {
     upload_notes: BTreeMap<u64, String>,
     /// Monotonic counter for unnamed clipboard images (`clip-1.png`, ...).
     clip_seq: u64,
+    /// What checks the draft's spelling, where the client was given one.
+    speller: Option<Speller>,
 }
 
 impl App {
@@ -501,6 +513,7 @@ impl App {
             local_reads: attachments::LocalReads::default(),
             upload_notes: BTreeMap::new(),
             clip_seq: 0,
+            speller: None,
         })
     }
 
@@ -708,6 +721,14 @@ impl App {
                 self.tell_problem(error);
             }
             Occurrence::Due => {}
+
+            Occurrence::Speller { speller, problem } => {
+                self.speller = speller;
+
+                if let Some(problem) = problem {
+                    self.tell_problem(problem);
+                }
+            }
 
             Occurrence::Down(down) => self.down(down, now_ms, &mut intents),
 
@@ -977,6 +998,7 @@ impl App {
             self.height,
             &left,
             &right,
+            self.speller.as_mut(),
         );
         // Optional one-row attachment strip directly above the composer border
         // (hidden when the session has no staged or arriving attachments).

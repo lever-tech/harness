@@ -91,6 +91,8 @@ pub enum Action {
     Detach,
     /// Put a prompt written before in the draft.
     Recall,
+    /// Correct the misspelled word at the caret, or take it for a word.
+    Spell,
 
     // The sessions.
     Sessions,
@@ -360,6 +362,13 @@ pub static COMMANDS: &[Command] = &[
         Action::Recall,
         Argument::None,
         &[(C, "alt+r")],
+    ),
+    named(
+        "spell",
+        "correct a misspelled word of the draft, or add it to your words",
+        Action::Spell,
+        Argument::None,
+        &[(C, "alt+g z")],
     ),
     // The sessions.
     named(

@@ -108,6 +108,7 @@ theme:
   fault: '#ec8573'
   selection: {bg: '#343849'}
   match: {fg: '#f1eee6', bold: true, underline: true}
+  misspelled: {fg: '#ec8573', underline: true}
   shine_base: {fg: '#817f7a', dim: true}
   shine_edge: '#aba8a1'
   shine_core: {fg: '#f1eee6', bold: true}

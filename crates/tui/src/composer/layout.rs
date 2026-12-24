@@ -6,6 +6,7 @@ use lh_front::{
     width::{clusters, columns},
 };
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(super) struct Row {
@@ -57,6 +58,27 @@ impl Row {
             self.offset = Some(start);
             self.line.spans.push(Span::of(Style::Prompt, cell));
         }
+    }
+
+    /// The bytes of the source the row draws.
+    pub(super) fn source(&self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    /// The row with what it draws of the source's `marked` ranges in `style`:
+    /// a word broken over two rows is marked in both.
+    pub(super) fn marked(self, marked: &[Range<usize>], style: Style) -> Line {
+        let mut line = self.line.clone();
+
+        for range in marked {
+            let from = range.start.max(self.start);
+            let to = range.end.min(self.end);
+
+            if from < to {
+                line = line.restyle(self.column(from), self.column(to), style);
+            }
+        }
+        line
     }
 
     /// Find a source caret's column without splitting a display cluster.

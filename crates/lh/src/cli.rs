@@ -14,6 +14,7 @@ mod run;
 mod serve;
 mod sessions;
 mod setup;
+mod spell;
 mod stats;
 mod tell;
 use grammar::*;

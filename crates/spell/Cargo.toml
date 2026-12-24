@@ -1,0 +1,18 @@
+[package]
+name = "lh-spell"
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+edition = "2024"
+publish = false
+description = "Which words of a draft are misspelled, by Hunspell dictionaries given as bytes"
+
+[lib]
+doctest = false
+
+[dependencies]
+spellbook = "0.4.2"
+
+[lints]
+workspace = true

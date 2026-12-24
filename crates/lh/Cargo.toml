@@ -46,6 +46,7 @@ lh-host = { path = "../host" }
 lh-looks = { path = "../looks" }
 lh-daemon = { path = "../daemon" }
 lh-serve = { path = "../serve" }
+lh-spell = { path = "../spell" }
 lh-terminal = { path = "../terminal" }
 lh-tui = { path = "../tui" }
 lh-view = { path = "../view" }

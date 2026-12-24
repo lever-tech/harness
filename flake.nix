@@ -179,6 +179,7 @@
             say "Rune: highlighting" ${runeSource}/crates/rune-highlights/vendor/LICENSE.md
             say "Inter" ${./gui/page/fonts/LICENSE-Inter.txt}
             say "JetBrains Mono" ${./gui/page/fonts/LICENSE-JetBrainsMono.txt}
+            say "The English dictionary" ${./crates/spell/dictionary/LICENSE-en_US.txt}
             tar -xzOf ${pkgs.musl.src} --wildcards '*/COPYRIGHT' > musl
             say "musl" musl
           } > $out

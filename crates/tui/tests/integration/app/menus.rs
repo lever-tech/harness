@@ -2318,7 +2318,7 @@ fn border_shows_settings_pending_for_unshown_staged_changes() {
 #[test]
 fn help_names_the_chords_the_draft_answers_itself() {
     // A screen tall enough for the list: the branch stands at its top.
-    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 80, 80).unwrap();
+    let mut app = App::new("root".into(), ME.into(), origin(), Env::default(), 80, 100).unwrap();
     app.open();
     app.handle(head(0), 0);
     press(&mut app, control('p'));

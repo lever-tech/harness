@@ -54,6 +54,7 @@ fn offered(command: &Command) -> bool {
                 | Action::Paste
                 | Action::Attach
                 | Action::Detach
+                | Action::Spell
                 | Action::Help
                 | Action::Quit
                 | Action::Search
@@ -391,6 +392,7 @@ impl Coordinator {
                 | Action::Paste
                 | Action::Attach
                 | Action::Detach
+                | Action::Spell
                 | Action::Waiting(_)
                 | Action::Palette
                 | Action::Help

@@ -403,6 +403,7 @@ impl App {
             Action::Paste => self.paste_clipboard(intents),
             Action::Detach => self.detach_menu(),
             Action::Recall => self.recall(),
+            Action::Spell => self.spell(),
         }
     }
 

@@ -7,7 +7,7 @@
 use super::{
     Invocation, config_path, first,
     resolve::{self, Wanted},
-    setup, tell,
+    setup, spell, tell,
 };
 use lh_client::protocol::{Down, Event, UPLOAD_LIMIT, Up};
 use lh_core::time::Wall;
@@ -16,7 +16,10 @@ use lh_core::{
     text::shell_word,
 };
 use lh_daemon::client::Connection;
-use lh_front::notify::{Notify, Report};
+use lh_front::{
+    notify::{Notify, Report},
+    spell::Spell,
+};
 use lh_host::{
     clock::Clock,
     config::{Config, Paths},
@@ -221,6 +224,8 @@ fn open(
     require_tty()?;
     let notify = looks.notify;
     let zoom = looks.zoom;
+    let spell = looks.spell;
+    let config = config_path(invocation)?;
 
     let mut terminal = Terminal::enter()?;
     terminal.dress(&looks.theme);
@@ -278,6 +283,8 @@ fn open(
             .then(tell::Resume::here)
             .flatten(),
         notify,
+        spell,
+        config,
     };
 
     // However the loop ends — the key that quits, a hangup, a fault of the
@@ -302,6 +309,10 @@ struct Client {
     notify: Notify,
     /// How the terminal is told what brings this client back, where it asks.
     resume: Option<tell::Resume>,
+    spell: Spell,
+    /// The file this client was configured by: the person's words are kept
+    /// beside it.
+    config: PathBuf,
 }
 
 impl Client {
@@ -320,6 +331,8 @@ impl Client {
             sent,
             notify,
             resume,
+            spell,
+            config,
         } = self;
         let client: &str = name;
         let stats_state = super::state_dir(invocation).ok();
@@ -347,6 +360,26 @@ impl Client {
         // and one whose worker finished between the drain and the wait is no
         // longer waited past.
         let mut owed = Owed::default();
+
+        // The dictionaries take a moment to read, and the screen waits for no
+        // word to be checked. One that cannot be read here is none.
+        if spell.on {
+            let tx = worker_tx.clone();
+            let guard = WorkerGuard::enter(&active_workers);
+            let (spell, config) = (spell.clone(), config.clone());
+            let spawned = thread::Builder::new()
+                .name("attach-spell".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let machine = spell::Machine::here();
+                    let (speller, problem) = spell::load(&spell, &machine, &config);
+                    let _ = tx.send(Occurrence::Speller { speller, problem });
+                });
+
+            if spawned.is_ok() {
+                owed.started();
+            }
+        }
 
         loop {
             while let Ok(occurrence) = worker_rx.try_recv() {
@@ -452,6 +485,14 @@ impl Client {
                         Intent::Copy(text) => {
                             terminal.copy(&text)?;
                             let _ = super::clipboard::copy(&text);
+                        }
+
+                        Intent::Learn(word) => {
+                            if let Err(error) = spell::learn(config, &word) {
+                                let why = format!("not kept: {}", error.report(false));
+
+                                happened.push_back(Occurrence::Problem(why));
+                            }
                         }
 
                         Intent::Edit(draft) => {

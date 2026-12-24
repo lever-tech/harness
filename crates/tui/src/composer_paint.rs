@@ -6,6 +6,7 @@ use lh_front::{
     source::RowSource,
     width::columns,
 };
+use lh_spell::Speller;
 use std::sync::Arc;
 
 /// Painted composer rows and a caret relative to the whole frame, including its border.
@@ -17,16 +18,18 @@ pub struct Painted {
 
 /// The composer at the bottom of a screen: what it needs, up to a third of
 /// the `height` there is, and one row at least. Its border comes first, and
-/// the caller places the rows above it.
+/// the caller places the rows above it. A `speller` marks what it finds
+/// misspelled.
 pub fn bottom(
     composer: &mut Composer,
     width: u16,
     height: u16,
     left: &Line,
     right: &Line,
+    speller: Option<&mut Speller>,
 ) -> Painted {
     let most = (height / 3).max(1);
-    let laid = composer.lay(width, most);
+    let laid = composer.lay_checked(width, most, speller);
     let rows = u16::try_from(laid.total_rows)
         .unwrap_or(most)
         .clamp(1, most);

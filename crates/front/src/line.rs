@@ -46,6 +46,8 @@ pub enum Style {
     /// The parts of a text that answer what was typed: why a row of a menu
     /// is one of the rows.
     Match,
+    /// A word of the draft that no dictionary has.
+    Misspelled,
     /// The words of a header work is still going in leaves behind while the
     /// shine sweeps over them: its base, an edge either side of its crown,
     /// and the crown.
@@ -56,7 +58,7 @@ pub enum Style {
 
 impl Style {
     /// The roles a theme names, each with its name there.
-    pub const ROLES: [(Self, &'static str); 19] = [
+    pub const ROLES: [(Self, &'static str); 20] = [
         (Self::Text, "text"),
         (Self::Prompt, "prompt"),
         (Self::Paper, "paper"),
@@ -73,6 +75,7 @@ impl Style {
         (Self::Fault, "fault"),
         (Self::Selection, "selection"),
         (Self::Match, "match"),
+        (Self::Misspelled, "misspelled"),
         (Self::ShineBase, "shine_base"),
         (Self::ShineEdge, "shine_edge"),
         (Self::ShineCore, "shine_core"),

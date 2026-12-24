@@ -856,6 +856,47 @@ opened by hand, because every block is then as the new level shows it.
 The `zoom` part of the status bar says the level whenever it is not the one your
 file opens at.
 
+## Spelling
+
+The terminal client underlines the misspelled words of a draft as you write it.
+It needs nothing installed: English is built in, and the Hunspell dictionaries
+your system has are used where there are any.
+
+`spell`, the command, which is also `alt+g z`, takes the misspelled word at the
+caret or the nearest one before it. It lists what you likely meant, and last
+the choice to add the word to your own. Those go in `words.txt` beside your
+configuration, a word on a line, which you may edit; a client reads it as it
+starts.
+
+```yaml
+spell: {dictionaries: [en_GB, de_DE]}
+```
+
+- `true` is the default, `false` marks nothing, and `dictionaries` names the
+  ones to check by, and no others.
+- With none named, lh takes those of the languages your locale names (`LC_ALL`,
+  `LC_MESSAGES` or `LANG`, and `LANGUAGE`), an English one, and those in
+  another alphabet than the Latin. A word is right when any of them has it. A
+  second language in the Latin alphabet is one you name, because it would hide
+  mistakes in the first.
+- Where your locale's own language is in the Latin alphabet and has no
+  dictionary installed, nothing is checked: English would mark every word.
+  `dictionaries: [en_US]` checks by English all the same.
+- The English that is built in is American.
+- Dictionaries are pairs of `NAME.aff` and `NAME.dic`, looked for in `DICPATH`,
+  then `hunspell` and `myspell` under `~/.local/share`, each of
+  `XDG_DATA_DIRS`, the usual system directories and Homebrew's, then
+  `~/Library/Spelling` and `/Library/Spelling`. macOS keeps its own languages
+  in a form lh cannot read: put a Hunspell pair in `~/Library/Spelling` for a
+  language besides English.
+- Code between backticks, paths, addresses, `@` mentions, flags, words with
+  digits, names like `getElement` and the word you are still typing are passed
+  over. So is a line most of whose words are unknown: it is in a language no
+  dictionary is there for.
+
+The color is the `misspelled` role of `theme`. The web page leaves spelling to
+your browser.
+
 ## Notifications and keys
 
 At the root of the file, `notify` says what the terminal client tells you when

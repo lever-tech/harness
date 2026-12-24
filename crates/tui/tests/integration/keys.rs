@@ -234,6 +234,7 @@ fn a_two_key_row_runs_on_the_letter_that_completes_it() {
         ('l', Action::Attach),
         ('u', Action::Detach),
         ('x', Action::EditContext),
+        ('z', Action::Spell),
         ('h', Action::Help),
     ] {
         assert_eq!(alt_g(&map, letter), [Some(action)], "alt+g {letter}");
@@ -246,14 +247,14 @@ fn a_two_key_row_runs_on_the_letter_that_completes_it() {
 fn a_letter_that_completes_no_sequence_is_no_text_and_the_next_key_starts_afresh() {
     let map = table();
     // A key the prefix does not name goes nowhere: it is not typed either.
-    assert_eq!(run(&map, Focus::Composer, &[key("alt+g"), ch('z')]), [None]);
+    assert_eq!(run(&map, Focus::Composer, &[key("alt+g"), ch('q')]), [None]);
 
     // The sequence is spent: what comes next is a key of its own.
     assert_eq!(
         run(
             &map,
             Focus::Composer,
-            &[key("alt+g"), ch('z'), Key::control('p')]
+            &[key("alt+g"), ch('q'), Key::control('p')]
         ),
         [None, Some(Action::Palette)]
     );
